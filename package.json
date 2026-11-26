@@ -1,0 +1,19 @@
+{
+  "name": "concolic",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "build:engine": "make",
+    "test": "make && vitest run",
+    "typecheck": "tsc -p .",
+    "bench": "make && node scripts/bench.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2"
+  }
+}
