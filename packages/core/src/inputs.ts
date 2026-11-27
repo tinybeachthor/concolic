@@ -1,10 +1,12 @@
 // Symbolic variable names are paths into the run input, created by the
 // harness symbolizer (packages/frontend/src/bundle.ts):
-//   arg0               the first argument
-//   arg0.user.name     an object field
-//   arg0.items[2]      an array element
-//   arg0.items.length  an array's length
-//   arg0.note$present  whether an optional value is present
+//   arg0                   the first argument
+//   arg0.user.name         an object field
+//   arg0.items[2]          an array element
+//   arg0.items.length      an array's length
+//   arg0.note$present      whether an optional value is present
+//   mock.loadUser#1.tier   field of the value returned by the 2nd call of
+//                          the mocked function loadUser
 // This module resolves those paths against the schema and applies solver
 // models to the concrete input.
 import {
@@ -16,10 +18,19 @@ import {
 } from "../../frontend/src/index.ts";
 import type { ModelValue } from "./solver.ts";
 
+/** Concrete input of one run: arguments plus return values of mocked calls. */
+export interface RunInput {
+  args: unknown[];
+  /** per mocked function name, the value returned by call k */
+  mocks: Record<string, unknown[]>;
+}
+
 export type Step = { field: string } | { index: number };
 
+export type Root = { kind: "arg"; index: number } | { kind: "mock"; name: string; call: number };
+
 export interface VarPath {
-  param: number;
+  root: Root;
   steps: Step[];
   role: "value" | "length" | "present";
 }
@@ -31,17 +42,31 @@ export function parseVarName(name: string): VarPath | undefined {
     role = "present";
     rest = rest.slice(0, -"$present".length);
   }
-  const m = /^arg(\d+)/.exec(rest);
-  if (!m) return undefined;
+  let root: Root;
+  let at: number;
+  const a = /^arg(\d+)/.exec(rest);
+  const m = /^mock\.([A-Za-z_$][\w$]*)#(\d+)/.exec(rest);
+  if (a) {
+    root = { kind: "arg", index: Number(a[1]) };
+    at = a[0].length;
+  } else if (m) {
+    root = { kind: "mock", name: m[1]!, call: Number(m[2]) };
+    at = m[0].length;
+  } else return undefined;
   const steps: Step[] = [];
-  const re = /\.([^.[\]$]+)|\[(\d+)\]/y;
-  re.lastIndex = m[0].length;
+  const re = /\.([^.[\]$#]+)|\[(\d+)\]/y;
+  re.lastIndex = at;
   let t: RegExpExecArray | null;
   while (re.lastIndex < rest.length && (t = re.exec(rest))) {
     steps.push(t[1] !== undefined ? { field: t[1] } : { index: Number(t[2]) });
   }
-  if (re.lastIndex !== rest.length && rest.length !== m[0].length) return undefined;
-  return { param: Number(m[1]), steps, role };
+  if (re.lastIndex !== rest.length && rest.length !== at) return undefined;
+  return { root, steps, role };
+}
+
+function rootNode(schema: TargetSchema, root: Root): SchemaNode | undefined {
+  if (root.kind === "arg") return schema.params[root.index]?.node;
+  return schema.mocks?.find((m) => m.exportName === root.name)?.returns;
 }
 
 /** strips optional wrappers */
@@ -61,6 +86,19 @@ function fieldNode(node: SchemaNode, name: string): SchemaNode | undefined {
   return undefined;
 }
 
+function elementNode(node: SchemaNode): SchemaNode | undefined {
+  const n = unwrap(node);
+  return n.kind === "array" ? n.element : undefined;
+}
+
+function walk(node: SchemaNode | undefined, steps: Step[]): SchemaNode | undefined {
+  for (const s of steps) {
+    if (!node) return undefined;
+    node = "field" in s ? fieldNode(node, s.field) : elementNode(node);
+  }
+  return node;
+}
+
 /**
  * Schema node a variable refers to: the leaf for values, the array for
  * lengths, the optional for presence.
@@ -68,14 +106,13 @@ function fieldNode(node: SchemaNode, name: string): SchemaNode | undefined {
 export function nodeForVar(schema: TargetSchema, name: string): { node: SchemaNode; path: VarPath } | undefined {
   const path = parseVarName(name);
   if (!path) return undefined;
-  let node: SchemaNode | undefined = schema.params[path.param]?.node;
+  const root = rootNode(schema, path.root);
   const steps = [...path.steps];
   // ".length" on an array is the length variable, not a field
   if (path.role === "value" && steps.length) {
     const last = steps[steps.length - 1]!;
     if ("field" in last && last.field === "length") {
-      let n: SchemaNode | undefined = node;
-      for (const s of steps.slice(0, -1)) n = n && ("field" in s ? fieldNode(n, s.field) : elementNode(n));
+      const n = walk(root, steps.slice(0, -1));
       if (n && unwrap(n).kind === "array") {
         path.role = "length";
         path.steps = steps.slice(0, -1);
@@ -83,43 +120,38 @@ export function nodeForVar(schema: TargetSchema, name: string): { node: SchemaNo
       }
     }
   }
-  for (const s of steps) {
-    if (!node) return undefined;
-    node = "field" in s ? fieldNode(node, s.field) : elementNode(node);
-  }
+  const node = walk(root, steps);
   if (!node) return undefined;
   return { node: path.role === "present" ? node : unwrap(node), path };
 }
 
-function elementNode(node: SchemaNode): SchemaNode | undefined {
-  const n = unwrap(node);
-  return n.kind === "array" ? n.element : undefined;
-}
-
 // ---- applying models --------------------------------------------------------
-
-function clone<T>(v: T): T {
-  return structuredClone(v);
-}
 
 function isAbsent(v: unknown): boolean {
   return v === null || v === undefined || isUndefinedMarker(v);
+}
+
+type Slot = { holder: Record<string | number, unknown>; key: string | number; node: SchemaNode };
+
+/** holder/key of a path's root; mock call lists are padded with defaults */
+function rootSlot(input: RunInput, schema: TargetSchema, root: Root): Slot | undefined {
+  const node = rootNode(schema, root);
+  if (!node) return undefined;
+  if (root.kind === "arg") return { holder: input.args as unknown as Record<number, unknown>, key: root.index, node };
+  const calls = (input.mocks[root.name] ??= []);
+  while (calls.length <= root.call) calls.push(defaultValue(node));
+  return { holder: calls as unknown as Record<number, unknown>, key: root.call, node };
 }
 
 /**
  * Walks to the container of the last step. With `create`, absent optionals
  * on the way are filled with defaults; otherwise a missing container aborts.
  */
-function locate(
-  args: unknown[],
-  schema: TargetSchema,
-  path: VarPath,
-  steps: Step[],
-  create: boolean,
-): { holder: Record<string | number, unknown>; key: string | number; node: SchemaNode } | undefined {
-  let holder: Record<string | number, unknown> = args as unknown as Record<number, unknown>;
-  let key: string | number = path.param;
-  let node: SchemaNode | undefined = schema.params[path.param]?.node;
+function locate(input: RunInput, schema: TargetSchema, path: VarPath, steps: Step[], create: boolean): Slot | undefined {
+  const r = rootSlot(input, schema, path.root);
+  if (!r) return undefined;
+  let { holder, key } = r;
+  let node: SchemaNode | undefined = r.node;
   for (const s of steps) {
     if (!node) return undefined;
     let cur = holder[key];
@@ -176,33 +208,30 @@ function setUnionTag(obj: unknown, node: SchemaNode, field: string, value: Model
   return fresh;
 }
 
+/** 0: structure (presence, length, union tag), 1: leaf value, 2: unknown */
+function applyOrder(schema: TargetSchema, name: string): number {
+  const r = nodeForVar(schema, name);
+  if (!r) return 2;
+  if (r.path.role !== "value") return 0;
+  const last = r.path.steps[r.path.steps.length - 1];
+  if (last && "field" in last) {
+    const parent = walk(rootNode(schema, r.path.root), r.path.steps.slice(0, -1));
+    const u = parent && unwrap(parent);
+    if (u?.kind === "union" && u.discriminant === last.field) return 0;
+  }
+  return 1;
+}
+
 /**
- * Returns a copy of `args` with the model applied. Structure (presence,
+ * Returns a copy of `input` with the model applied. Structure (presence,
  * lengths, union variants) is applied before leaf values so a leaf never
  * recreates structure the model removed.
  */
-export function applyModel(
-  args: unknown[],
-  schema: TargetSchema,
-  model: Map<string, ModelValue>,
-): unknown[] {
-  const out = clone(args);
-  const entries = [...model].map(([name, value]) => ({ name, value, path: parseVarName(name) }));
-  const structural = (e: (typeof entries)[number]) => {
-    const r = e.path && nodeForVar(schema, e.name);
-    if (!r) return 2;
-    if (r.path.role !== "value") return 0;
-    // union discriminant
-    const parent = r.path.steps.slice(0, -1);
-    const last = r.path.steps[r.path.steps.length - 1];
-    if (last && "field" in last) {
-      let n: SchemaNode | undefined = schema.params[r.path.param]?.node;
-      for (const s of parent) n = n && ("field" in s ? fieldNode(n, s.field) : elementNode(n));
-      if (n && unwrap(n).kind === "union" && (unwrap(n) as { discriminant: string }).discriminant === last.field) return 0;
-    }
-    return 1;
-  };
-  entries.sort((a, b) => structural(a) - structural(b) || a.name.split(/[.[]/).length - b.name.split(/[.[]/).length);
+export function applyModel(input: RunInput, schema: TargetSchema, model: Map<string, ModelValue>): RunInput {
+  const out = structuredClone(input);
+  const entries = [...model].map(([name, value]) => ({ name, value, order: applyOrder(schema, name) }));
+  const depth = (n: string) => n.split(/[.[]/).length;
+  entries.sort((a, b) => a.order - b.order || depth(a.name) - depth(b.name));
 
   for (const e of entries) {
     const r = nodeForVar(schema, e.name);
@@ -221,9 +250,7 @@ export function applyModel(
       if (!loc) continue;
       const arrNode = unwrap(loc.node);
       if (arrNode.kind !== "array") continue;
-      let cur = loc.holder[loc.key];
-      if (!Array.isArray(cur)) cur = [];
-      const arr = cur as unknown[];
+      const arr = Array.isArray(loc.holder[loc.key]) ? (loc.holder[loc.key] as unknown[]) : [];
       const n = Math.max(0, Math.min(Number(e.value), arrNode.maxLength));
       while (arr.length < n) arr.push(defaultValue(arrNode.element));
       arr.length = n;
@@ -231,15 +258,12 @@ export function applyModel(
       continue;
     }
     // values: never create structure here
-    const parentSteps = path.steps.slice(0, -1);
     const last = path.steps[path.steps.length - 1];
     if (last && "field" in last) {
-      const loc = locate(out, schema, path, parentSteps, false);
+      const loc = locate(out, schema, path, path.steps.slice(0, -1), false);
       if (!loc) continue;
-      let obj = loc.holder[loc.key];
-      if (loc.node.kind === "optional") {
-        if (isAbsent(obj)) continue;
-      }
+      const obj = loc.holder[loc.key];
+      if (loc.node.kind === "optional" && isAbsent(obj)) continue;
       const retagged = setUnionTag(obj, loc.node, last.field, e.value);
       if (retagged !== undefined) {
         loc.holder[loc.key] = retagged;
@@ -266,4 +290,13 @@ export function applyModel(
     loc.holder[loc.key] = e.value;
   }
   return out;
+}
+
+/** Display name of a variable: argN replaced by the parameter name. */
+export function displayName(schema: TargetSchema, name: string): string {
+  const p = parseVarName(name);
+  if (!p) return name;
+  if (p.root.kind === "mock") return name.replace(/^mock\.([\w$]+)#(\d+)/, (_m, n: string, k: string) => `${n}()#${k}`);
+  const param = schema.params[p.root.index];
+  return param ? name.replace(/^arg\d+/, param.name) : name;
 }

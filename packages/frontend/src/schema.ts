@@ -44,12 +44,24 @@ export interface ParamSchema {
   optional: boolean;
 }
 
+/** An imported function replaced by a stub returning symbolic values. */
+export interface MockSchema {
+  /** absolute path of the module that exports the function */
+  module: string;
+  exportName: string;
+  /** schema of one return value (Promise<T> unwrapped to T) */
+  returns: SchemaNode;
+  async: boolean;
+}
+
 export interface TargetSchema {
   file: string;
   exportName: string;
   params: ParamSchema[];
   /** 1-based declaration line, for reports */
   line: number;
+  /** mocked dependencies; call k of mock m is input variable mock.<exportName>#k */
+  mocks?: MockSchema[];
 }
 
 export interface SchemaOptions {
@@ -200,7 +212,7 @@ class SchemaBuilder {
   }
 }
 
-export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetSchema {
+function loadExport(target: Target, opts: SchemaOptions) {
   const file = path.resolve(target.file);
   const program = ts.createProgram([file], loadCompilerOptions(file, opts.tsconfig));
   const checker = program.getTypeChecker();
@@ -215,6 +227,21 @@ export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetS
   if (!decl) throw new Error(`no declaration for ${target.exportName}`);
   const sig = checker.getSignaturesOfType(checker.getTypeOfSymbolAtLocation(sym, decl), ts.SignatureKind.Call)[0];
   if (!sig) throw new Error(`export ${target.exportName} is not callable`);
+  return { file, checker, decl, sig };
+}
+
+/** Schema for mocking `target`: its (awaited) return type. */
+export function extractMockSchema(target: Target, opts: SchemaOptions = {}): MockSchema {
+  const { file, checker, decl, sig } = loadExport(target, opts);
+  const ret = sig.getReturnType();
+  const awaited = checker.getAwaitedType(ret) ?? ret;
+  const isAsync = awaited !== ret;
+  const builder = new SchemaBuilder(checker, decl, opts);
+  return { module: file, exportName: target.exportName, returns: builder.build(awaited), async: isAsync };
+}
+
+export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetSchema {
+  const { file, checker, decl, sig } = loadExport(target, opts);
   const builder = new SchemaBuilder(checker, decl, opts);
 
   const params = sig.getParameters().map((p, i): ParamSchema => {
