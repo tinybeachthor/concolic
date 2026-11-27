@@ -18068,28 +18068,94 @@ static const char *sym_opname(int op)
     }
 }
 
+static inline bool sym_tag_is_string(uint32_t tag)
+{
+    return tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE;
+}
+
+/* values whose shadow denotes the value itself */
 static inline bool sym_is_prim(JSValueConst v)
+{
+    uint32_t tag = JS_VALUE_GET_TAG(v);
+    return tag == JS_TAG_INT || tag == JS_TAG_FLOAT64 || tag == JS_TAG_BOOL ||
+           sym_tag_is_string(tag);
+}
+
+static inline bool sym_is_num_or_bool(JSValueConst v)
 {
     uint32_t tag = JS_VALUE_GET_TAG(v);
     return tag == JS_TAG_INT || tag == JS_TAG_FLOAT64 || tag == JS_TAG_BOOL;
 }
 
-/* node for an operand: its shadow, or a constant for a concrete primitive,
-   or 0 if the operand cannot be represented (string, object, ...) */
-static inline uint32_t sym_operand(JSValueConst v)
+/* shadow of v if it denotes v's own value, else 0 */
+static inline uint32_t sym_value(JSValueConst v)
 {
-    uint32_t tag;
-    if (v.sym)
+    return sym_is_prim(v) ? v.sym : 0;
+}
+
+/* absent-value handle: undefined/null carrying a "present" shadow */
+static inline bool sym_is_handle(JSValueConst v)
+{
+    uint32_t tag = JS_VALUE_GET_TAG(v);
+    return v.sym && (tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL);
+}
+
+/* "present" variable of a present optional value: an object carries it as
+   its BOOL shadow; a symbolic primitive or array has it linked to its
+   variable */
+static inline uint32_t sym_presence_of(JSValueConst v)
+{
+    if (!v.sym || sym_is_handle(v))
+        return 0;
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && sym_kind(v.sym) == SK_BOOL)
         return v.sym;
-    tag = JS_VALUE_GET_TAG(v);
+    return sym_presence(v.sym);
+}
+
+static inline bool sym_is_nullish(JSValueConst v)
+{
+    uint32_t tag = JS_VALUE_GET_TAG(v);
+    return !v.sym && (tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL);
+}
+
+/* node for an operand: its shadow, or a constant for a concrete primitive,
+   or 0 if the operand cannot be represented (object, undefined, ...) */
+static uint32_t sym_operand(JSContext *ctx, JSValueConst v)
+{
+    uint32_t tag = JS_VALUE_GET_TAG(v);
     if (tag == JS_TAG_INT)
-        return sym_num(JS_VALUE_GET_INT(v));
+        return v.sym ? v.sym : sym_num(JS_VALUE_GET_INT(v));
     if (tag == JS_TAG_FLOAT64)
-        return sym_num(JS_VALUE_GET_FLOAT64(v));
+        return v.sym ? v.sym : sym_num(JS_VALUE_GET_FLOAT64(v));
     if (tag == JS_TAG_BOOL)
-        return sym_bool(JS_VALUE_GET_BOOL(v));
+        return v.sym ? v.sym : sym_bool(JS_VALUE_GET_BOOL(v));
+    if (sym_tag_is_string(tag)) {
+        const char *str;
+        size_t len;
+        uint32_t id;
+        if (v.sym)
+            return v.sym;
+        str = JS_ToCStringLen(ctx, &len, v);
+        if (!str)
+            return 0;
+        id = sym_str(str, len);
+        JS_FreeCString(ctx, str);
+        return id;
+    }
     return 0;
 }
+
+static JSAtom sym_skip_atom = JS_ATOM_NULL;
+
+void JS_SymSetSkipFilename(JSContext *ctx, const char *name)
+{
+    sym_skip_atom = JS_NewAtom(ctx, name);
+}
+
+static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
+                                 JSValueConst this_obj, int argc,
+                                 JSValueConst *argv, JSValueConst ret,
+                                 bool *modeled);
 
 /* comparing a number/bool against null/undefined/object/symbol with
    ===, !==, ==, != gives a result that does not depend on the value */
@@ -18114,6 +18180,8 @@ static void sym_current_site(JSContext *ctx, int *line, int *col)
         if (!js_class_has_bytecode(p->class_id) || !sf->cur_pc)
             continue;
         b = p->u.func.function_bytecode;
+        if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
+            continue;
         *line = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1, col);
         return;
     }
@@ -18128,49 +18196,65 @@ static no_inline void sym_record_event(JSContext *ctx, const char *kind,
 }
 
 static no_inline void sym_record_branch(JSContext *ctx, JSFunctionBytecode *b,
-                                        const uint8_t *insn, uint32_t e,
+                                        const uint8_t *insn, JSValueConst v,
                                         int taken)
 {
     int line, col;
-    uint32_t pc = insn - b->byte_code_buf;
+    uint32_t pc;
+    /* objects are always truthy; a NUM shadow is an array length, a BOOL
+       shadow says a present optional object is present */
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && sym_kind(v.sym) != SK_BOOL)
+        return;
+    if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
+        return;
+    pc = insn - b->byte_code_buf;
     line = find_line_num(ctx, b, pc, &col);
-    sym_branch(line, col, pc, e, taken);
+    sym_branch(line, col, pc, v.sym, taken);
 }
 
-/* Calls a non-bytecode function while symbolic inputs exist. Native code is
-   not modeled yet: symbolic arguments are reported and the result of a C
-   function is concrete (its shadow is dropped). */
+/* Calls a non-bytecode function while symbolic inputs exist. Known string
+   and Math builtins are modeled (sym_model_native); for any other C
+   function, symbolic arguments are reported and the result is concrete. */
 static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
                                          JSObject *p, JSValueConst func_obj,
                                          JSValueConst this_obj, int argc,
                                          JSValueConst *argv, int flags)
 {
     JSValue ret;
+    bool has_sym = false;
     bool is_c = p->class_id == JS_CLASS_C_FUNCTION ||
                 p->class_id == JS_CLASS_C_FUNCTION_DATA ||
                 p->class_id == JS_CLASS_C_CLOSURE;
     if (is_c) {
-        bool has_sym = this_obj.sym != 0;
+        has_sym = this_obj.sym != 0;
         for (int i = 0; i < argc && !has_sym; i++)
             has_sym = argv[i].sym != 0;
-        if (has_sym) {
-            const char *name = NULL;
-            JSValue nv = JS_GetProperty(ctx, func_obj, JS_ATOM_name);
-            if (JS_IsString(nv))
-                name = JS_ToCString(ctx, nv);
-            sym_record_event(ctx, "unmodeled-call", name ? name : "<native>");
-            if (name)
-                JS_FreeCString(ctx, name);
-            JS_FreeValue(ctx, nv);
-        }
     }
     sym_keep_ret = false;
     ret = call_func(ctx, func_obj, this_obj, argc, argv, flags);
     if (is_c) {
-        if (sym_keep_ret)
+        if (sym_keep_ret) {
             sym_keep_ret = false;
-        else
+        } else {
             ret.sym = 0;
+            if (has_sym && !JS_IsException(ret)) {
+                bool modeled = false;
+                uint32_t node = sym_model_native(ctx, p, this_obj, argc, argv,
+                                                 ret, &modeled);
+                if (modeled) {
+                    ret.sym = node;
+                } else {
+                    const char *name = NULL;
+                    JSValue nv = JS_GetProperty(ctx, func_obj, JS_ATOM_name);
+                    if (JS_IsString(nv))
+                        name = JS_ToCString(ctx, nv);
+                    sym_record_event(ctx, "unmodeled-call", name ? name : "<native>");
+                    if (name)
+                        JS_FreeCString(ctx, name);
+                    JS_FreeValue(ctx, nv);
+                }
+            }
+        }
     }
     return ret;
 }
@@ -18371,6 +18455,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSProperty *pr;
                 JSShapeProperty *prs;
 
+                if (unlikely(sp[-1].sym)) goto sym_get_length; /* CONCOLIC */
                 atom = JS_ATOM_length;
 
                 obj = sp[-1];
@@ -19324,7 +19409,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (unlikely(op1.sym)) /* CONCOLIC */
-                    sym_record_branch(ctx, b, pc - 5, op1.sym, res);
+                    sym_record_branch(ctx, b, pc - 5, op1, res);
                 if (res) {
                     pc += (int32_t)get_u32(pc - 4) - 4;
                 }
@@ -19346,7 +19431,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (unlikely(op1.sym)) /* CONCOLIC */
-                    sym_record_branch(ctx, b, pc - 5, op1.sym, res);
+                    sym_record_branch(ctx, b, pc - 5, op1, res);
                 if (!res) {
                     pc += (int32_t)get_u32(pc - 4) - 4;
                 }
@@ -19368,7 +19453,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (unlikely(op1.sym)) /* CONCOLIC */
-                    sym_record_branch(ctx, b, pc - 2, op1.sym, res);
+                    sym_record_branch(ctx, b, pc - 2, op1, res);
                 if (res) {
                     pc += (int8_t)pc[-1] - 1;
                 }
@@ -19390,7 +19475,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (unlikely(op1.sym)) /* CONCOLIC */
-                    sym_record_branch(ctx, b, pc - 2, op1.sym, res);
+                    sym_record_branch(ctx, b, pc - 2, op1, res);
                 if (!res) {
                     pc += (int8_t)pc[-1] - 1;
                 }
@@ -19691,7 +19776,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp[-1] = js_bool(!res);
-                if (unlikely(op1.sym)) /* CONCOLIC */
+                if (unlikely(op1.sym) && (JS_VALUE_GET_TAG(op1) != JS_TAG_OBJECT ||
+                                          sym_kind(op1.sym) == SK_BOOL)) /* CONCOLIC */
                     sp[-1].sym = sym_node(S_LNOT, SK_BOOL, op1.sym, 0);
             }
             BREAK;
@@ -19706,6 +19792,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 atom = get_u32(pc);
                 pc += 4;
+                if (unlikely(sp[-1].sym) && atom == JS_ATOM_length) /* CONCOLIC */
+                    goto sym_get_length;
 
                 obj = sp[-1];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
@@ -20013,6 +20101,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSValue val;
 
+                if (unlikely(sp[-2].sym | sp[-1].sym)) goto sym_get_array_el; /* CONCOLIC */
+
                 /* fast path: regular/typed array element by int index */
                 if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT &&
                            JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_INT)) {
@@ -20046,6 +20136,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_get_array_el2):
             {
                 JSValue val;
+
+                if (unlikely(sp[-2].sym | sp[-1].sym)) goto sym_get_array_el2; /* CONCOLIC */
 
                 /* fast path: regular/typed array element by int index */
                 if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT &&
@@ -20304,7 +20396,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pv = &var_buf[idx];
                 if (unlikely(pv->sym | sp[-1].sym)) { /* CONCOLIC */
                     JSValue ops[2];
-                    uint32_t sa = sym_operand(*pv), sb = sym_operand(sp[-1]);
+                    uint32_t sa = sym_operand(ctx, *pv), sb = sym_operand(ctx, sp[-1]);
                     sf->cur_pc = pc;
                     ops[0] = js_dup(*pv);
                     ops[0].sym = 0;
@@ -20314,7 +20406,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     if (js_add_slow(ctx, ops + 2))
                         goto exception;
                     if (sa && sb && sym_is_prim(ops[0]))
-                        ops[0].sym = sym_node(S_ADD, SK_NUM, sa, sb);
+                        ops[0].sym = sym_node(S_ADD, sym_tag_is_string(JS_VALUE_GET_TAG(ops[0])) ? SK_STR : SK_NUM, sa, sb);
                     else if (!(sa && sb))
                         sym_record_event(ctx, "unsupported-operand", "+");
                     set_value(ctx, pv, ops[0]);
@@ -20636,7 +20728,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 idx = *pc;
                 pc += 1;
                 if (unlikely(var_buf[idx].sym)) { /* CONCOLIC */
-                    uint32_t sa = var_buf[idx].sym;
+                    uint32_t sa = sym_is_num_or_bool(var_buf[idx]) ? var_buf[idx].sym : 0;
                     sf->cur_pc = pc;
                     op1 = js_dup(var_buf[idx]);
                     op1.sym = 0;
@@ -20674,7 +20766,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 idx = *pc;
                 pc += 1;
                 if (unlikely(var_buf[idx].sym)) { /* CONCOLIC */
-                    uint32_t sa = var_buf[idx].sym;
+                    uint32_t sa = sym_is_num_or_bool(var_buf[idx]) ? var_buf[idx].sym : 0;
                     sf->cur_pc = pc;
                     op1 = js_dup(var_buf[idx]);
                     op1.sym = 0;
@@ -20871,8 +20963,59 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 SymKind sk = SK_NUM;
                 bool is_eq = false;
                 sf->cur_pc = pc;
-                sa = sym_operand(sp[-2]);
-                sb = sym_operand(sp[-1]);
+                if (opcode == OP_eq || opcode == OP_neq ||
+                    opcode == OP_strict_eq || opcode == OP_strict_neq) {
+                    /* absent-value handle compared with undefined/null */
+                    JSValue *h = NULL, *o = NULL;
+                    if (sym_is_handle(sp[-2]) && sym_is_nullish(sp[-1])) {
+                        h = &sp[-2]; o = &sp[-1];
+                    } else if (sym_is_handle(sp[-1]) && sym_is_nullish(sp[-2])) {
+                        h = &sp[-1]; o = &sp[-2];
+                    }
+                    if (!h) {
+                        /* present optional value compared with undefined/null */
+                        if (sym_presence_of(sp[-2]) && sym_is_nullish(sp[-1])) {
+                            h = &sp[-2]; o = &sp[-1];
+                        } else if (sym_presence_of(sp[-1]) && sym_is_nullish(sp[-2])) {
+                            h = &sp[-1]; o = &sp[-2];
+                        }
+                        if (h) {
+                            uint32_t pres = sym_presence_of(*h);
+                            bool neq = opcode == OP_neq || opcode == OP_strict_neq;
+                            sp[-2].sym = 0;
+                            sp[-1].sym = 0;
+                            if (opcode == OP_strict_eq || opcode == OP_strict_neq)
+                                r = js_strict_eq_slow(ctx, sp, neq);
+                            else
+                                r = js_eq_slow(ctx, sp, neq);
+                            if (r)
+                                goto exception;
+                            sp--;
+                            sp[-1].sym = neq ? pres : sym_node(S_LNOT, SK_BOOL, pres, 0);
+                            BREAK;
+                        }
+                    }
+                    if (h) {
+                        uint32_t pres = h->sym;
+                        bool strict = opcode == OP_strict_eq || opcode == OP_strict_neq;
+                        bool neq = opcode == OP_neq || opcode == OP_strict_neq;
+                        bool dep = !strict || JS_VALUE_GET_TAG(*h) == JS_VALUE_GET_TAG(*o);
+                        sp[-2].sym = 0;
+                        sp[-1].sym = 0;
+                        if (strict)
+                            r = js_strict_eq_slow(ctx, sp, neq);
+                        else
+                            r = js_eq_slow(ctx, sp, neq);
+                        if (r)
+                            goto exception;
+                        sp--;
+                        if (dep)
+                            sp[-1].sym = neq ? pres : sym_node(S_LNOT, SK_BOOL, pres, 0);
+                        BREAK;
+                    }
+                }
+                sa = sym_operand(ctx, sp[-2]);
+                sb = sym_operand(ctx, sp[-1]);
                 if (!(sa && sb)) {
                     is_eq = opcode == OP_eq || opcode == OP_neq ||
                             opcode == OP_strict_eq || opcode == OP_strict_neq;
@@ -20910,13 +21053,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (r)
                     goto exception;
                 sp--;
+                if (sop == S_ADD && sym_tag_is_string(JS_VALUE_GET_TAG(sp[-1])))
+                    sk = SK_STR;
                 if (sa && sb && sym_is_prim(sp[-1]))
                     sp[-1].sym = sym_node(sop, sk, sa, sb);
             }
             BREAK;
         sym_unary:
             {
-                uint32_t sa = sp[-1].sym;
+                uint32_t sa = sym_is_num_or_bool(sp[-1]) ? sp[-1].sym : 0;
+                if (!sa && sym_is_prim(sp[-1]))
+                    sym_record_event(ctx, "unsupported-operand", "unary on string");
                 int r;
                 sp[-1].sym = 0;
                 sf->cur_pc = pc;
@@ -20938,9 +21085,62 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
             }
             BREAK;
+        sym_get_length:
+            {
+                JSValue obj = sp[-1], val;
+                uint32_t sa = obj.sym;
+                uint32_t tag = JS_VALUE_GET_TAG(obj);
+                sf->cur_pc = pc;
+                obj.sym = 0;
+                val = JS_GetProperty(ctx, obj, JS_ATOM_length);
+                if (unlikely(JS_IsException(val)))
+                    goto exception;
+                JS_FreeValue(ctx, sp[-1]);
+                sp[-1] = val;
+                if (sym_is_num_or_bool(val)) {
+                    if (sym_tag_is_string(tag))
+                        sp[-1].sym = sym_node(S_STRLEN, SK_NUM, sa, 0);
+                    else if (tag == JS_TAG_OBJECT && sym_kind(sa) == SK_NUM)
+                        sp[-1].sym = sa; /* array handle: shadow is the length */
+                }
+            }
+            BREAK;
+        sym_get_array_el:
+        sym_get_array_el2:
+            {
+                JSValue val;
+                uint32_t node = 0;
+                uint32_t otag = JS_VALUE_GET_TAG(sp[-2]);
+                bool two = opcode == OP_get_array_el2;
+                sf->cur_pc = pc;
+                if (sym_tag_is_string(otag) &&
+                    (sym_value(sp[-2]) || sym_value(sp[-1])) &&
+                    sym_is_num_or_bool(sp[-1])) {
+                    uint32_t ss = sym_operand(ctx, sp[-2]);
+                    uint32_t si = sym_operand(ctx, sp[-1]);
+                    if (ss && si)
+                        node = sym_node(S_STRAT, SK_STR, ss, si);
+                } else if (sym_value(sp[-1])) {
+                    sym_record_event(ctx, otag == JS_TAG_OBJECT ? "symbolic-index" : "symbolic-key",
+                                     sym_tag_is_string(JS_VALUE_GET_TAG(sp[-1])) ? "string key" : "number index");
+                }
+                val = JS_GetPropertyValue(ctx, sp[-2], sp[-1]);
+                if (two) {
+                    sp[-1] = val;
+                } else {
+                    JS_FreeValue(ctx, sp[-2]);
+                    sp[-2] = val;
+                    sp--;
+                }
+                if (unlikely(JS_IsException(val)))
+                    goto exception;
+                if (node && sym_tag_is_string(JS_VALUE_GET_TAG(val)))
+                    sp[-1].sym = node;
+            }
+            BREAK;
         sym_post:
             {
-                uint32_t sa = sp[-1].sym;
+                uint32_t sa = sym_is_num_or_bool(sp[-1]) ? sp[-1].sym : 0;
                 sp[-1].sym = 0;
                 sf->cur_pc = pc;
                 if (js_post_inc_slow(ctx, sp, opcode))
@@ -21177,6 +21377,19 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_nop):
             BREAK;
         CASE(OP_is_undefined_or_null):
+            if (unlikely(sp[-1].sym) && sym_presence_of(sp[-1])) { /* CONCOLIC */
+                uint32_t pres = sym_presence_of(sp[-1]);
+                JS_FreeValue(ctx, sp[-1]);
+                sp[-1] = JS_FALSE;
+                sp[-1].sym = sym_node(S_LNOT, SK_BOOL, pres, 0);
+                BREAK;
+            }
+            if (unlikely(sym_is_handle(sp[-1]))) { /* CONCOLIC */
+                uint32_t pres = sp[-1].sym;
+                sp[-1] = JS_TRUE;
+                sp[-1].sym = sym_node(S_LNOT, SK_BOOL, pres, 0);
+                BREAK;
+            }
             if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_UNDEFINED ||
                 JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_NULL) {
                 goto set_true;
@@ -21184,6 +21397,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 goto free_and_set_false;
             }
         CASE(OP_is_undefined):
+            if (unlikely(sp[-1].sym) && sym_presence_of(sp[-1])) { /* CONCOLIC */
+                uint32_t pres = sym_presence_of(sp[-1]);
+                JS_FreeValue(ctx, sp[-1]);
+                sp[-1] = JS_FALSE;
+                sp[-1].sym = sym_node(S_LNOT, SK_BOOL, pres, 0);
+                BREAK;
+            }
+            if (unlikely(sym_is_handle(sp[-1])) &&
+                JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_UNDEFINED) { /* CONCOLIC */
+                uint32_t pres = sp[-1].sym;
+                sp[-1] = JS_TRUE;
+                sp[-1].sym = sym_node(S_LNOT, SK_BOOL, pres, 0);
+                BREAK;
+            }
             if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_UNDEFINED) {
                 goto set_true;
             } else {
@@ -21197,6 +21424,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             }
             /* XXX: could merge to a single opcode */
         CASE(OP_typeof_is_undefined):
+            if (unlikely(sp[-1].sym) && sym_presence_of(sp[-1])) { /* CONCOLIC */
+                uint32_t pres = sym_presence_of(sp[-1]);
+                JS_FreeValue(ctx, sp[-1]);
+                sp[-1] = JS_FALSE;
+                sp[-1].sym = sym_node(S_LNOT, SK_BOOL, pres, 0);
+                BREAK;
+            }
+            if (unlikely(sym_is_handle(sp[-1])) &&
+                JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_UNDEFINED) { /* CONCOLIC */
+                uint32_t pres = sp[-1].sym;
+                sp[-1] = JS_TRUE;
+                sp[-1].sym = sym_node(S_LNOT, SK_BOOL, pres, 0);
+                BREAK;
+            }
             /* different from OP_is_undefined because of isHTMLDDA */
             if (js_operator_typeof(ctx, sp[-1]) == JS_ATOM_undefined) {
                 goto free_and_set_true;
@@ -65317,3 +65558,160 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #undef malloc
 #undef free
 #undef realloc
+
+/* ---- CONCOLIC: models of string and Math builtins ------------------------ */
+
+/* index argument: undefined counts as `dflt`; non-numbers are not modeled */
+static uint32_t sym_index_arg(JSContext *ctx, int argc, JSValueConst *argv,
+                              int i, uint32_t dflt)
+{
+    if (i >= argc || JS_IsUndefined(argv[i]))
+        return dflt;
+    if (!sym_is_num_or_bool(argv[i]))
+        return 0;
+    return sym_operand(ctx, argv[i]);
+}
+
+static bool sym_is_digit_string(JSContext *ctx, JSValueConst v)
+{
+    size_t len;
+    const char *s = JS_ToCStringLen(ctx, &len, v);
+    bool ok = s && len > 0 && len <= 15;
+    for (size_t i = 0; ok && i < len; i++)
+        ok = s[i] >= '0' && s[i] <= '9';
+    if (s)
+        JS_FreeCString(ctx, s);
+    return ok;
+}
+
+static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
+                                 JSValueConst this_obj, int argc,
+                                 JSValueConst *argv, JSValueConst ret,
+                                 bool *modeled)
+{
+    JSCFunctionType f;
+    int magic;
+    uint32_t rtag = JS_VALUE_GET_TAG(ret);
+    bool ret_str = sym_tag_is_string(rtag);
+    bool ret_int = rtag == JS_TAG_INT;
+    bool ret_bool = rtag == JS_TAG_BOOL;
+    bool ret_num = rtag == JS_TAG_INT || rtag == JS_TAG_FLOAT64;
+
+    *modeled = false;
+    if (p->class_id != JS_CLASS_C_FUNCTION)
+        return 0;
+    f = p->u.cfunc.c_function;
+    magic = p->u.cfunc.magic;
+
+    /* String.prototype methods on a string receiver */
+    if (sym_tag_is_string(JS_VALUE_GET_TAG(this_obj))) {
+        void *fn = (void *)f.generic;
+        uint32_t s, a, b;
+        if (fn == (void *)js_string_charAt || fn == (void *)js_string_charCodeAt ||
+            fn == (void *)js_string_at) {
+            *modeled = true;
+            s = sym_operand(ctx, this_obj);
+            a = sym_index_arg(ctx, argc, argv, 0, sym_num(0));
+            if (!s || !a)
+                return 0;
+            if (fn == (void *)js_string_charCodeAt)
+                return ret_int ? sym_node(S_CHARCODE, SK_NUM, s, a) : 0;
+            if (!ret_str)
+                return 0; /* at() out of range gives undefined */
+            return sym_node(fn == (void *)js_string_at ? S_AT : S_STRAT, SK_STR, s, a);
+        }
+        if (fn == (void *)js_string_indexOf && magic == 0) {
+            *modeled = true;
+            if (argc < 1 || !sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) || !ret_int)
+                return 0;
+            s = sym_operand(ctx, this_obj);
+            a = sym_operand(ctx, argv[0]);
+            b = sym_index_arg(ctx, argc, argv, 1, sym_num(0));
+            if (!s || !a || !b)
+                return 0;
+            return sym_node(S_INDEXOF, SK_NUM, s, sym_node(S_PAIR, SK_NUM, a, b));
+        }
+        if (fn == (void *)js_string_includes) {
+            *modeled = true;
+            /* position argument is not modeled */
+            if (argc != 1 || !sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) || !ret_bool)
+                return 0;
+            s = sym_operand(ctx, this_obj);
+            a = sym_operand(ctx, argv[0]);
+            if (!s || !a)
+                return 0;
+            return sym_node(magic == 0 ? S_INCLUDES : magic == 1 ? S_STARTS : S_ENDS,
+                            SK_BOOL, s, a);
+        }
+        if (fn == (void *)js_string_slice || fn == (void *)js_string_substring) {
+            *modeled = true;
+            if (!ret_str)
+                return 0;
+            s = sym_operand(ctx, this_obj);
+            if (!s)
+                return 0;
+            a = sym_index_arg(ctx, argc, argv, 0, sym_num(0));
+            b = sym_index_arg(ctx, argc, argv, 1, sym_node(S_STRLEN, SK_NUM, s, 0));
+            if (!a || !b)
+                return 0;
+            return sym_node(fn == (void *)js_string_slice ? S_SLICE : S_SUBSTRING, SK_STR,
+                            s, sym_node(S_PAIR, SK_NUM, a, b));
+        }
+        if (fn == (void *)js_string_toString) {
+            *modeled = true;
+            return this_obj.sym;
+        }
+    }
+
+    /* String(x) */
+    if ((void *)f.constructor_or_func == (void *)js_string_constructor &&
+        argc >= 1 && JS_IsUndefined(this_obj) && ret_str) {
+        *modeled = true;
+        if (sym_is_num_or_bool(argv[0]) && argv[0].sym)
+            return sym_node(S_TOSTR, SK_STR, argv[0].sym, 0);
+        if (sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])))
+            return argv[0].sym;
+        return 0;
+    }
+
+    /* Number(s) and parseInt(s[, 10]) on digit strings */
+    if (((void *)f.constructor_or_func == (void *)js_number_constructor ||
+         (void *)f.generic == (void *)js_parseInt) && argc >= 1) {
+        bool radix_ok = (void *)f.generic != (void *)js_parseInt || argc < 2 ||
+            (JS_VALUE_GET_TAG(argv[1]) == JS_TAG_INT && JS_VALUE_GET_INT(argv[1]) == 10);
+        if (sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) && argv[0].sym &&
+            radix_ok && ret_int && sym_is_digit_string(ctx, argv[0])) {
+            *modeled = true;
+            return sym_node(S_STRTOINT, SK_NUM, argv[0].sym, 0);
+        }
+        if ((void *)f.constructor_or_func == (void *)js_number_constructor &&
+            sym_is_num_or_bool(argv[0])) {
+            *modeled = true;
+            return argv[0].sym ? sym_node(S_TONUM, SK_NUM, argv[0].sym, 0) : 0;
+        }
+        return 0;
+    }
+
+    /* Math */
+    if (p->u.cfunc.cproto == JS_CFUNC_f_f && argc >= 1 && sym_is_num_or_bool(argv[0]) &&
+        argv[0].sym && ret_num) {
+        SymOp op = 0;
+        if (f.f_f == js_math_floor) op = S_FLOOR;
+        else if (f.f_f == js_math_ceil) op = S_CEIL;
+        else if (f.f_f == js_math_trunc) op = S_TRUNC;
+        else if (f.f_f == js_math_fabs) op = S_ABS;
+        if (op) {
+            *modeled = true;
+            return sym_node(op, SK_NUM, argv[0].sym, 0);
+        }
+    }
+    if ((void *)f.generic_magic == (void *)js_math_min_max && argc == 2 &&
+        sym_is_num_or_bool(argv[0]) && sym_is_num_or_bool(argv[1]) && ret_num) {
+        uint32_t a = sym_operand(ctx, argv[0]), b = sym_operand(ctx, argv[1]);
+        *modeled = true;
+        if (!a || !b)
+            return 0;
+        return sym_node(magic ? S_MAX : S_MIN, SK_NUM, a, b);
+    }
+    return 0;
+}

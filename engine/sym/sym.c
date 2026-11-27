@@ -27,8 +27,15 @@ typedef struct SymVarInfo {
     char *name;
     uint8_t kind;
     double concrete;
+    int32_t str;   /* string table index of a string var's value, or -1 */
     uint32_t node;
+    uint32_t presence; /* node of the linked "present" variable, or 0 */
 } SymVarInfo;
+
+typedef struct SymString {
+    char *s;
+    size_t len;
+} SymString;
 
 typedef struct SymEvent {
     char *kind;
@@ -48,6 +55,8 @@ static SymVarInfo vars[MAX_VARS];
 static uint32_t n_vars;
 static SymEvent events[MAX_EVENTS];
 static uint32_t n_events;
+static SymString *strs;
+static uint32_t n_strs, cap_strs;
 static bool truncated;
 
 static uint32_t push_node(SymOp op, SymKind kind, uint32_t a, uint32_t b, double c)
@@ -75,6 +84,46 @@ static uint32_t push_node(SymOp op, SymKind kind, uint32_t a, uint32_t b, double
     return n_nodes++;
 }
 
+static int32_t push_str(const char *s, size_t len)
+{
+    if (n_strs >= cap_strs) {
+        uint32_t nc = cap_strs ? cap_strs * 2 : 64;
+        SymString *ns = realloc(strs, nc * sizeof(SymString));
+        if (!ns) return -1;
+        strs = ns;
+        cap_strs = nc;
+    }
+    char *copy = malloc(len + 1);
+    if (!copy) return -1;
+    memcpy(copy, s, len);
+    copy[len] = '\0';
+    strs[n_strs].s = copy;
+    strs[n_strs].len = len;
+    return (int32_t)n_strs++;
+}
+
+uint32_t sym_str(const char *s, size_t len)
+{
+    int32_t i = push_str(s, len);
+    if (i < 0) {
+        truncated = true;
+        return 0;
+    }
+    return push_node(S_STR, SK_STR, 0, 0, i);
+}
+
+uint32_t sym_var_str(const char *name, const char *s, size_t len)
+{
+    int32_t i = push_str(s, len);
+    if (i < 0) {
+        truncated = true;
+        return 0;
+    }
+    uint32_t id = sym_var(name, SK_STR, 0);
+    if (id) vars[n_vars - 1].str = i;
+    return id;
+}
+
 uint32_t sym_var(const char *name, SymKind kind, double concrete)
 {
     if (n_vars >= MAX_VARS) {
@@ -87,6 +136,8 @@ uint32_t sym_var(const char *name, SymKind kind, double concrete)
     v->name = strdup(name ? name : "");
     v->kind = kind;
     v->concrete = concrete;
+    v->str = -1;
+    v->presence = 0;
     v->node = id;
     sym_active = true;
     return id;
@@ -106,6 +157,19 @@ uint32_t sym_node(SymOp op, SymKind kind, uint32_t a, uint32_t b)
 {
     if (!a) return 0;
     return push_node(op, kind, a, b, 0);
+}
+
+void sym_link_presence(uint32_t var, uint32_t pres)
+{
+    if (var && var < n_nodes && nodes[var].op == S_VAR)
+        vars[nodes[var].a].presence = pres;
+}
+
+uint32_t sym_presence(uint32_t id)
+{
+    if (id && id < n_nodes && nodes[id].op == S_VAR)
+        return vars[nodes[id].a].presence;
+    return 0;
 }
 
 SymKind sym_kind(uint32_t id)
@@ -176,6 +240,23 @@ static void put_str(FILE *f, const char *s)
     fputc('"', f);
 }
 
+static void put_strn(FILE *f, const char *s, size_t len)
+{
+    fputc('"', f);
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') {
+            fputc('\\', f);
+            fputc(c, f);
+        } else if (c < 0x20) {
+            fprintf(f, "\\u%04x", c);
+        } else {
+            fputc(c, f);
+        }
+    }
+    fputc('"', f);
+}
+
 static void put_num(FILE *f, double d)
 {
     if (isnan(d)) fputs("\"NaN\"", f);
@@ -192,7 +273,10 @@ void sym_dump_json(FILE *f)
         fputs("{\"name\":", f);
         put_str(f, vars[i].name);
         fprintf(f, ",\"kind\":%d,\"node\":%u,\"concrete\":", vars[i].kind, vars[i].node);
-        put_num(f, vars[i].concrete);
+        if (vars[i].str >= 0)
+            put_strn(f, strs[vars[i].str].s, strs[vars[i].str].len);
+        else
+            put_num(f, vars[i].concrete);
         fputc('}', f);
     }
     /* nodes: [op, kind, a, b, c]; index 0 is a placeholder */
@@ -202,6 +286,11 @@ void sym_dump_json(FILE *f)
         fprintf(f, ",[%d,%d,%u,%u,", n->op, n->kind, n->a, n->b);
         put_num(f, n->c);
         fputc(']', f);
+    }
+    fputs("],\"strs\":[", f);
+    for (uint32_t i = 0; i < n_strs; i++) {
+        if (i) fputc(',', f);
+        put_strn(f, strs[i].s, strs[i].len);
     }
     /* trace: [line, col, pc, node, taken] */
     fputs("],\"trace\":[", f);

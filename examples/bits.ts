@@ -10,3 +10,8 @@ export function label(n: number, name: string): string {
   // `name` is not modeled in M1: it stays concrete
   return n > 10 ? name + "!" : name;
 }
+
+/** Parameter types the schema cannot model stay concrete. */
+export function lookup(table: Map<string, number>, key: string): number {
+  return table.get(key) ?? -1;
+}

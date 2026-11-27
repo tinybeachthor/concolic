@@ -3,9 +3,12 @@
 Concolic testing for TypeScript on a patched QuickJS-ng engine, with fork-based
 snapshots for speed and an MCP server and library API for guided exploration.
 
-Status: **M1 numeric core**. `number` and `boolean` parameters are symbolic;
-the explorer solves branch conditions with Z3 and reports throws, timeouts and
-crashes. Strings, objects and arrays stay concrete until M2.
+Status: **M2 strings and structured inputs**. Parameters typed as numbers,
+booleans, strings, literal unions, plain objects, arrays, discriminated object
+unions and optionals (`T | undefined`, `T | null`, `x?:`) are symbolic. The
+explorer solves branch conditions with Z3, rebuilds structured inputs from the
+models, and reports throws, timeouts and crashes. Types with methods (`Map`,
+`Date`, class instances) and other unions stay concrete.
 
 ## Layout
 
@@ -13,23 +16,38 @@ crashes. Strings, objects and arrays stay concrete until M2.
 | --- | --- |
 | `engine/quickjs-ng/` | QuickJS-ng v0.18.0, vendored, with symbolic hooks (search `CONCOLIC`) |
 | `engine/sym/` | Expression store, branch trace and events (`sym.c`) |
-| `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.symNumber/symBool` |
+| `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
-| `packages/core` | ccrun client, SMT translation, Z3 driver, `Session` explorer |
+| `packages/core` | ccrun client, SMT translation, Z3 driver, input paths/models, `Session` explorer |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks |
 
 ## How it works
 
 `JSValue`'s 64-bit tag field is split into a 32-bit tag and a 32-bit `sym`
 shadow id, so every value carries its symbolic expression at no memory cost.
-Arithmetic, comparison and bitwise opcodes build expressions when an operand
-has a shadow, and conditional jumps record `(site, expression, taken)`. Native
-(C) functions are not modeled yet: their results come back concrete and the
-call is reported as an `unmodeled-call` event.
+Arithmetic, comparison, bitwise and string opcodes build expressions when an
+operand has a shadow, and conditional jumps record `(site, expression, taken)`.
+What a shadow means depends on the value's tag: for primitives it is the value,
+for arrays it is the length, and on `undefined`/`null` it marks an absent
+optional (the shadow is its "present" variable).
+
+Modeled builtins: `charAt`, `charCodeAt`, `at`, `indexOf`, `includes`,
+`startsWith`, `endsWith`, `slice`, `substring`, `String()`, `Number()` and
+`parseInt` on digit strings, `Math.floor/ceil/trunc/abs/min/max`. Other native
+calls with symbolic arguments return concrete results and are reported as
+`unmodeled-call` events; symbolic object keys and array indexes are reported as
+`symbolic-key` / `symbolic-index` events.
+
+Inputs are named by path (`arg0.items[2].qty`, `arg0.items.length`,
+`arg0.coupon$present`); the harness walks the schema at run time, and the
+controller applies models to those paths (`packages/core/src/inputs.ts`).
 
 Numbers are encoded per query: Int (with Real for `/`) by default, or 64-bit
-bit-vectors when the constraints involve bitwise operators.
+bit-vectors when the constraints involve bitwise operators. Strings use Z3's
+string theory with one SMT character per UTF-16 code unit. Each query is tried
+first with small values (numbers within ±10,000, short printable strings), then
+with wide ones.
 
 ## Use
 

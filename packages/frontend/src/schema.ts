@@ -1,17 +1,44 @@
 // Reads a target function's parameter types with the TypeScript compiler API
-// and turns them into an input schema the harness and controller share.
+// and turns them into an input schema shared by the harness (which makes
+// inputs symbolic) and the controller (which builds inputs from models).
 import path from "node:path";
 import ts from "typescript";
 import type { Target } from "./bundle.ts";
 
-export type ParamType = "number" | "boolean" | "unsupported";
+export type Literal = string | number | boolean;
+
+export interface FieldSchema {
+  name: string;
+  node: SchemaNode;
+}
+
+export interface ObjectSchema {
+  kind: "object";
+  fields: FieldSchema[];
+}
+
+export type SchemaNode =
+  | { kind: "number"; literals?: number[] }
+  | { kind: "boolean" }
+  | { kind: "string"; literals?: string[] }
+  | ObjectSchema
+  | { kind: "array"; element: SchemaNode; maxLength: number }
+  /** object union told apart by a literal-typed field */
+  | { kind: "union"; discriminant: string; variants: { tag: Literal; node: ObjectSchema }[] }
+  /** T | undefined (absent: "undefined") or T | null (absent: "null") */
+  | { kind: "optional"; inner: SchemaNode; absent: "undefined" | "null" }
+  | { kind: "unsupported"; tsType: string };
+
+export type ParamType = SchemaNode["kind"];
 
 export interface ParamSchema {
   /** parameter name in the source */
   name: string;
-  /** symbolic variable name used by the harness: arg<index> */
+  /** root of the symbolic variable names for this argument: arg<index> */
   varName: string;
+  /** shorthand for node.kind */
   type: ParamType;
+  node: SchemaNode;
   /** type as written by the checker, for reports */
   tsType: string;
   optional: boolean;
@@ -25,6 +52,21 @@ export interface TargetSchema {
   line: number;
 }
 
+export interface SchemaOptions {
+  tsconfig?: string;
+  /** upper bound for symbolic array lengths (default 6) */
+  maxArrayLength?: number;
+  /** nesting limit for object types (default 5) */
+  maxDepth?: number;
+}
+
+/** JSON stand-in for `undefined` inside run inputs */
+export const UNDEFINED = { $undefined: true } as const;
+
+export function isUndefinedMarker(v: unknown): boolean {
+  return v !== null && typeof v === "object" && (v as { $undefined?: unknown }).$undefined === true;
+}
+
 function loadCompilerOptions(file: string, tsconfig?: string): ts.CompilerOptions {
   const configPath = tsconfig ?? ts.findConfigFile(path.dirname(file), ts.sys.fileExists);
   if (!configPath) return { strict: true, target: ts.ScriptTarget.ES2022, allowImportingTsExtensions: true, noEmit: true };
@@ -33,25 +75,132 @@ function loadCompilerOptions(file: string, tsconfig?: string): ts.CompilerOption
   return parsed.options;
 }
 
-function classify(type: ts.Type, checker: ts.TypeChecker): { type: ParamType; optional: boolean } {
-  let optional = false;
-  let t = type;
-  if (t.isUnion()) {
-    const rest = t.types.filter((u) => !(u.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)));
-    optional = rest.length !== t.types.length;
-    // `boolean` is itself the union true | false
-    if (rest.length > 0 && rest.every((u) => u.flags & ts.TypeFlags.BooleanLike)) return { type: "boolean", optional };
-    if (rest.length === 1) t = rest[0]!;
-    else if (rest.every((u) => u.flags & ts.TypeFlags.NumberLike)) return { type: "number", optional };
-    else return { type: "unsupported", optional };
+class SchemaBuilder {
+  readonly checker: ts.TypeChecker;
+  readonly maxArrayLength: number;
+  readonly maxDepth: number;
+  readonly at: ts.Node;
+
+  constructor(checker: ts.TypeChecker, at: ts.Node, o: SchemaOptions) {
+    this.checker = checker;
+    this.at = at;
+    this.maxArrayLength = o.maxArrayLength ?? 6;
+    this.maxDepth = o.maxDepth ?? 5;
   }
-  if (t.flags & ts.TypeFlags.NumberLike) return { type: "number", optional };
-  if (t.flags & ts.TypeFlags.BooleanLike) return { type: "boolean", optional };
-  void checker;
-  return { type: "unsupported", optional };
+
+  unsupported(t: ts.Type): SchemaNode {
+    return { kind: "unsupported", tsType: this.checker.typeToString(t) };
+  }
+
+  literalOf(t: ts.Type): Literal | undefined {
+    if (t.isStringLiteral()) return t.value;
+    if (t.isNumberLiteral()) return t.value;
+    if (t.flags & ts.TypeFlags.BooleanLiteral) return this.checker.typeToString(t) === "true";
+    return undefined;
+  }
+
+  build(t: ts.Type, depth = 0): SchemaNode {
+    if (depth > this.maxDepth) return this.unsupported(t);
+    const c = this.checker;
+
+    if (t.isUnion()) {
+      const undef = t.types.some((u) => u.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void));
+      const nul = t.types.some((u) => u.flags & ts.TypeFlags.Null);
+      const rest = t.types.filter((u) => !(u.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Null)));
+      if (undef || nul) {
+        if (rest.length === 0) return this.unsupported(t);
+        const inner = rest.length === 1 ? this.build(rest[0]!, depth) : this.buildUnion(rest, t, depth);
+        return { kind: "optional", inner, absent: undef ? "undefined" : "null" };
+      }
+      return this.buildUnion(rest, t, depth);
+    }
+
+    if (t.flags & ts.TypeFlags.NumberLike) {
+      return t.isNumberLiteral() ? { kind: "number", literals: [t.value] } : { kind: "number" };
+    }
+    if (t.flags & ts.TypeFlags.StringLike) {
+      return t.isStringLiteral() ? { kind: "string", literals: [t.value] } : { kind: "string" };
+    }
+    if (t.flags & ts.TypeFlags.BooleanLike) return { kind: "boolean" };
+
+    if (c.isArrayType(t)) {
+      const el = c.getTypeArguments(t as ts.TypeReference)[0];
+      if (!el) return this.unsupported(t);
+      return { kind: "array", element: this.build(el, depth + 1), maxLength: this.maxArrayLength };
+    }
+    if (t.flags & ts.TypeFlags.Object && this.isPlainData(t)) return this.buildObject(t, depth);
+    return this.unsupported(t);
+  }
+
+  /** plain data objects only: no call signatures, methods or symbol keys (Map, Date, class instances) */
+  isPlainData(t: ts.Type): boolean {
+    if (t.getCallSignatures().length || t.getConstructSignatures().length) return false;
+    for (const prop of this.checker.getPropertiesOfType(t)) {
+      if (prop.flags & ts.SymbolFlags.Method || prop.name.startsWith("__@")) return false;
+      const decl = prop.valueDeclaration ?? prop.declarations?.[0] ?? this.at;
+      if (this.checker.getTypeOfSymbolAtLocation(prop, decl).getCallSignatures().length) return false;
+    }
+    return true;
+  }
+
+  buildObject(t: ts.Type, depth: number): ObjectSchema {
+    const fields: FieldSchema[] = [];
+    for (const prop of this.checker.getPropertiesOfType(t)) {
+      const decl = prop.valueDeclaration ?? prop.declarations?.[0] ?? this.at;
+      const pt = this.checker.getTypeOfSymbolAtLocation(prop, decl);
+      let node = this.build(pt, depth + 1);
+      // optional property without `undefined` in its type (exactOptionalPropertyTypes off)
+      if (prop.flags & ts.SymbolFlags.Optional && node.kind !== "optional") {
+        node = { kind: "optional", inner: node, absent: "undefined" };
+      }
+      fields.push({ name: prop.name, node });
+    }
+    return { kind: "object", fields };
+  }
+
+  buildUnion(types: ts.Type[], whole: ts.Type, depth: number): SchemaNode {
+    if (types.length === 1) return this.build(types[0]!, depth);
+    if (types.every((u) => u.flags & ts.TypeFlags.BooleanLike)) return { kind: "boolean" };
+    if (types.every((u) => u.isStringLiteral())) {
+      return { kind: "string", literals: types.map((u) => (u as ts.StringLiteralType).value) };
+    }
+    if (types.every((u) => u.isNumberLiteral())) {
+      return { kind: "number", literals: types.map((u) => (u as ts.NumberLiteralType).value) };
+    }
+    // discriminated object union: a field with a distinct literal in every member
+    if (types.every((u) => u.flags & ts.TypeFlags.Object)) {
+      const first = this.checker.getPropertiesOfType(types[0]!);
+      for (const cand of first) {
+        const tags = types.map((u) => {
+          const p = this.checker.getPropertyOfType(u, cand.name);
+          if (!p) return undefined;
+          return this.literalOf(this.checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration ?? this.at));
+        });
+        if (tags.some((x) => x === undefined) || new Set(tags).size !== tags.length) continue;
+        const all = tags as Literal[];
+        const domain: SchemaNode =
+          typeof all[0] === "string"
+            ? { kind: "string", literals: all as string[] }
+            : typeof all[0] === "number"
+              ? { kind: "number", literals: all as number[] }
+              : { kind: "boolean" };
+        return {
+          kind: "union",
+          discriminant: cand.name,
+          variants: types.map((u, i) => {
+            const obj = this.buildObject(u, depth);
+            // the discriminant ranges over every tag, so one variable can flip variants
+            obj.fields = obj.fields.map((f) => (f.name === cand.name ? { name: f.name, node: domain } : f));
+            return { tag: all[i]!, node: obj };
+          }),
+        };
+      }
+    }
+    return this.unsupported(whole);
+  }
 }
 
-export function extractSchema(target: Target, opts: { tsconfig?: string } = {}): TargetSchema {
+export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetSchema {
   const file = path.resolve(target.file);
   const program = ts.createProgram([file], loadCompilerOptions(file, opts.tsconfig));
   const checker = program.getTypeChecker();
@@ -66,24 +215,50 @@ export function extractSchema(target: Target, opts: { tsconfig?: string } = {}):
   if (!decl) throw new Error(`no declaration for ${target.exportName}`);
   const sig = checker.getSignaturesOfType(checker.getTypeOfSymbolAtLocation(sym, decl), ts.SignatureKind.Call)[0];
   if (!sig) throw new Error(`export ${target.exportName} is not callable`);
+  const builder = new SchemaBuilder(checker, decl, opts);
 
   const params = sig.getParameters().map((p, i): ParamSchema => {
     const pdecl = p.valueDeclaration as ts.ParameterDeclaration | undefined;
     const ptype = checker.getTypeOfSymbolAtLocation(p, pdecl ?? decl);
-    const c = classify(ptype, checker);
+    let node = builder.build(ptype);
+    const optional = !!pdecl?.questionToken || !!pdecl?.initializer;
+    if (optional && node.kind !== "optional") node = { kind: "optional", inner: node, absent: "undefined" };
     return {
       name: p.name,
       varName: `arg${i}`,
-      type: c.type,
+      type: node.kind,
+      node,
       tsType: checker.typeToString(ptype),
-      optional: c.optional || !!pdecl?.questionToken || !!pdecl?.initializer,
+      optional: node.kind === "optional",
     };
   });
   const line = decl.getSourceFile().getLineAndCharacterOfPosition(decl.getStart()).line + 1;
   return { file, exportName: target.exportName, params, line };
 }
 
-/** Initial concrete input for a schema: zeros and falses. */
+/** Default concrete value for a schema node (absent for optionals). */
+export function defaultValue(node: SchemaNode): unknown {
+  switch (node.kind) {
+    case "number":
+      return node.literals?.[0] ?? 0;
+    case "boolean":
+      return false;
+    case "string":
+      return node.literals?.[0] ?? "";
+    case "object":
+      return Object.fromEntries(node.fields.map((f) => [f.name, defaultValue(f.node)]));
+    case "array":
+      return [];
+    case "union":
+      return defaultValue(node.variants[0]!.node);
+    case "optional":
+      return node.absent === "null" ? null : UNDEFINED;
+    case "unsupported":
+      return UNDEFINED;
+  }
+}
+
+/** Initial concrete input for a schema. */
 export function defaultArgs(schema: TargetSchema): unknown[] {
-  return schema.params.map((p) => (p.type === "number" ? 0 : p.type === "boolean" ? false : null));
+  return schema.params.map((p) => defaultValue(p.node));
 }

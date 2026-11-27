@@ -21,8 +21,8 @@ describe("Session (M1)", () => {
       expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
       expect(rep.frontier.diverged).toBe(0);
       expect(s.nondeterministic).toBe(0);
-      // Math.floor is reported as unmodeled, at its source line
-      expect(s.unmodeled().some((e) => e.detail === "floor" && e.source?.line === 11)).toBe(true);
+      // Math.floor and the template literal are modeled since M2
+      expect(s.unmodeled()).toEqual([]);
     } finally {
       await s.close();
     }
@@ -42,12 +42,71 @@ describe("Session (M1)", () => {
     }
   });
 
-  it("keeps unsupported parameters concrete", async () => {
+  it("explores string parameters", async () => {
     const s = await Session.create({ file: ex("bits.ts"), exportName: "label" });
     try {
       const rep = await s.explore({ maxRuns: 20 });
       expect(rep.coverage.sidesCovered).toBe(2);
-      expect(s.runs.some((r) => r.status === "return" && r.value === null)).toBe(true);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+describe("Session (M2)", () => {
+  async function explore(file: string, exportName: string, maxRuns = 300) {
+    const s = await Session.create({ file: ex(file), exportName });
+    const rep = await s.explore({ maxRuns, timeMs: 60_000 });
+    return { s, rep };
+  }
+
+  it("parses strings to reach a planted bug", async () => {
+    const { s, rep } = await explore("strings.ts", "parseDuration");
+    try {
+      const bug = rep.newFindings.find((f) => f.message === "planted: day overflow");
+      expect(bug).toBeDefined();
+      const input = bug!.args[0] as string;
+      expect(input).toMatch(/^\d{3,6}d$/);
+      expect(parseInt(input, 10)).toBeGreaterThan(365);
+      expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
+      expect(rep.frontier.diverged).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("flips literal unions and optional parameters", async () => {
+    const { s, rep } = await explore("strings.ts", "formatLog");
+    try {
+      expect(rep.newFindings.map((f) => f.message)).toEqual(["planted: error without code"]);
+      expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
+      expect(rep.frontier.diverged).toBe(0);
+      expect(s.unmodeled().map((e) => e.detail)).toContain("toUpperCase");
+      // every run uses one of the declared levels
+      for (const r of s.runs) expect(["debug", "info", "warn", "error"]).toContain(r.args[0]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("builds structured inputs to reach a deep planted bug", async () => {
+    const { s, rep } = await explore("orders.ts", "orderTotal", 500);
+    try {
+      const bug = rep.newFindings.find((f) => f.message === "planted: free express order");
+      expect(bug).toBeDefined();
+      const order = bug!.args[0] as {
+        id: string;
+        items: { qty: number; price: number }[];
+        shipping: { kind: string; zip?: string; express?: boolean };
+      };
+      expect(order.id.startsWith("ord_")).toBe(true);
+      expect(order.items.length).toBeGreaterThan(2);
+      expect(order.shipping).toMatchObject({ kind: "delivery", express: true });
+      expect(order.shipping.zip).toHaveLength(5);
+      // the input reproduces the bug
+      expect((await s.runInput(bug!.args)).error?.message).toBe("planted: free express order");
+      expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
+      expect(rep.frontier.diverged).toBe(0);
     } finally {
       await s.close();
     }

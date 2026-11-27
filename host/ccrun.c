@@ -141,12 +141,86 @@ static JSValue js_cc_sym_bool(JSContext *ctx, JSValueConst this_val,
     return v;
 }
 
+/* __cc.symString(name, value) -> string with a fresh symbolic variable */
+static JSValue js_cc_sym_string(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    size_t len;
+    if (argc < 2 || !JS_IsString(argv[1]))
+        return JS_ThrowTypeError(ctx, "symString(name, string)");
+    const char *name = JS_ToCString(ctx, argv[0]);
+    const char *str = JS_ToCStringLen(ctx, &len, argv[1]);
+    JSValue v = JS_DupValue(ctx, argv[1]);
+    v.sym = sym_var_str(name, str ? str : "", str ? len : 0);
+    if (str) JS_FreeCString(ctx, str);
+    if (name) JS_FreeCString(ctx, name);
+    sym_keep_ret = true;
+    return v;
+}
+
+/* __cc.symArray(name, array) -> the same array whose length is the symbolic
+   variable `name` (reads of .length see it) */
+static JSValue js_cc_sym_array(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    int64_t len;
+    if (argc < 2 || !JS_IsArray(argv[1]))
+        return JS_ThrowTypeError(ctx, "symArray(name, array)");
+    if (JS_GetLength(ctx, argv[1], &len))
+        return JS_EXCEPTION;
+    const char *name = JS_ToCString(ctx, argv[0]);
+    JSValue v = JS_DupValue(ctx, argv[1]);
+    v.sym = sym_var(name, SK_NUM, (double)len);
+    if (name) JS_FreeCString(ctx, name);
+    sym_keep_ret = true;
+    return v;
+}
+
+/* __cc.symAbsent(name, isNull) -> undefined (or null) carrying the boolean
+   variable `name` = "the value is present" (false in this run) */
+static JSValue js_cc_sym_absent(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "symAbsent(name, isNull)");
+    const char *name = JS_ToCString(ctx, argv[0]);
+    JSValue v = argc > 1 && JS_ToBool(ctx, argv[1]) > 0 ? JS_NULL : JS_UNDEFINED;
+    v.sym = sym_var(name, SK_BOOL, 0);
+    if (name) JS_FreeCString(ctx, name);
+    sym_keep_ret = true;
+    return v;
+}
+
+/* __cc.symPresent(name, value) -> value, marked as a present optional:
+   the boolean variable `name` (true here) is linked to the value so that
+   comparisons with undefined/null stay symbolic */
+static JSValue js_cc_sym_present(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    if (argc < 2)
+        return JS_ThrowTypeError(ctx, "symPresent(name, value)");
+    const char *name = JS_ToCString(ctx, argv[0]);
+    uint32_t pres = sym_var(name, SK_BOOL, 1);
+    JSValue v = JS_DupValue(ctx, argv[1]);
+    if (name) JS_FreeCString(ctx, name);
+    if (v.sym)
+        sym_link_presence(v.sym, pres);
+    else if (JS_IsObject(v))
+        v.sym = pres;
+    sym_keep_ret = true;
+    return v;
+}
+
 static void install_natives(JSContext *ctx)
 {
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue cc = JS_GetPropertyStr(ctx, global, "__cc");
     JS_SetPropertyStr(ctx, cc, "symNumber", JS_NewCFunction(ctx, js_cc_sym_number, "symNumber", 2));
     JS_SetPropertyStr(ctx, cc, "symBool", JS_NewCFunction(ctx, js_cc_sym_bool, "symBool", 2));
+    JS_SetPropertyStr(ctx, cc, "symString", JS_NewCFunction(ctx, js_cc_sym_string, "symString", 2));
+    JS_SetPropertyStr(ctx, cc, "symArray", JS_NewCFunction(ctx, js_cc_sym_array, "symArray", 2));
+    JS_SetPropertyStr(ctx, cc, "symAbsent", JS_NewCFunction(ctx, js_cc_sym_absent, "symAbsent", 2));
+    JS_SetPropertyStr(ctx, cc, "symPresent", JS_NewCFunction(ctx, js_cc_sym_present, "symPresent", 2));
     JS_FreeValue(ctx, cc);
     JS_FreeValue(ctx, global);
 }
@@ -370,6 +444,7 @@ int main(int argc, char **argv)
 
     eval_or_die(ctx, (const char *)prelude_js, prelude_js_len, "<prelude>");
     install_natives(ctx);
+    JS_SymSetSkipFilename(ctx, "<prelude>");
 
     size_t blen;
     char *bundle = read_file(argv[1], &blen);

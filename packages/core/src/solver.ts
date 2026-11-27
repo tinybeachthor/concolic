@@ -2,7 +2,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
 export type SatResult = "sat" | "unsat" | "unknown";
-export type ModelValue = number | boolean;
+export type ModelValue = number | boolean | string;
 
 export interface SolveResult {
   status: SatResult;
@@ -40,8 +40,18 @@ function parseSExprs(text: string): SExpr[] {
   return out;
 }
 
+/** decodes an SMT-LIB string literal ("" escapes a quote, \u{X} a code unit) */
+export function decodeStrLit(tok: string): string {
+  const body = tok.slice(1, -1).replace(/""/g, '"');
+  return body.replace(/\\u\{([0-9a-fA-F]{1,5})\}|\\u([0-9a-fA-F]{4})/g, (_m, a: string, b: string) => {
+    const cp = parseInt(a ?? b, 16);
+    return cp > 0xffff ? String.fromCodePoint(cp) : String.fromCharCode(cp);
+  });
+}
+
 function evalValue(e: SExpr): ModelValue {
   if (typeof e === "string") {
+    if (e.startsWith('"')) return decodeStrLit(e);
     if (e === "true") return true;
     if (e === "false") return false;
     // bit-vectors are signed two's complement
@@ -75,9 +85,10 @@ function parenBalance(s: string): number {
 export class Solver {
   #proc: ChildProcessWithoutNullStreams;
   #buf = "";
-  #waiters: { want: "line" | "sexpr"; resolve: (s: string) => void; reject: (e: Error) => void }[] = [];
+  #waiters: { marker: string; resolve: (s: string) => void; reject: (e: Error) => void }[] = [];
   #dead: Error | undefined;
   #queue: Promise<unknown> = Promise.resolve();
+  #seq = 0;
 
   constructor(opts: SolverOptions = {}) {
     this.#proc = spawn(opts.z3Path ?? "z3", ["-in", "-smt2"], { stdio: "pipe" });
@@ -104,9 +115,11 @@ export class Solver {
     this.#proc.stdin.write(cmd + "\n");
   }
 
-  #read(want: "line" | "sexpr"): Promise<string> {
+  /** output up to the line `marker` (sent with `(echo ...)`) */
+  #readUntil(marker: string): Promise<string> {
     return new Promise((resolve, reject) => {
-      this.#waiters.push({ want, resolve, reject });
+      if (this.#dead) return reject(this.#dead);
+      this.#waiters.push({ marker, resolve, reject });
       this.#drain();
     });
   }
@@ -114,74 +127,54 @@ export class Solver {
   #drain(): void {
     while (this.#waiters.length) {
       const w = this.#waiters[0]!;
-      this.#buf = this.#buf.replace(/^\s+/, "");
-      if (w.want === "line") {
-        const i = this.#buf.indexOf("\n");
-        if (i < 0) return;
-        const line = this.#buf.slice(0, i).trim();
-        this.#buf = this.#buf.slice(i + 1);
-        this.#waiters.shift();
-        if (line.startsWith("(error")) w.reject(new Error(`z3: ${line}`));
-        else w.resolve(line);
-      } else {
-        if (!this.#buf.startsWith("(")) {
-          const i = this.#buf.indexOf("\n");
-          if (i < 0) return;
-          const line = this.#buf.slice(0, i);
-          this.#buf = this.#buf.slice(i + 1);
-          this.#waiters.shift();
-          w.reject(new Error(`z3: unexpected ${line}`));
-          continue;
-        }
-        // read lines until the parens balance
-        let end = -1;
-        let pos = 0;
-        while (true) {
-          const i = this.#buf.indexOf("\n", pos);
-          if (i < 0) break;
-          if (parenBalance(this.#buf.slice(0, i)) === 0) {
-            end = i;
-            break;
-          }
-          pos = i + 1;
-        }
-        if (end < 0) return;
-        const expr = this.#buf.slice(0, end);
-        this.#buf = this.#buf.slice(end + 1);
-        this.#waiters.shift();
-        if (expr.startsWith("(error")) w.reject(new Error(`z3: ${expr}`));
-        else w.resolve(expr);
-      }
+      const re = new RegExp(`(^|\\n)${w.marker}\\r?\\n`);
+      const m = re.exec(this.#buf);
+      if (!m) return;
+      const chunk = this.#buf.slice(0, m.index);
+      this.#buf = this.#buf.slice(m.index + m[0].length);
+      this.#waiters.shift();
+      w.resolve(chunk);
     }
   }
 
   /**
    * Checks `declarations + assertions` in a fresh scope and returns values
-   * for `vars` (SMT names) when sat. Calls are serialized.
+   * for `vars` (SMT names) when sat. Calls are serialized; each is one round
+   * trip ending in an echo marker, so error output cannot desynchronize
+   * later calls. Solver errors reject the promise.
    */
   check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult> {
     const run = async (): Promise<SolveResult> => {
       const t0 = performance.now();
-      this.#send("(push 1)");
-      for (const d of declarations) this.#send(d);
-      for (const a of assertions) this.#send(`(assert ${a})`);
-      this.#send("(check-sat)");
-      let status: SatResult;
+      const marker = `@@done${++this.#seq}`;
+      const cmds = ["(push 1)", ...declarations, ...assertions.map((a) => `(assert ${a})`), "(check-sat)"];
+      if (vars.length) cmds.push(`(get-value (${vars.join(" ")}))`);
+      cmds.push("(pop 1)", `(echo "${marker}")`);
+      this.#send(cmds.join("\n"));
+      const out = parseSExprs(await this.#readUntil(marker));
+
+      let status: SatResult | undefined;
+      const errors: string[] = [];
       const model = new Map<string, ModelValue>();
-      try {
-        const line = await this.#read("line");
-        status = line === "sat" || line === "unsat" ? line : "unknown";
-        if (status === "sat" && vars.length) {
-          this.#send(`(get-value (${vars.join(" ")}))`);
-          const [pairs] = parseSExprs(await this.#read("sexpr"));
-          for (const pair of (pairs ?? []) as SExpr[]) {
-            const [name, value] = pair as SExpr[];
-            model.set(String(name), evalValue(value!));
+      for (const e of out) {
+        if (typeof e === "string") {
+          if (!status && (e === "sat" || e === "unsat" || e === "unknown")) status = e;
+          continue;
+        }
+        if (e[0] === "error") {
+          errors.push(String(e[1] ?? ""));
+          continue;
+        }
+        if (status === "sat") {
+          for (const pair of e) {
+            if (!Array.isArray(pair) || pair.length !== 2) continue;
+            model.set(String(pair[0]), evalValue(pair[1]!));
           }
         }
-      } finally {
-        this.#send("(pop 1)");
       }
+      // get-value after unsat/unknown always errors; only other errors matter
+      const real = status === "sat" || !status ? errors : errors.filter((m) => !/model is not available/.test(m));
+      if (!status || real.length) throw new Error(`z3: ${real.join("; ") || "no check-sat result"}`);
       return { status, model, ms: performance.now() - t0 };
     };
     const p = this.#queue.then(run, run);

@@ -9,8 +9,18 @@ import { originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { bundleTarget, defaultArgs, extractSchema, type TargetSchema } from "../../frontend/src/index.ts";
-import { Solver } from "./solver.ts";
-import { SmtTranslator, smtVarName, SymKind, usesBitwise, type NumberSort, type SymTrace } from "./sym.ts";
+import { applyModel, nodeForVar } from "./inputs.ts";
+import { Solver, type ModelValue } from "./solver.ts";
+import {
+  SmtTranslator,
+  smtVarName,
+  strLit,
+  SymKind,
+  usesBitwise,
+  type NumberSort,
+  type SymTrace,
+  type SymVar,
+} from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus } from "./zygote.ts";
 
 export type Strategy = "coverage" | "dfs" | "bfs";
@@ -117,7 +127,10 @@ export interface ExploreReport {
   frontier: Record<SideStatus, number>;
 }
 
-const SMALL_BOUND = 10_000;
+/** first solver tier: small numbers and short printable strings */
+const SMALL = { number: 10_000, strLen: 12, chars: ["\\u{20}", "\\u{7e}"] };
+/** second tier (character bounds are SMT-LIB escapes) */
+const LARGE = { strLen: 256, chars: ["\\u{0}", "\\u{ffff}"] };
 
 export class Session {
   readonly schema: TargetSchema;
@@ -128,6 +141,8 @@ export class Session {
   readonly findingsByKey = new Map<string, Finding>();
   readonly events = new Map<string, UnmodeledEvent>();
   solverCalls = 0;
+  /** solver errors (malformed queries), most recent last */
+  readonly solverErrors: string[] = [];
   nondeterministic = 0;
 
   #root: TreeNode = { children: [undefined, undefined], status: [undefined, undefined] };
@@ -198,7 +213,10 @@ export class Session {
     this.runs.push(rec);
     if (sym) {
       for (const [line, col, pc, , taken] of sym.trace) this.#noteSite(`${line}:${col}:${pc}`, line, col, taken === 1);
-      for (const ev of sym.events) this.#noteEvent(ev.kind, ev.detail, ev.line, ev.col, ev.count);
+      for (const ev of sym.events) {
+        // line 0: raised outside the bundle (e.g. while encoding the result)
+        if (ev.line > 0) this.#noteEvent(ev.kind, ev.detail, ev.line, ev.col, ev.count);
+      }
     }
     this.#addToTree(rec);
     if (forItem) forItem.status = this.#reached(rec, forItem) ? "seen" : "diverged";
@@ -326,31 +344,71 @@ export class Session {
       const c = tr.branch(node, taken === 1);
       if (c) prefix.push(c);
     }
-    const numVars = sym.vars.filter((v) => v.kind === SymKind.NUM).map((v) => v.name);
     const allVars = sym.vars.map((v) => smtVarName(v.name));
     const decls = tr.declarations();
+    const domains = sym.vars.flatMap((v) => this.#domain(v, tr));
 
-    for (const bound of [SMALL_BOUND, this.opts.numberBound]) {
-      const bounds = numVars.map((v) => tr.bound(v, bound));
+    for (const tier of ["small", "large"] as const) {
+      const bounds = sym.vars.flatMap((v) => this.#bounds(v, tr, tier));
       this.solverCalls++;
-      const res = await this.#solver.check(decls, [...bounds, ...prefix, target], allVars);
+      let res;
+      try {
+        res = await this.#solver.check(decls, [...domains, ...bounds, ...prefix, target], allVars);
+      } catch (e) {
+        item.status = "unsupported";
+        this.solverErrors.push(String((e as Error).message));
+        return null;
+      }
       if (res.status === "sat") {
-        const args = [...base.args];
-        sym.vars.forEach((v) => {
-          const idx = this.schema.params.findIndex((p) => p.varName === v.name);
+        const byName = new Map<string, ModelValue>();
+        for (const v of sym.vars) {
           const val = res.model.get(smtVarName(v.name));
-          if (idx >= 0 && val !== undefined) args[idx] = val;
-        });
-        return args;
+          if (val !== undefined) byName.set(v.name, val);
+        }
+        return applyModel(base.args, this.schema, byName);
       }
       if (res.status === "unknown") {
         item.status = "unknown";
         return null;
       }
-      if (bound >= this.opts.numberBound) break;
     }
     item.status = "infeasible";
     return null;
+  }
+
+  /** constraints every model must satisfy: literal unions, array lengths */
+  #domain(v: SymVar, tr: SmtTranslator): string[] {
+    const r = nodeForVar(this.schema, v.name);
+    if (!r) return [];
+    const name = smtVarName(v.name);
+    if (r.path.role === "length" && r.node.kind === "array") {
+      return [tr.bound(v.name, r.node.maxLength), tr.numberSort === "BV" ? `(bvsge ${name} (_ bv0 64))` : `(>= ${name} 0)`];
+    }
+    if (r.path.role !== "value") return [];
+    let lits: string[] | undefined;
+    if (r.node.kind === "string") lits = r.node.literals?.map(strLit);
+    if (r.node.kind === "number" && r.node.literals) {
+      // fractional literals have no Int/BV encoding; leave such domains open
+      if (tr.numberSort !== "Real" && !r.node.literals.every(Number.isInteger)) return [];
+      lits = r.node.literals.map((l) => (tr.numberSort === "BV" ? numBV(l) : numInt(l, tr.numberSort)));
+    }
+    if (!lits?.length) return [];
+    return [`(or ${lits.map((l) => `(= ${name} ${l})`).join(" ")})`];
+  }
+
+  /** size limits per solver tier */
+  #bounds(v: SymVar, tr: SmtTranslator, tier: "small" | "large"): string[] {
+    const name = smtVarName(v.name);
+    if (v.kind === SymKind.STR) {
+      const t = tier === "small" ? SMALL : LARGE;
+      return [`(<= (str.len ${name}) ${t.strLen})`, `(str.in_re ${name} (re.* (re.range "${t.chars[0]}" "${t.chars[1]}")))`];
+    }
+    if (v.kind === SymKind.NUM) {
+      const r = nodeForVar(this.schema, v.name);
+      if (r?.path.role === "length") return [];
+      return [tr.bound(v.name, tier === "small" ? SMALL.number : this.opts.numberBound)];
+    }
+    return [];
   }
 
   #pick(strategy: Strategy): FrontierItem | undefined {
@@ -435,4 +493,13 @@ export class Session {
   unmodeled(): UnmodeledEvent[] {
     return [...this.events.values()];
   }
+}
+
+function numInt(n: number, sort: NumberSort): string {
+  if (sort === "Real") return n < 0 ? `(- ${-n}.0)` : `${n}.0`;
+  return n < 0 ? `(- ${-n})` : `${n}`;
+}
+
+function numBV(n: number): string {
+  return n < 0 ? `(bvneg (_ bv${-n} 64))` : `(_ bv${n} 64)`;
 }

@@ -1,0 +1,269 @@
+// Symbolic variable names are paths into the run input, created by the
+// harness symbolizer (packages/frontend/src/bundle.ts):
+//   arg0               the first argument
+//   arg0.user.name     an object field
+//   arg0.items[2]      an array element
+//   arg0.items.length  an array's length
+//   arg0.note$present  whether an optional value is present
+// This module resolves those paths against the schema and applies solver
+// models to the concrete input.
+import {
+  defaultValue,
+  isUndefinedMarker,
+  UNDEFINED,
+  type SchemaNode,
+  type TargetSchema,
+} from "../../frontend/src/index.ts";
+import type { ModelValue } from "./solver.ts";
+
+export type Step = { field: string } | { index: number };
+
+export interface VarPath {
+  param: number;
+  steps: Step[];
+  role: "value" | "length" | "present";
+}
+
+export function parseVarName(name: string): VarPath | undefined {
+  let rest = name;
+  let role: VarPath["role"] = "value";
+  if (rest.endsWith("$present")) {
+    role = "present";
+    rest = rest.slice(0, -"$present".length);
+  }
+  const m = /^arg(\d+)/.exec(rest);
+  if (!m) return undefined;
+  const steps: Step[] = [];
+  const re = /\.([^.[\]$]+)|\[(\d+)\]/y;
+  re.lastIndex = m[0].length;
+  let t: RegExpExecArray | null;
+  while (re.lastIndex < rest.length && (t = re.exec(rest))) {
+    steps.push(t[1] !== undefined ? { field: t[1] } : { index: Number(t[2]) });
+  }
+  if (re.lastIndex !== rest.length && rest.length !== m[0].length) return undefined;
+  return { param: Number(m[1]), steps, role };
+}
+
+/** strips optional wrappers */
+function unwrap(node: SchemaNode): SchemaNode {
+  return node.kind === "optional" ? unwrap(node.inner) : node;
+}
+
+function fieldNode(node: SchemaNode, name: string): SchemaNode | undefined {
+  const n = unwrap(node);
+  if (n.kind === "object") return n.fields.find((f) => f.name === name)?.node;
+  if (n.kind === "union") {
+    for (const v of n.variants) {
+      const f = v.node.fields.find((x) => x.name === name);
+      if (f) return f.node;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Schema node a variable refers to: the leaf for values, the array for
+ * lengths, the optional for presence.
+ */
+export function nodeForVar(schema: TargetSchema, name: string): { node: SchemaNode; path: VarPath } | undefined {
+  const path = parseVarName(name);
+  if (!path) return undefined;
+  let node: SchemaNode | undefined = schema.params[path.param]?.node;
+  const steps = [...path.steps];
+  // ".length" on an array is the length variable, not a field
+  if (path.role === "value" && steps.length) {
+    const last = steps[steps.length - 1]!;
+    if ("field" in last && last.field === "length") {
+      let n: SchemaNode | undefined = node;
+      for (const s of steps.slice(0, -1)) n = n && ("field" in s ? fieldNode(n, s.field) : elementNode(n));
+      if (n && unwrap(n).kind === "array") {
+        path.role = "length";
+        path.steps = steps.slice(0, -1);
+        return { node: unwrap(n), path };
+      }
+    }
+  }
+  for (const s of steps) {
+    if (!node) return undefined;
+    node = "field" in s ? fieldNode(node, s.field) : elementNode(node);
+  }
+  if (!node) return undefined;
+  return { node: path.role === "present" ? node : unwrap(node), path };
+}
+
+function elementNode(node: SchemaNode): SchemaNode | undefined {
+  const n = unwrap(node);
+  return n.kind === "array" ? n.element : undefined;
+}
+
+// ---- applying models --------------------------------------------------------
+
+function clone<T>(v: T): T {
+  return structuredClone(v);
+}
+
+function isAbsent(v: unknown): boolean {
+  return v === null || v === undefined || isUndefinedMarker(v);
+}
+
+/**
+ * Walks to the container of the last step. With `create`, absent optionals
+ * on the way are filled with defaults; otherwise a missing container aborts.
+ */
+function locate(
+  args: unknown[],
+  schema: TargetSchema,
+  path: VarPath,
+  steps: Step[],
+  create: boolean,
+): { holder: Record<string | number, unknown>; key: string | number; node: SchemaNode } | undefined {
+  let holder: Record<string | number, unknown> = args as unknown as Record<number, unknown>;
+  let key: string | number = path.param;
+  let node: SchemaNode | undefined = schema.params[path.param]?.node;
+  for (const s of steps) {
+    if (!node) return undefined;
+    let cur = holder[key];
+    if (node.kind === "optional") {
+      if (isAbsent(cur)) {
+        if (!create) return undefined;
+        cur = defaultValue(node.inner);
+        holder[key] = cur;
+      }
+      node = node.inner;
+    }
+    if ("field" in s) {
+      if (cur === null || typeof cur !== "object") return undefined;
+      node = fieldNode(node, s.field);
+      holder = cur as Record<string, unknown>;
+      key = s.field;
+    } else {
+      if (!Array.isArray(cur) || s.index >= cur.length) return undefined;
+      node = elementNode(node);
+      holder = cur as unknown as Record<number, unknown>;
+      key = s.index;
+    }
+  }
+  return node ? { holder, key, node } : undefined;
+}
+
+/**
+ * Value for an optional that the model just made present. A branch on an
+ * absent value is modeled as "is present", which is also what `if (x)`
+ * records, so the new value is truthy where the type allows it.
+ */
+export function presentValue(node: SchemaNode): unknown {
+  switch (node.kind) {
+    case "boolean":
+      return true;
+    case "number":
+      return node.literals?.find((l) => l !== 0) ?? node.literals?.[0] ?? 1;
+    case "string":
+      return node.literals?.find((l) => l !== "") ?? node.literals?.[0] ?? "a";
+    default:
+      return defaultValue(node);
+  }
+}
+
+function setUnionTag(obj: unknown, node: SchemaNode, field: string, value: ModelValue): unknown {
+  const u = unwrap(node);
+  if (u.kind !== "union" || u.discriminant !== field) return undefined;
+  const variant = u.variants.find((v) => v.tag === value);
+  if (!variant) return undefined;
+  const fresh = defaultValue(variant.node) as Record<string, unknown>;
+  const old = obj !== null && typeof obj === "object" ? (obj as Record<string, unknown>) : {};
+  for (const f of variant.node.fields) if (f.name in old && f.name !== field) fresh[f.name] = old[f.name];
+  fresh[field] = value;
+  return fresh;
+}
+
+/**
+ * Returns a copy of `args` with the model applied. Structure (presence,
+ * lengths, union variants) is applied before leaf values so a leaf never
+ * recreates structure the model removed.
+ */
+export function applyModel(
+  args: unknown[],
+  schema: TargetSchema,
+  model: Map<string, ModelValue>,
+): unknown[] {
+  const out = clone(args);
+  const entries = [...model].map(([name, value]) => ({ name, value, path: parseVarName(name) }));
+  const structural = (e: (typeof entries)[number]) => {
+    const r = e.path && nodeForVar(schema, e.name);
+    if (!r) return 2;
+    if (r.path.role !== "value") return 0;
+    // union discriminant
+    const parent = r.path.steps.slice(0, -1);
+    const last = r.path.steps[r.path.steps.length - 1];
+    if (last && "field" in last) {
+      let n: SchemaNode | undefined = schema.params[r.path.param]?.node;
+      for (const s of parent) n = n && ("field" in s ? fieldNode(n, s.field) : elementNode(n));
+      if (n && unwrap(n).kind === "union" && (unwrap(n) as { discriminant: string }).discriminant === last.field) return 0;
+    }
+    return 1;
+  };
+  entries.sort((a, b) => structural(a) - structural(b) || a.name.split(/[.[]/).length - b.name.split(/[.[]/).length);
+
+  for (const e of entries) {
+    const r = nodeForVar(schema, e.name);
+    if (!r) continue;
+    const { path } = r;
+    if (path.role === "present") {
+      const loc = locate(out, schema, path, path.steps, true);
+      if (!loc || loc.node.kind !== "optional") continue;
+      const cur = loc.holder[loc.key];
+      if (e.value === true && isAbsent(cur)) loc.holder[loc.key] = presentValue(loc.node.inner);
+      if (e.value === false) loc.holder[loc.key] = loc.node.absent === "null" ? null : UNDEFINED;
+      continue;
+    }
+    if (path.role === "length") {
+      const loc = locate(out, schema, path, path.steps, true);
+      if (!loc) continue;
+      const arrNode = unwrap(loc.node);
+      if (arrNode.kind !== "array") continue;
+      let cur = loc.holder[loc.key];
+      if (!Array.isArray(cur)) cur = [];
+      const arr = cur as unknown[];
+      const n = Math.max(0, Math.min(Number(e.value), arrNode.maxLength));
+      while (arr.length < n) arr.push(defaultValue(arrNode.element));
+      arr.length = n;
+      loc.holder[loc.key] = arr;
+      continue;
+    }
+    // values: never create structure here
+    const parentSteps = path.steps.slice(0, -1);
+    const last = path.steps[path.steps.length - 1];
+    if (last && "field" in last) {
+      const loc = locate(out, schema, path, parentSteps, false);
+      if (!loc) continue;
+      let obj = loc.holder[loc.key];
+      if (loc.node.kind === "optional") {
+        if (isAbsent(obj)) continue;
+      }
+      const retagged = setUnionTag(obj, loc.node, last.field, e.value);
+      if (retagged !== undefined) {
+        loc.holder[loc.key] = retagged;
+        continue;
+      }
+      if (obj === null || typeof obj !== "object") continue;
+      const fnode = fieldNode(loc.node, last.field);
+      if (!fnode) continue;
+      // fields of a different union variant than the current one are dropped
+      const u = unwrap(loc.node);
+      if (u.kind === "union") {
+        const tag = (obj as Record<string, unknown>)[u.discriminant];
+        const variant = u.variants.find((v) => v.tag === tag);
+        if (!variant?.node.fields.some((f) => f.name === last.field)) continue;
+      }
+      const target = obj as Record<string, unknown>;
+      if (fnode.kind === "optional" && isAbsent(target[last.field])) continue;
+      target[last.field] = e.value;
+      continue;
+    }
+    const loc = locate(out, schema, path, path.steps, false);
+    if (!loc) continue;
+    if (loc.node.kind === "optional" && isAbsent(loc.holder[loc.key])) continue;
+    loc.holder[loc.key] = e.value;
+  }
+  return out;
+}

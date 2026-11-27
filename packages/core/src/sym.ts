@@ -9,12 +9,17 @@ export const SymOp = {
   LT: 19, LE: 20, GT: 21, GE: 22,
   EQ: 23, NE: 24, SEQ: 25, SNE: 26,
   LNOT: 27,
+  STR: 28, PAIR: 29, STRLEN: 30, STRAT: 31, AT: 32, CHARCODE: 33,
+  INDEXOF: 34, INCLUDES: 35, STARTS: 36, ENDS: 37, SLICE: 38, SUBSTRING: 39,
+  TOSTR: 40, STRTOINT: 41,
+  FLOOR: 42, CEIL: 43, TRUNC: 44, ABS: 45, MIN: 46, MAX: 47,
 } as const;
 export type SymOp = (typeof SymOp)[keyof typeof SymOp];
 
 export const SymKind = {
   NUM: 0,
   BOOL: 1,
+  STR: 2,
 } as const;
 export type SymKind = (typeof SymKind)[keyof typeof SymKind];
 
@@ -25,7 +30,8 @@ export interface SymVar {
   name: string;
   kind: SymKind;
   node: number;
-  concrete: SymNumber;
+  /** a string for string variables */
+  concrete: SymNumber | string;
 }
 
 /** [op, kind, a, b, c] */
@@ -45,6 +51,8 @@ export interface SymTrace {
   vars: SymVar[];
   /** index 0 is a placeholder */
   nodes: (SymNode | 0)[];
+  /** string table for STR constants */
+  strs: string[];
   trace: SymBranch[];
   events: SymEvent[];
   truncated: boolean;
@@ -67,7 +75,7 @@ export function toNumber(n: SymNumber): number {
 //          used when a query touches bitwise operators (Int<->BV conversion
 //          is very slow in Z3). `/` and fractional constants are unsupported.
 
-export type Sort = "Int" | "Real" | "Bool" | "BV";
+export type Sort = "Int" | "Real" | "Bool" | "BV" | "String";
 export interface Term {
   s: string;
   sort: Sort;
@@ -86,6 +94,21 @@ export function smtVarName(name: string): string {
 
 function bigLit(n: bigint): string {
   return n < 0n ? `(- ${-n})` : `${n}`;
+}
+
+/**
+ * SMT-LIB string literal. Each UTF-16 code unit becomes one SMT character,
+ * so str.len matches JS .length.
+ */
+export function strLit(s: string): string {
+  let out = '"';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0x22) out += '""';
+    else if (c >= 0x20 && c <= 0x7e && c !== 0x5c) out += s[i];
+    else out += `\\u{${c.toString(16)}}`;
+  }
+  return out + '"';
 }
 
 function bvLit(n: bigint): string {
@@ -130,7 +153,7 @@ export function usesBitwise(trace: SymTrace, roots: number[]): boolean {
     if (!n) continue;
     const [op, , a, b] = n;
     if (BITWISE.has(op)) return true;
-    if (op !== SymOp.VAR && op !== SymOp.NUM && op !== SymOp.BOOL) stack.push(a, b);
+    if (op !== SymOp.VAR && op !== SymOp.NUM && op !== SymOp.BOOL && op !== SymOp.STR) stack.push(a, b);
   }
   return false;
 }
@@ -154,7 +177,10 @@ export class SmtTranslator {
   /** declarations for every input variable in the trace */
   declarations(): string[] {
     return this.trace.vars.map(
-      (v) => `(declare-const ${smtVarName(v.name)} ${v.kind === SymKind.BOOL ? "Bool" : this.#numSortDecl()})`,
+      (v) =>
+        `(declare-const ${smtVarName(v.name)} ${
+          v.kind === SymKind.BOOL ? "Bool" : v.kind === SymKind.STR ? "String" : this.#numSortDecl()
+        })`,
     );
   }
 
@@ -202,10 +228,12 @@ export class SmtTranslator {
       case "Int": return `(not (= ${t.s} 0))`;
       case "Real": return `(not (= ${t.s} 0.0))`;
       case "BV": return `(not (= ${t.s} (_ bv0 64)))`;
+      case "String": return `(not (= ${t.s} ""))`;
     }
   }
 
   toNum(t: Term): Term {
+    if (t.sort === "String") throw new Unsupported("string to number coercion");
     if (t.sort !== "Bool") return t;
     switch (this.numberSort) {
       case "Int": return { s: `(ite ${t.s} 1 0)`, sort: "Int" };
@@ -227,6 +255,35 @@ export class SmtTranslator {
     if (x.sort === y.sort) return [x, y, x.sort];
     if (x.sort === "BV" || y.sort === "BV") throw new Unsupported("mixed bit-vector and real terms");
     return [this.toReal(x), this.toReal(y), "Real"];
+  }
+
+  /** an integer-valued term (string indexes, lengths) */
+  #int(t: Term): string {
+    const n = this.toNum(t);
+    if (n.sort !== "Int") throw new Unsupported(`string index of sort ${n.sort}`);
+    return n.s;
+  }
+
+  #str(t: Term): string {
+    if (t.sort !== "String") throw new Unsupported(`expected a string, got ${t.sort}`);
+    return t.s;
+  }
+
+  /** JS ToString for numbers and booleans */
+  toStr(t: Term): string {
+    switch (t.sort) {
+      case "String": return t.s;
+      case "Bool": return `(ite ${t.s} "true" "false")`;
+      case "Int": return `(ite (>= ${t.s} 0) (str.from_int ${t.s}) (str.++ "-" (str.from_int (- ${t.s}))))`;
+      default: throw new Unsupported(`ToString of ${t.sort}`);
+    }
+  }
+
+  /** the two operands of a PAIR node */
+  #pair(id: number): [Term, Term] {
+    const n = this.trace.nodes[id];
+    if (!n || n[0] !== SymOp.PAIR) throw new Unsupported("malformed argument pair");
+    return [this.term(n[2]), this.term(n[3])];
   }
 
   /** ToInt32 as a 32-bit vector */
@@ -257,7 +314,8 @@ export class SmtTranslator {
       case SymOp.VAR: {
         const v = this.trace.vars[a];
         if (!v) throw new Unsupported(`missing var ${a}`);
-        return { s: smtVarName(v.name), sort: v.kind === SymKind.BOOL ? "Bool" : this.numberSort };
+        const sort: Sort = v.kind === SymKind.BOOL ? "Bool" : v.kind === SymKind.STR ? "String" : this.numberSort;
+        return { s: smtVarName(v.name), sort };
       }
       case SymOp.NUM:
         return numLit(toNumber(c), this.numberSort);
@@ -266,6 +324,13 @@ export class SmtTranslator {
       case SymOp.ADD:
       case SymOp.SUB:
       case SymOp.MUL: {
+        if (op === SymOp.ADD) {
+          const ta = this.term(a);
+          const tb = this.term(b);
+          if (ta.sort === "String" || tb.sort === "String") {
+            return { s: `(str.++ ${this.toStr(ta)} ${this.toStr(tb)})`, sort: "String" };
+          }
+        }
         const [x, y, sort] = this.unify(this.term(a), this.term(b));
         const f =
           sort === "BV"
@@ -324,7 +389,13 @@ export class SmtTranslator {
       case SymOp.LE:
       case SymOp.GT:
       case SymOp.GE: {
-        const [x, y, sort] = this.unify(this.term(a), this.term(b));
+        const ta = this.term(a);
+        const tb = this.term(b);
+        if (ta.sort === "String" && tb.sort === "String") {
+          const [l, r] = op === SymOp.LT || op === SymOp.LE ? [ta.s, tb.s] : [tb.s, ta.s];
+          return { s: `(${op === SymOp.LT || op === SymOp.GT ? "str.<" : "str.<="} ${l} ${r})`, sort: "Bool" };
+        }
+        const [x, y, sort] = this.unify(ta, tb);
         const f =
           sort === "BV"
             ? op === SymOp.LT ? "bvslt" : op === SymOp.LE ? "bvsle" : op === SymOp.GT ? "bvsgt" : "bvsge"
@@ -340,8 +411,11 @@ export class SmtTranslator {
         const strict = op === SymOp.SEQ || op === SymOp.SNE;
         const neg = op === SymOp.NE || op === SymOp.SNE;
         let eq: string;
+        const isStr = (t: Term) => t.sort === "String";
         if (ta.sort === "Bool" && tb.sort === "Bool") eq = `(= ${ta.s} ${tb.s})`;
+        else if (isStr(ta) && isStr(tb)) eq = `(= ${ta.s} ${tb.s})`;
         else if (strict && (ta.sort === "Bool") !== (tb.sort === "Bool")) eq = "false";
+        else if (strict && isStr(ta) !== isStr(tb)) eq = "false";
         else {
           const [x, y] = this.unify(ta, tb);
           eq = `(= ${x.s} ${y.s})`;
@@ -350,6 +424,94 @@ export class SmtTranslator {
       }
       case SymOp.LNOT:
         return { s: `(not ${this.toBool(this.term(a))})`, sort: "Bool" };
+
+      // ---- strings ----
+      case SymOp.STR: {
+        const str = this.trace.strs?.[toNumber(c as SymNumber)];
+        if (str === undefined) throw new Unsupported(`missing string ${String(c)}`);
+        return { s: strLit(str), sort: "String" };
+      }
+      case SymOp.STRLEN:
+        if (this.numberSort === "BV") throw new Unsupported("string length in bit-vector mode");
+        return { s: `(str.len ${this.#str(this.term(a))})`, sort: "Int" };
+      case SymOp.STRAT:
+        return { s: `(str.at ${this.#str(this.term(a))} ${this.#int(this.term(b))})`, sort: "String" };
+      case SymOp.AT: {
+        const str = this.#str(this.term(a));
+        const i = this.#int(this.term(b));
+        return { s: `(str.at ${str} (ite (< ${i} 0) (+ (str.len ${str}) ${i}) ${i}))`, sort: "String" };
+      }
+      case SymOp.CHARCODE:
+        return {
+          s: `(str.to_code (str.at ${this.#str(this.term(a))} ${this.#int(this.term(b))}))`,
+          sort: "Int",
+        };
+      case SymOp.INDEXOF: {
+        const [t, from] = this.#pair(b);
+        const f = this.#int(from);
+        return {
+          s: `(str.indexof ${this.#str(this.term(a))} ${this.#str(t)} (ite (< ${f} 0) 0 ${f}))`,
+          sort: "Int",
+        };
+      }
+      case SymOp.INCLUDES:
+        return { s: `(str.contains ${this.#str(this.term(a))} ${this.#str(this.term(b))})`, sort: "Bool" };
+      case SymOp.STARTS:
+        return { s: `(str.prefixof ${this.#str(this.term(b))} ${this.#str(this.term(a))})`, sort: "Bool" };
+      case SymOp.ENDS:
+        return { s: `(str.suffixof ${this.#str(this.term(b))} ${this.#str(this.term(a))})`, sort: "Bool" };
+      case SymOp.SLICE:
+      case SymOp.SUBSTRING: {
+        const str = this.#str(this.term(a));
+        const [ta, tb] = this.#pair(b);
+        const x = this.#int(ta);
+        const y = this.#int(tb);
+        const len = `(str.len ${str})`;
+        let st: string;
+        let en: string;
+        if (op === SymOp.SLICE) {
+          // negative indexes count from the end; both clamp to [0, len]
+          const norm = (v: string) => `(ite (< ${v} 0) (ite (< (+ ${len} ${v}) 0) 0 (+ ${len} ${v})) (ite (> ${v} ${len}) ${len} ${v}))`;
+          st = norm(x);
+          en = norm(y);
+        } else {
+          // clamp to [0, len], then order the two ends
+          const clamp = (v: string) => `(ite (< ${v} 0) 0 (ite (> ${v} ${len}) ${len} ${v}))`;
+          const cx = clamp(x);
+          const cy = clamp(y);
+          st = `(ite (<= ${cx} ${cy}) ${cx} ${cy})`;
+          en = `(ite (<= ${cx} ${cy}) ${cy} ${cx})`;
+        }
+        return { s: `(str.substr ${str} ${st} (ite (> ${en} ${st}) (- ${en} ${st}) 0))`, sort: "String" };
+      }
+      case SymOp.TOSTR:
+        return { s: this.toStr(this.term(a)), sort: "String" };
+      case SymOp.STRTOINT:
+        if (this.numberSort === "BV") throw new Unsupported("string to number in bit-vector mode");
+        return { s: `(str.to_int ${this.#str(this.term(a))})`, sort: "Int" };
+
+      // ---- Math ----
+      case SymOp.FLOOR:
+      case SymOp.CEIL:
+      case SymOp.TRUNC: {
+        const x = this.toNum(this.term(a));
+        if (x.sort !== "Real") return x; // integers are their own floor
+        if (op === SymOp.FLOOR) return { s: `(to_int ${x.s})`, sort: "Int" };
+        if (op === SymOp.CEIL) return { s: `(- (to_int (- ${x.s})))`, sort: "Int" };
+        return { s: `(ite (>= ${x.s} 0.0) (to_int ${x.s}) (- (to_int (- ${x.s}))))`, sort: "Int" };
+      }
+      case SymOp.ABS: {
+        const x = this.toNum(this.term(a));
+        if (x.sort === "BV") return { s: `(ite (bvslt ${x.s} (_ bv0 64)) (bvneg ${x.s}) ${x.s})`, sort: "BV" };
+        if (x.sort === "Int") return { s: `(abs ${x.s})`, sort: "Int" };
+        return { s: `(ite (< ${x.s} 0.0) (- ${x.s}) ${x.s})`, sort: "Real" };
+      }
+      case SymOp.MIN:
+      case SymOp.MAX: {
+        const [x, y, sort] = this.unify(this.term(a), this.term(b));
+        const lt = sort === "BV" ? `(bvslt ${x.s} ${y.s})` : `(< ${x.s} ${y.s})`;
+        return { s: op === SymOp.MIN ? `(ite ${lt} ${x.s} ${y.s})` : `(ite ${lt} ${y.s} ${x.s})`, sort };
+      }
       default:
         throw new Unsupported(`op ${op as number} (kind ${kind})`);
     }
