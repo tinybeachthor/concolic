@@ -3,6 +3,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import type { SymTrace } from "./sym.ts";
 
 export type RunStatus = "return" | "throw" | "timeout" | "hang" | "crash" | "error";
 
@@ -21,6 +22,8 @@ export interface RunResult {
   value?: unknown;
   error?: RunError;
   logs: string[];
+  /** symbolic trace; absent if the run produced none */
+  sym?: SymTrace;
 }
 
 export interface ZygoteOptions {
@@ -130,6 +133,7 @@ export class Zygote {
       value: body.value,
       error: body.error,
       logs: body.logs ?? [],
+      sym: msg.sym ?? undefined,
     });
   }
 

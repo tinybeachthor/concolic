@@ -14,7 +14,10 @@
  *   {"event":"ready","pid":N,"setupMs":X}
  *   {"event":"fatal","error":"..."}
  *   {"event":"pong"}
- *   {"event":"result","id":ID,"ms":X,"exit":{...},"body":{...}}
+ *   {"event":"result","id":ID,"ms":X,"exit":{...},"body":{...},"sym":{...}}
+ *
+ * The child writes its body JSON, a newline, then the symbolic trace JSON
+ * (see engine/sym/sym.h) to a pipe; the parent forwards both.
  */
 #include <errno.h>
 #include <signal.h>
@@ -28,6 +31,7 @@
 #include <unistd.h>
 
 #include "quickjs.h"
+#include "sym.h"
 #include "prelude.h" /* generated: prelude_js, prelude_js_len */
 
 static double now_ms(void)
@@ -103,6 +107,62 @@ static int interrupt_handler(JSContext *ctx, void *opaque)
     return 0;
 }
 
+static void write_all(int fd, const char *buf, size_t len);
+
+/* ---- natives: symbolic inputs ------------------------------------------ */
+
+/* __cc.symNumber(name, value) -> value with a fresh symbolic variable */
+static JSValue js_cc_sym_number(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    double d;
+    if (argc < 2 || JS_ToFloat64(ctx, &d, argv[1]))
+        return JS_ThrowTypeError(ctx, "symNumber(name, value)");
+    const char *name = JS_ToCString(ctx, argv[0]);
+    JSValue v = JS_NewNumber(ctx, d);
+    v.sym = sym_var(name, SK_NUM, d);
+    if (name) JS_FreeCString(ctx, name);
+    sym_keep_ret = true;
+    return v;
+}
+
+/* __cc.symBool(name, value) -> boolean with a fresh symbolic variable */
+static JSValue js_cc_sym_bool(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    if (argc < 2)
+        return JS_ThrowTypeError(ctx, "symBool(name, value)");
+    int b = JS_ToBool(ctx, argv[1]);
+    const char *name = JS_ToCString(ctx, argv[0]);
+    JSValue v = JS_NewBool(ctx, b > 0);
+    v.sym = sym_var(name, SK_BOOL, b > 0);
+    if (name) JS_FreeCString(ctx, name);
+    sym_keep_ret = true;
+    return v;
+}
+
+static void install_natives(JSContext *ctx)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue cc = JS_GetPropertyStr(ctx, global, "__cc");
+    JS_SetPropertyStr(ctx, cc, "symNumber", JS_NewCFunction(ctx, js_cc_sym_number, "symNumber", 2));
+    JS_SetPropertyStr(ctx, cc, "symBool", JS_NewCFunction(ctx, js_cc_sym_bool, "symBool", 2));
+    JS_FreeValue(ctx, cc);
+    JS_FreeValue(ctx, global);
+}
+
+/* writes "\n" + trace JSON after the body */
+static void write_sym(int out_fd)
+{
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *mf = open_memstream(&buf, &len);
+    fputc('\n', mf);
+    sym_dump_json(mf);
+    fclose(mf);
+    write_all(out_fd, buf, len);
+}
+
 /* ---- child: execute one run -------------------------------------------- */
 
 static void write_all(int fd, const char *buf, size_t len)
@@ -152,6 +212,7 @@ static void child_run(JSContext *ctx, int out_fd, const char *input,
     if (g_timed_out) {
         static const char body[] = "{\"status\":\"timeout\"}";
         write_all(out_fd, body, sizeof(body) - 1);
+        write_sym(out_fd);
         _exit(0);
     }
     if (JS_IsException(st)) {
@@ -164,6 +225,7 @@ static void child_run(JSContext *ctx, int out_fd, const char *input,
         fputs("}}", mf);
         fclose(mf);
         write_all(out_fd, body, len);
+        write_sym(out_fd);
         _exit(0);
     }
 
@@ -178,6 +240,7 @@ static void child_run(JSContext *ctx, int out_fd, const char *input,
     } else {
         write_all(out_fd, s, len);
     }
+    write_sym(out_fd);
     _exit(0);
 }
 
@@ -232,14 +295,21 @@ static void serve_run(JSContext *ctx, char *args)
         printf("{\"signal\":%d}", WTERMSIG(status));
     else
         printf("{\"code\":%d}", WEXITSTATUS(status));
+    char *nl = memchr(body, '\n', len);
+    size_t body_len = nl ? (size_t)(nl - body) : len;
     fputs(",\"body\":", stdout);
-    if (len > 0) {
-        fwrite(body, 1, len, stdout);
+    if (body_len > 0) {
+        fwrite(body, 1, body_len, stdout);
     } else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) {
         fputs("{\"status\":\"timeout\"}", stdout);
     } else {
         fputs("{\"status\":\"crash\"}", stdout);
     }
+    fputs(",\"sym\":", stdout);
+    if (nl && len - body_len > 1)
+        fwrite(nl + 1, 1, len - body_len - 1, stdout);
+    else
+        fputs("null", stdout);
     fputs("}\n", stdout);
     fflush(stdout);
     free(body);
@@ -299,6 +369,7 @@ int main(int argc, char **argv)
     if (!ctx) fatal("cannot create context");
 
     eval_or_die(ctx, (const char *)prelude_js, prelude_js_len, "<prelude>");
+    install_natives(ctx);
 
     size_t blen;
     char *bundle = read_file(argv[1], &blen);

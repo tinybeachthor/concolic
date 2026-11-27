@@ -324,12 +324,16 @@ typedef union JSValueUnion {
     int32_t short_big_int;
 } JSValueUnion;
 
+/* CONCOLIC: the upper 32 bits of the old int64 tag hold a symbolic shadow
+   id (0 = concrete). Every copy of a JSValue carries it for free. */
 typedef struct JSValue {
     JSValueUnion u;
-    int64_t tag;
+    int32_t tag;
+    uint32_t sym;
 } JSValue;
 
-#define JS_VALUE_GET_TAG(v) ((int32_t)(v).tag)
+#define JS_VALUE_GET_TAG(v) ((v).tag)
+#define JS_VALUE_GET_SYM(v) ((v).sym)
 /* same as JS_VALUE_GET_TAG, but return JS_TAG_FLOAT64 with NaN boxing */
 #define JS_VALUE_GET_NORM_TAG(v) JS_VALUE_GET_TAG(v)
 #define JS_VALUE_GET_INT(v) ((int)(v).u.uint64)
@@ -345,6 +349,7 @@ static inline JSValue JS_MKPTR(int64_t tag, void *ptr)
     JSValue v;
     v.u.ptr = ptr;
     v.tag = tag;
+    v.sym = 0;
     return v;
 }
 static inline JSValue JS_MKVAL(int64_t tag, int32_t int32)
@@ -352,6 +357,7 @@ static inline JSValue JS_MKVAL(int64_t tag, int32_t int32)
     JSValue v;
     v.u.uint64 = (uint32_t)int32;
     v.tag = tag;
+    v.sym = 0;
     return v;
 }
 static inline JSValue JS_MKNAN(void)
@@ -359,6 +365,7 @@ static inline JSValue JS_MKNAN(void)
     JSValue v;
     v.u.float64 = NAN;
     v.tag = JS_TAG_FLOAT64;
+    v.sym = 0;
     return v;
 }
 /* provide as macros for consistency and backward compat reasons */
@@ -377,6 +384,7 @@ static inline JSValue __JS_NewFloat64(double d)
 {
     JSValue v;
     v.tag = JS_TAG_FLOAT64;
+    v.sym = 0;
     v.u.float64 = d;
     return v;
 }
