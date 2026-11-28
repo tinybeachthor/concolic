@@ -309,6 +309,27 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   may leave the item's path but often reaches the side from elsewhere; if
   even the branch alone is unsat, the item is infeasible.
 
+- **Leaving loops out** (`packages/core/src/loops.ts`; off by default,
+  `loopFree: true` turns it on): a trace is one path, so a failed query may
+  only mean the loops on it went round the wrong number of times. Before the
+  branch-alone attempt, a side that is still uncovered is asked for without
+  the conditions of the loops on the path (calls made from a loop body count
+  as the loop). Unsat proves the item infeasible, since the query is only
+  weaker; a model is run as a plain input. At most twice per branch side.
+  This does not make exact queries cheaper (dropping loop conditions and
+  then falling back to the full query was slower on the logged corpus), and
+  it cannot add iterations to a value the loop accumulates, such as a
+  running total. Invariants for the integers a loop computes (bounds the
+  path entails, a counter's stride) in place of their terms were tried too
+  and removed: of 29 such queries per benchmark run none gave an input that
+  reached its side. It is off because it does not pay on the benchmarks
+  (stopping at the coverage plateau, one run each way): no added coverage or
+  findings, and the config loader lost 6 branch sides (35 to 29, in each of
+  three runs). Its runs change the search path and the plateau comes before
+  those sides; with a fixed 30 s budget both reach 35. Of 92 attempts, 7
+  took the wanted side and none proved an open item infeasible.
+  `parseDuration` reached its plateau about twice as soon.
+
 - **Gradual refinements** (`packages/core/src/refine.ts`, after the
   refinement types of [Flux](https://flux-rs.github.io/flux/)): each input
   variable gets a refinement in a small domain (number bounds with
@@ -372,8 +393,8 @@ nothing measurable.
 `concretize`, `bv`, `optimistic`, `refine`, `refineHints`,
 `quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
-on the examples and jshttp/cookie, and `--compare` prints the difference to
-an earlier run. `scripts/bench-queries.ts` replays logged queries
+on the examples and jshttp/cookie (`--loop-free` turns that attempt on), and
+`--compare` prints the difference to an earlier run. `scripts/bench-queries.ts` replays logged queries
 (`CONCOLIC_SMT_LOG`) through the string theory and the bit-vector encoding
 (`--bv-solver` picks who solves the latter) and reports time per outcome and
 any disagreement (a bit-vector model that fails the original query, or
@@ -386,8 +407,8 @@ bit-vector unsat where the string theory finds a model);
 labeled by target (`file#export`): runs and run durations, solver queries by
 solver/outcome/tier and their durations, cache hits, watchdog restarts,
 portfolio wins, findings, V8 replay verdicts, resume results, unmodeled
-operations, query sizes before slicing, after it and after refinement, the
-refinement loop (`concolic_refine_*`: queries by resolving stage, queries
+operations, loop-free attempts, query sizes before slicing, after it and
+after refinement, the refinement loop (`concolic_refine_*`: queries by resolving stage, queries
 decided without a solver, time in the pass, atoms by class, "?" atoms and
 undecided checks by op, lazy rounds), explore durations, and
 gauges for covered branch sides, frontier items, live states and

@@ -53,6 +53,12 @@ export const metrics = {
     "Queries for a flipped branch alone, after the full query failed (result: sat, unsat, scope, unknown, error).",
     ["target", "result"],
   ),
+  loopFree: counter(
+    "concolic_loop_free_queries_total",
+    "Queries without the conditions of the loops on the path, after the full query failed.",
+    ["target", "result"],
+  ),
+  loopFreeReached: counter("concolic_loop_free_reached_total", "Runs of loop-free models that took the wanted side.", ["target"]),
   concretized: counter("concolic_concretized_queries_total", "Queries retried or sent with variables pinned to current values.", ["target", "reason"]),
   refineDecided: counter("concolic_refine_decided_total", "Queries the refinement pass answered with no solver call.", ["target", "outcome"]),
   refineResolved: counter(

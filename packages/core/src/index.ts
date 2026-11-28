@@ -16,3 +16,4 @@ export * from "./refine.ts";
 export * from "./relate.ts";
 export * from "./charset.ts";
 export * from "./absint.ts";
+export * from "./loops.ts";
