@@ -1,0 +1,153 @@
+// Exploration benchmark: time to coverage plateau and to findings, and where
+// solver time goes, on a fixed set of targets.
+//
+//   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
+//                                 [--out file.json] [--compare base.json]
+//
+// Each target is explored once (up to --time seconds, or until coverage
+// plateaus); coverage over time and when each finding was first hit are
+// rebuilt from the runs' timestamps. V8 replay is off: this measures
+// exploration only.
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Session, type SolverStats } from "../packages/core/src/index.ts";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+
+interface Target {
+  file: string;
+  exportName: string;
+}
+
+const TARGETS: Target[] = [
+  ["classify.ts", "quote"],
+  ["bits.ts", "checksum"],
+  ["strings.ts", "parseDuration"],
+  ["strings.ts", "formatLog"],
+  ["orders.ts", "orderTotal"],
+  ["deep.ts", "pipeline"],
+  ["text.ts", "parseFlag"],
+  ["text.ts", "total"],
+  ["text.ts", "strictness"],
+  ["node/config.ts", "loadPort"],
+  ["real/cookie/harness.ts", "parseCookieTarget"],
+  ["real/cookie/harness.ts", "parseSetCookieTarget"],
+  ["real/cookie/harness.ts", "roundTripCookie"],
+  ["real/cookie/harness.ts", "roundTripSetCookie"],
+].map(([f, e]) => ({ file: `examples/${f}`, exportName: e! }));
+
+export interface TargetResult {
+  target: string;
+  runs: number;
+  elapsedMs: number;
+  stopped?: string;
+  sidesCovered: number;
+  sidesTotal: number;
+  /** elapsed ms when coverage last grew */
+  plateauMs: number;
+  /** finding key -> elapsed ms when first seen */
+  findings: Record<string, number>;
+  /** [elapsed ms, sides covered] whenever coverage grew */
+  curve: [number, number][];
+  solver: SolverStats;
+}
+
+function arg(name: string): string | undefined {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+}
+
+async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau"): Promise<TargetResult> {
+  const s = await Session.create({
+    file: path.join(root, t.file),
+    exportName: t.exportName,
+    ledgerDir: mkdtempSync(path.join(os.tmpdir(), "concolic-bench-")),
+    replayOnV8: false,
+  });
+  try {
+    const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until });
+    // coverage over time, rebuilt from the runs in order
+    const covered = new Set<string>();
+    const curve: [number, number][] = [];
+    for (const r of s.runs) {
+      const n = covered.size;
+      for (const [site, taken] of r.decisions) covered.add(`${site}|${taken}`);
+      if (covered.size > n) curve.push([Math.round(r.t), covered.size]);
+    }
+    const findings: Record<string, number> = {};
+    for (const f of s.findings()) {
+      const key = `${f.kind}: ${f.message?.replace(/"[^"]*"/g, '"…"').slice(0, 80)}`;
+      findings[key] = Math.round(s.runs[f.firstRun]?.t ?? rep.elapsedMs);
+    }
+    return {
+      target: `${t.file}#${t.exportName}`,
+      runs: s.runs.length,
+      elapsedMs: Math.round(rep.elapsedMs),
+      stopped: rep.stopped,
+      sidesCovered: rep.coverage.sidesCovered,
+      sidesTotal: rep.coverage.sidesTotal,
+      plateauMs: curve.at(-1)?.[0] ?? 0,
+      findings,
+      curve,
+      solver: s.solverStats,
+    };
+  } finally {
+    await s.close();
+  }
+}
+
+function fmtMs(ms: number | undefined): string {
+  if (ms === undefined) return "—";
+  return ms >= 10_000 ? `${(ms / 1000).toFixed(0)}s` : ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+}
+
+function summary(r: TargetResult): string {
+  const o = r.solver.byOutcome;
+  return [
+    r.target.padEnd(48),
+    `${r.sidesCovered}/${r.sidesTotal}`.padStart(8),
+    `plateau ${fmtMs(r.plateauMs)}`.padEnd(14),
+    `stop ${fmtMs(r.elapsedMs)} ${r.stopped ?? ""}`.padEnd(18),
+    `runs ${r.runs}`.padEnd(10),
+    `solver ${fmtMs(Math.round(r.solver.ms))} (${r.solver.calls}: sat ${o.sat.n}, unsat ${o.unsat.n}, unknown ${o.unknown.n} = ${fmtMs(Math.round(o.unknown.ms))})`,
+  ].join(" ");
+}
+
+function compare(base: TargetResult[], cur: TargetResult[]): void {
+  const byName = new Map(base.map((r) => [r.target, r]));
+  console.log("\ntarget                                           coverage    plateau          stop              solver calls      findings (first seen)");
+  for (const r of cur) {
+    const b = byName.get(r.target);
+    if (!b) continue;
+    const pct = (a: number, x: number) => (x ? `${a < x ? "" : "+"}${Math.round(((a - x) / x) * 100)}%` : "");
+    const keys = new Set([...Object.keys(b.findings), ...Object.keys(r.findings)]);
+    const fs = [...keys].map((k) => `${fmtMs(b.findings[k])}→${fmtMs(r.findings[k])}`).join(" ");
+    console.log(
+      [
+        r.target.padEnd(48),
+        `${b.sidesCovered}→${r.sidesCovered}`.padEnd(11),
+        `${fmtMs(b.plateauMs)}→${fmtMs(r.plateauMs)} ${pct(r.plateauMs, b.plateauMs)}`.padEnd(16),
+        `${fmtMs(b.elapsedMs)}→${fmtMs(r.elapsedMs)}`.padEnd(17),
+        `${b.solver.calls}→${r.solver.calls}`.padEnd(17),
+        fs,
+      ].join(" "),
+    );
+  }
+}
+
+const timeMs = Number(arg("--time") ?? 30) * 1000;
+const until = (arg("--until") ?? "budget") as "budget" | "plateau";
+const only = arg("--only");
+const out = arg("--out");
+const base = arg("--compare");
+const results: TargetResult[] = [];
+for (const t of TARGETS) {
+  if (only && !only.split(",").some((o) => `${t.file}#${t.exportName}`.includes(o))) continue;
+  const r = await benchTarget(t, timeMs, until);
+  results.push(r);
+  console.log(summary(r));
+}
+if (out) writeFileSync(out, JSON.stringify(results, null, 1));
+if (base) compare(JSON.parse(readFileSync(base, "utf8")) as TargetResult[], results);

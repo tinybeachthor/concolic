@@ -3,7 +3,7 @@
 Concolic testing for TypeScript on a patched QuickJS-ng engine, with fork-based
 snapshots for speed and an MCP server and library API for guided exploration.
 
-Status: **M5 Node layer and V8 replay** (all planned milestones). Parameters typed as numbers, booleans,
+Status: **M5 Node layer and V8 replay**, plus solver speedups and a CI mode (see "Making solving cheap" and "CI"). Parameters typed as numbers, booleans,
 strings, literal unions, unions of primitive types (`boolean | "lax"`), plain
 objects, arrays, discriminated object unions and optionals (`T | undefined`,
 `T | null`, `x?:`) are symbolic. The explorer solves branch conditions with Z3
@@ -28,7 +28,8 @@ finding is replayed on real Node (V8) to tell bugs from engine artifacts. Types 
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
 | `packages/core` | ccrun client, SMT translation, Z3 driver, input paths/models, assumptions, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
-| `examples/` | Targets with planted bugs, used by tests and benchmarks |
+| `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, for CI |
+| `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles |
 
 ## How it works
 
@@ -67,7 +68,7 @@ Each query runs in a fresh solver context (`(reset)`: Z3's string solver slows
 down a lot on state left by earlier queries) with a budget of about 1 s per
 check (`solverTimeoutMs`). The budget is a resource limit (Z3 `rlimit`, cvc5
 `rlimit-per`), so results do not depend on machine load; a wall-clock
-watchdog restarts a solver that stops counting.
+watchdog (10× the budget plus 2 s) restarts a solver that stops counting; in the race, once one solver gives up the others get one more budget of time.
 When `cvc5` is on the PATH, every query goes to both solvers and the first
 decisive answer wins; on string constraints each settles many queries the
 other times out on. Queries using Z3-only syntax (`seq.map` for case mapping,
@@ -179,6 +180,89 @@ the server's working directory. Exported tests run with:
 ```bash
 npx vitest run --root .concolic/tests
 ```
+
+`--metrics-port N` (or `CONCOLIC_METRICS_PORT`) serves Prometheus metrics on
+`127.0.0.1:N/metrics`.
+
+## Making solving cheap
+
+Exploration time is mostly solver time, so a query is avoided, shrunk or
+made easier before it reaches a solver (`Session.#plan` / `#query`):
+
+- **Slicing**: only path constraints that share input variables (directly
+  or through other constraints) with the branch being flipped are sent; the
+  other variables keep the base run's values, which satisfy the dropped
+  constraints. Queries that resume a suspended state are not sliced.
+- **Named subterms**: terms longer than 160 characters become content-hashed
+  `define-fun`s, so loops that re-wrap the same index expressions produce
+  linear rather than exponential text, and identical formulas have identical
+  text in every run.
+- **Cache**: answers (models, unknowns with their budget) and unsat cores are
+  kept in `.concolic/cache/solver.jsonl` and reused across runs, sessions and
+  CI jobs. A query containing a known unsat core is unsat without solving; a
+  core without size bounds also skips the second (large values) tier.
+- **Concretization**: variables under number-to-string conversions are
+  pinned to their run values first (the full query is the fallback, and a
+  pinned unsat proves nothing). With a focus, once it has been reached,
+  inputs no focus branch depends on run concrete: they are not traced at
+  all, so traces, frontiers and queries shrink. If the focus stays uncovered
+  the session turns this off and re-runs the runs that reached the focus.
+- **Search**: uncovered branch sides go first, ranked by how many uncovered
+  branches the side guards; a side that failed 4 times (infeasible,
+  unknown, diverged) ranks last; `explore({ stopWhen: "plateau" })` stops
+  when runs stop adding coverage. The directed strategy ranks by call
+  distance to the focus (a name-based call graph of the bundled sources),
+  then by line distance.
+- **Workers**: `workers: n` solves and runs `n` items at once, each with its
+  own solver, recording results in pick order. Several workers turn
+  resuming off.
+
+`SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
+`concretize`) for comparison; `scripts/bench-explore.ts` measures time to
+coverage plateau and to findings on the examples and jshttp/cookie, and
+`--compare` prints the difference to an earlier run.
+
+## Metrics
+
+`packages/core/src/metrics.ts` keeps Prometheus metrics for the process,
+labeled by target (`file#export`): runs and run durations, solver queries by
+solver/outcome/tier and their durations, cache hits, watchdog restarts,
+portfolio wins, findings, V8 replay verdicts, resume results, unmodeled
+operations, query sizes before and after slicing, explore durations, and
+gauges for covered branch sides, frontier items, live states and
+concretized inputs of open sessions. `metricsFile` (or
+`CONCOLIC_METRICS_FILE`) writes them after each `explore`; the MCP server
+serves them with `--metrics-port`; `concolic ci` pushes them to a
+Pushgateway when `CONCOLIC_PUSHGATEWAY` is set.
+
+## CI
+
+```bash
+node packages/cli/src/main.ts ci --base origin/main --junit concolic.xml
+```
+
+`concolic.config.json` lists the targets:
+
+```json
+{
+  "targets": ["src/parse.ts#parse", { "file": "src/limits.ts", "export": "limit" }],
+  "budgetSeconds": 300,
+  "base": "origin/main",
+  "workers": "auto"
+}
+```
+
+For each target the job replays its corpus (`.concolic/corpus/`: inputs that
+added coverage or findings, kept between runs), then explores within a share
+of the budget: the whole target when it has no corpus yet, otherwise each
+region of the bundled sources changed since the merge base with `base`
+(directed, stopping at the coverage plateau). Unchanged targets are only
+replayed. Afterwards the corpus is minimized and saved. The job fails on
+findings hit in the run that are untriaged or triaged `bug` and that V8
+confirms (`failOn`); findings triaged `expected`/`ignored` in the ledger do
+not fail it. It prints a markdown summary (also to `$GITHUB_STEP_SUMMARY`)
+and writes JUnit XML with `--junit`. Keep `.concolic/` in the CI cache so
+the corpus, solver cache and ledger carry over.
 
 ## Build and test
 

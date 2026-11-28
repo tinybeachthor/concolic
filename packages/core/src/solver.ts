@@ -1,6 +1,7 @@
 // Minimal Z3 driver over SMT-LIB2 on stdin/stdout (`z3 -in`).
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { appendFileSync } from "node:fs";
+import { metrics } from "./metrics.ts";
 
 /** CONCOLIC_SMT_LOG=<file> appends every query with its time and results */
 const SMT_LOG = process.env.CONCOLIC_SMT_LOG;
@@ -13,10 +14,16 @@ export interface SolveResult {
   /** values of the requested variables (sat only) */
   model: Map<string, ModelValue>;
   ms: number;
+  /** the solver that produced it */
+  solver?: SolverKind;
+  /** unsat only, with unsatCores: assertions (as sent) that are unsat together */
+  core?: string[];
 }
 
 export interface SolverOptions {
   kind?: SolverKind;
+  /** name assertions and report unsat cores */
+  unsatCores?: boolean;
   z3Path?: string;
   cvc5Path?: string;
   /**
@@ -131,7 +138,12 @@ export class Solver implements SmtSolver {
     const t = opts.timeoutMs;
     this.#prelude =
       this.kind === "z3"
-        ? [`(set-option :print-success false)`, `(set-option :produce-models true)`, ...(t ? [`(set-option :rlimit ${t * Z3_RLIMIT_PER_MS})`] : [])]
+        ? [
+            `(set-option :print-success false)`,
+            `(set-option :produce-models true)`,
+            ...(opts.unsatCores ? [`(set-option :produce-unsat-cores true)`] : []),
+            ...(t ? [`(set-option :rlimit ${t * Z3_RLIMIT_PER_MS})`] : []),
+          ]
         : [`(set-logic ALL)`];
     this.#start();
   }
@@ -143,7 +155,14 @@ export class Solver implements SmtSolver {
         ? spawn(this.#opts.z3Path ?? "z3", ["-in", "-smt2"], { stdio: "pipe" })
         : spawn(
             this.#opts.cvc5Path ?? "cvc5",
-            ["--lang=smt2", "--incremental", "--strings-exp", "--produce-models", ...(t ? [`--rlimit-per=${t * CVC5_RLIMIT_PER_MS}`] : [])],
+            [
+              "--lang=smt2",
+              "--incremental",
+              "--strings-exp",
+              "--produce-models",
+              ...(this.#opts.unsatCores ? ["--produce-unsat-cores"] : []),
+              ...(t ? [`--rlimit-per=${t * CVC5_RLIMIT_PER_MS}`] : []),
+            ],
             { stdio: "pipe" },
           );
     this.#proc = proc;
@@ -237,10 +256,18 @@ export class Solver implements SmtSolver {
       // A fresh context per query: Z3's string solver keeps state across
       // push/pop that makes later, unrelated queries much slower.
       let cmds = ["(reset)", ...this.#prelude, ...declarations];
+      const cores = this.#opts.unsatCores;
+      const named: string[] = [];
       for (const layer of layers) {
         const marker = `@@done${++this.#seq}`;
-        cmds.push("(push 1)", ...layer.map((a) => `(assert ${a})`), "(check-sat)");
+        cmds.push("(push 1)");
+        for (const a of layer) {
+          if (cores) cmds.push(`(assert (! ${a} :named |$c${named.push(a) - 1}|))`);
+          else cmds.push(`(assert ${a})`);
+        }
+        cmds.push("(check-sat)");
         if (vars.length) cmds.push(`(get-value (${vars.join(" ")}))`);
+        if (cores) cmds.push("(get-unsat-core)");
         cmds.push(`(echo "${marker}")`);
         this.#send(cmds.join("\n"));
         log.push(...cmds);
@@ -257,15 +284,25 @@ export class Solver implements SmtSolver {
             }, t * 10 + 2000)
           : undefined;
         let r: SolveResult;
+        const tl = performance.now();
+        const observe = (outcome: string) =>
+          metrics.querySeconds.observe({ solver: this.kind, outcome }, (performance.now() - tl) / 1000);
         try {
-          r = this.#parseCheck(parseSExprs(await this.#readUntil(marker)));
+          r = this.#parseCheck(parseSExprs(await this.#readUntil(marker)), cores ? named : undefined);
+          observe(r.status);
         } catch (e) {
-          if (!hung) throw e;
+          if (!hung) {
+            observe(e instanceof SolverAborted ? "aborted" : "error");
+            throw e;
+          }
           this.hangs++;
+          metrics.watchdogRestarts.inc({ solver: this.kind });
+          observe("unknown");
           r = { status: "unknown", model: new Map(), ms: 0 };
         } finally {
           clearTimeout(watchdog);
         }
+        r.solver = this.kind;
         results.push(r);
         if (r.status !== "sat") break;
       }
@@ -281,8 +318,8 @@ export class Solver implements SmtSolver {
     return p;
   }
 
-  /** the result of one check-sat (+ get-value) */
-  #parseCheck(out: SExpr[]): SolveResult {
+  /** the result of one check-sat (+ get-value, + get-unsat-core with `named`) */
+  #parseCheck(out: SExpr[], named?: string[]): SolveResult {
     let cur: SolveResult | undefined;
     const errors: string[] = [];
     for (const e of out) {
@@ -291,8 +328,21 @@ export class Solver implements SmtSolver {
         continue;
       }
       if (e[0] === "error") {
-        // get-value after unsat/unknown always errors; only other errors matter
-        if (!(cur && cur.status !== "sat")) errors.push(String(e[1] ?? ""));
+        // get-value after unsat/unknown and get-unsat-core after sat always
+        // error; only other errors matter
+        const msg = String(e[1] ?? "");
+        if (!(cur && (cur.status !== "sat" || (named && /core/i.test(msg))))) errors.push(msg);
+        continue;
+      }
+      if (named && cur?.status === "unsat") {
+        // (get-unsat-core): the names of the assertions in the core
+        const core: string[] = [];
+        for (const x of e) {
+          const m = typeof x === "string" ? /^\|?\$c(\d+)\|?$/.exec(x) : null;
+          const a = m ? named[Number(m[1])] : undefined;
+          if (a !== undefined) core.push(a);
+        }
+        cur.core = core;
         continue;
       }
       if (cur?.status === "sat") {
@@ -330,14 +380,17 @@ function decisive(res: SolveResult[]): boolean {
 export class SolverPortfolio implements SmtSolver {
   readonly solvers: Solver[];
   readonly hedgeMs: number;
+  /** after one solver gives up, how long the others may still run */
+  readonly graceMs: number;
   /** decisive answers per solver */
   readonly wins: Record<string, number> = {};
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(solvers: Solver[], hedgeMs = 50) {
+  constructor(solvers: Solver[], hedgeMs = 50, graceMs = 1000) {
     if (!solvers.length) throw new Error("empty solver portfolio");
     this.solvers = solvers;
     this.hedgeMs = hedgeMs;
+    this.graceMs = graceMs;
   }
 
   async check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult> {
@@ -361,8 +414,10 @@ export class SolverPortfolio implements SmtSolver {
       let best: SolveResult[] | undefined;
       const errors: Error[] = [];
       let hedge: ReturnType<typeof setTimeout> | undefined;
+      let grace: ReturnType<typeof setTimeout> | undefined;
       const done = () => {
         clearTimeout(hedge);
+        clearTimeout(grace);
         settled = true;
       };
       const maybeEnd = () => {
@@ -380,9 +435,17 @@ export class SolverPortfolio implements SmtSolver {
             if (decisive(res)) {
               done();
               this.wins[s.kind] = (this.wins[s.kind] ?? 0) + 1;
+              metrics.portfolioWins.inc({ solver: s.kind });
               for (const o of started) if (o !== s) o.abort();
               resolve(res);
-            } else if (!best || res.length > best.length) best = res;
+            } else {
+              if (!best || res.length > best.length) best = res;
+              // one gave up: the others get a grace period, not their whole watchdog
+              grace ??= setTimeout(() => {
+                if (settled) return;
+                for (const o of started) if (o !== s) o.abort();
+              }, this.graceMs);
+            }
           },
           (e: Error) => {
             if (!(e instanceof SolverAborted)) errors.push(e);
@@ -421,5 +484,9 @@ export function createSolver(opts: SolverOptions = {}): SmtSolver {
     return cvc5Available;
   });
   if (kinds.length <= 1) return new Solver({ ...opts, kind: kinds[0] ?? "z3" });
-  return new SolverPortfolio(kinds.map((kind) => new Solver({ ...opts, kind })));
+  return new SolverPortfolio(
+    kinds.map((kind) => new Solver({ ...opts, kind })),
+    50,
+    opts.timeoutMs ?? 1000,
+  );
 }

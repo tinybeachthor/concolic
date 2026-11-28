@@ -7,3 +7,5 @@ export * from "./pretty.ts";
 export * from "./session.ts";
 export * from "./replay.ts";
 export * from "./regex.ts";
+export * from "./metrics.ts";
+export * from "./qcache.ts";

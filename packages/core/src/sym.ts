@@ -1,5 +1,6 @@
 // Symbolic traces produced by the patched engine, and their translation to
 // SMT-LIB for Z3. Mirrors engine/sym/sym.h.
+import { createHash } from "node:crypto";
 import { RegexUnsupported, regexTestTerm } from "./regex.ts";
 
 export const SymOp = {
@@ -219,15 +220,30 @@ export function usesBitwise(trace: SymTrace, roots: number[]): boolean {
 
 const TWO32 = "4294967296";
 
-let translatorSeq = 0;
+/** terms longer than this get a define-fun and are referenced by name */
+const DEFINE_MIN = 160;
+
+/** names of definitions and auxiliary constants in SMT text */
+const SUPPORT_NAME = /\|\$[ad][A-Za-z0-9_-]+\|/g;
+
+function contentName(prefix: string, text: string): string {
+  return `|$${prefix}${createHash("sha256").update(text).digest("base64url").slice(0, 22)}|`;
+}
 
 export class SmtTranslator {
   readonly trace: SymTrace;
   readonly numberSort: NumberSort;
   #memo = new Map<number, Term | Unsupported>();
   /** auxiliary constants for terms with no direct SMT-LIB form */
-  #aux: { decl: string; def: string }[] = [];
-  #id = ++translatorSeq;
+  #aux: { name: string; decl: string; def: string }[] = [];
+  /**
+   * Shared subterms as (define-fun name () Sort body), in creation order
+   * (dependencies first). Names are content hashes, so the same formula has
+   * the same text in every run and session (the query cache relies on it).
+   * Without them, terms repeated inside other terms (loop indexes, slice
+   * bounds) make the text grow exponentially.
+   */
+  #defs = new Map<string, string>();
 
   constructor(trace: SymTrace, numberSort: NumberSort = "Int") {
     this.trace = trace;
@@ -235,21 +251,115 @@ export class SmtTranslator {
   }
 
   /**
-   * Declarations and defining assertions of the auxiliary constants used by
-   * the terms translated so far. Every definition is satisfiable for any
-   * values of the inputs, so adding them never changes satisfiability.
+   * What `constraints` use besides input variables, directly or through
+   * other definitions: declarations (auxiliary constants, then define-funs in
+   * dependency order) and the auxiliary constants' defining assertions. Each
+   * defining assertion is satisfiable for any input values, so adding them
+   * never changes satisfiability.
    */
-  auxDeclarations(): string[] {
-    return this.#aux.map((x) => x.decl);
+  auxFor(constraints: string[]): { decls: string[]; defs: string[] } {
+    const aux = new Map(this.#aux.map((x) => [x.name, x]));
+    const used = new Set<string>();
+    const scan = (text: string) => {
+      for (const m of text.matchAll(SUPPORT_NAME)) {
+        const name = m[0];
+        if (used.has(name)) continue;
+        const body = aux.get(name)?.def ?? this.#defs.get(name);
+        if (body === undefined) continue;
+        used.add(name);
+        scan(body);
+      }
+    };
+    for (const c of constraints) scan(c);
+    const xs = this.#aux.filter((x) => used.has(x.name));
+    // auxiliary constants first: define-fun bodies may use them
+    const funs = [...this.#defs].filter(([n]) => used.has(n)).map(([, d]) => d);
+    return { decls: [...xs.map((x) => x.decl), ...funs], defs: xs.map((x) => x.def) };
   }
 
-  auxAssertions(): string[] {
-    return this.#aux.map((x) => x.def);
+  #sortName(sort: Sort): string {
+    return sort === "BV" ? "(_ BitVec 64)" : sort;
   }
 
-  #auxConst(node: number, sort: string, def: (name: string) => string): string {
-    const name = `|$aux${this.#id}_${node}|`;
-    this.#aux.push({ decl: `(declare-const ${name} ${sort})`, def: def(name) });
+  #varMemo = new Map<number, ReadonlySet<string>>();
+
+  /**
+   * Names of the input variables node `id` depends on (its taint). Iterative:
+   * loops build expression chains thousands of nodes deep.
+   */
+  varsOf(id: number): ReadonlySet<string> {
+    const memo = this.#varMemo;
+    const stack: [number, boolean][] = [[id, false]];
+    while (stack.length) {
+      const [n, expanded] = stack.pop()!;
+      if (!n || memo.has(n)) continue;
+      const node = this.trace.nodes[n];
+      if (!node) {
+        memo.set(n, new Set());
+        continue;
+      }
+      const [op, , a, b] = node;
+      if (op === SymOp.VAR) {
+        const v = this.trace.vars[a];
+        memo.set(n, new Set(v ? [v.name] : []));
+        continue;
+      }
+      if (op === SymOp.NUM || op === SymOp.BOOL || op === SymOp.STR) {
+        memo.set(n, new Set());
+        continue;
+      }
+      if (!expanded) {
+        stack.push([n, true], [a, false], [b, false]);
+        continue;
+      }
+      const ma = a ? memo.get(a) : undefined;
+      const mb = b ? memo.get(b) : undefined;
+      // share the child's set when the other side adds nothing
+      if (!mb?.size) memo.set(n, ma ?? new Set());
+      else if (!ma?.size) memo.set(n, mb);
+      else memo.set(n, new Set([...ma, ...mb]));
+    }
+    return memo.get(id) ?? new Set();
+  }
+
+  /**
+   * Variables that occur under number-to-string conversion (String(n),
+   * "a" + n): str.from_int inside string constraints is where the solvers
+   * give up most. Pinning these is the first resort for such queries.
+   */
+  hardVarsOf(ids: number[]): Set<string> {
+    const out = new Set<string>();
+    const seen = new Set<number>();
+    const stack = [...ids];
+    const kindOf = (n: number) => {
+      const x = this.trace.nodes[n];
+      return x ? x[1] : undefined;
+    };
+    while (stack.length) {
+      const n = stack.pop()!;
+      if (!n || seen.has(n)) continue;
+      seen.add(n);
+      const node = this.trace.nodes[n];
+      if (!node) continue;
+      const [op, kind, a, b] = node;
+      if (op === SymOp.VAR || op === SymOp.NUM || op === SymOp.BOOL || op === SymOp.STR) continue;
+      const hard: number[] = [];
+      if (op === SymOp.TOSTR && kindOf(a) === SymKind.NUM) hard.push(a);
+      else if (op === SymOp.ADD && kind === SymKind.STR) {
+        // string concatenation with a number converts it
+        if (kindOf(a) === SymKind.NUM) hard.push(a);
+        if (kindOf(b) === SymKind.NUM) hard.push(b);
+      }
+      for (const h of hard) for (const v of this.varsOf(h)) out.add(v);
+      stack.push(a, b);
+    }
+    return out;
+  }
+
+  #auxConst(sort: string, def: (name: string) => string): string {
+    // named after its definition, like define-funs (see #defs)
+    const name = contentName("a", `${sort} ${def("?")}`);
+    if (!this.#aux.some((x) => x.name === name)) this.#aux.push({ name, decl: `(declare-const ${name} ${sort})`, def: def(name) });
     return name;
   }
 
@@ -257,14 +367,19 @@ export class SmtTranslator {
     return this.numberSort === "BV" ? "(_ BitVec 64)" : this.numberSort;
   }
 
-  /** declarations for every input variable in the trace */
+  /**
+   * Declarations for every input variable in the trace, then every auxiliary
+   * constant and named subterm translated so far (a query needs only the
+   * ones auxFor() lists for its constraints).
+   */
   declarations(): string[] {
-    return this.trace.vars.map(
+    const vars = this.trace.vars.map(
       (v) =>
         `(declare-const ${smtVarName(v.name)} ${
           v.kind === SymKind.BOOL ? "Bool" : v.kind === SymKind.STR ? "String" : this.#numSortDecl()
         })`,
     );
+    return [...vars, ...this.#aux.map((x) => x.decl), ...this.#defs.values()];
   }
 
   /** constraint keeping numeric variable `name` within [-bound, bound] */
@@ -294,7 +409,12 @@ export class SmtTranslator {
     if (m instanceof Unsupported) throw m;
     if (m) return m;
     try {
-      const t = this.#build(id);
+      let t = this.#build(id);
+      if (t.s.length > DEFINE_MIN) {
+        const name = contentName("d", `${t.sort} ${t.s}`);
+        if (!this.#defs.has(name)) this.#defs.set(name, `(define-fun ${name} () ${this.#sortName(t.sort)} ${t.s})`);
+        t = { s: name, sort: t.sort };
+      }
       this.#memo.set(id, t);
       return t;
     } catch (e) {
@@ -580,7 +700,7 @@ export class SmtTranslator {
         const tl = `(str.len ${ts})`;
         const p = f === len ? s : `(str.substr ${s} 0 ${intAdd(ite(intLt(f, "0"), "0", f), tl)})`;
         const clampedFrom = ite(intLt(f, "0"), "0", ite(intLt(len, f), len, f));
-        const r = this.#auxConst(id, "Int", (r) =>
+        const r = this.#auxConst("Int", (r) =>
           `(ite (= ${tl} 0) (= ${r} ${clampedFrom}) (or (and (= ${r} (- 1)) (not (str.contains ${p} ${ts}))) ` +
           `(and (>= ${r} 0) (= (str.substr ${p} ${r} ${tl}) ${ts}) (not (str.contains (str.substr ${p} (+ ${r} 1) (str.len ${p})) ${ts})))))`,
         );

@@ -38,11 +38,14 @@ const __altOf = (node, v) => node.alts.findIndex((a) =>
   a.kind === "boolean" ? typeof v === "boolean"
   : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
 const __dflt = (a) => a.kind === "boolean" ? false : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
+// inputs the controller runs concrete (not traced): variable names
+let __concrete = null;
+const __c = (name) => __concrete !== null && __concrete.has(name);
 function __sym(node, path, v) {
   switch (node.kind) {
-    case "number": return __cc.symNumber(path, typeof v === "number" ? v : 0);
-    case "boolean": return __cc.symBool(path, !!v);
-    case "string": return __cc.symString(path, typeof v === "string" ? v : "");
+    case "number": { const x = typeof v === "number" ? v : 0; return __c(path) ? x : __cc.symNumber(path, x); }
+    case "boolean": return __c(path) ? !!v : __cc.symBool(path, !!v);
+    case "string": { const x = typeof v === "string" ? v : ""; return __c(path) ? x : __cc.symString(path, x); }
     case "object": {
       const src = v !== null && typeof v === "object" ? v : {};
       const o = {};
@@ -50,8 +53,8 @@ function __sym(node, path, v) {
       return o;
     }
     case "array": {
-      const xs = Array.isArray(v) ? v : [];
-      return __cc.symArray(path + ".length", xs.map((e, i) => __sym(node.element, path + "[" + i + "]", e)));
+      const xs = (Array.isArray(v) ? v : []).map((e, i) => __sym(node.element, path + "[" + i + "]", e));
+      return __c(path + ".length") ? xs : __cc.symArray(path + ".length", xs);
     }
     case "union": {
       const src = v !== null && typeof v === "object" ? v : {};
@@ -61,15 +64,17 @@ function __sym(node, path, v) {
     case "alts": {
       // the alternative is an input too: branching on it lets the explorer switch types
       const k = __altOf(node, v);
-      const t = __cc.symNumber(path + "$alt", k < 0 ? 0 : k);
+      const t = __c(path + "$alt") ? (k < 0 ? 0 : k) : __cc.symNumber(path + "$alt", k < 0 ? 0 : k);
       for (let i = 0; i < node.alts.length; i++) {
         if (t === i) return __sym(node.alts[i], path, i === k ? v : __dflt(node.alts[i]));
       }
       return __sym(node.alts[0], path, __dflt(node.alts[0]));
     }
     case "optional":
-      if (v === null || v === undefined || __isU(v)) return __cc.symAbsent(path + "$present", node.absent === "null");
-      return __cc.symPresent(path + "$present", __sym(node.inner, path, v));
+      if (v === null || v === undefined || __isU(v)) {
+        return __c(path + "$present") ? (node.absent === "null" ? null : undefined) : __cc.symAbsent(path + "$present", node.absent === "null");
+      }
+      return __c(path + "$present") ? __sym(node.inner, path, v) : __cc.symPresent(path + "$present", __sym(node.inner, path, v));
     default:
       return __isU(v) ? undefined : v;
   }
@@ -98,11 +103,13 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
   const m = __mocks[name];
   // a resumed run gets the new input here (see sym_resume in the engine)
   const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
+  if (__cc.resumeInput) __concrete = __cc.resumeInput.concrete ? new Set(__cc.resumeInput.concrete) : null;
   const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
   return m.async ? Promise.resolve(v) : v;
 };`);
     lines.push(`__cc.entry = (input) => {
   __mockInput = input.mocks ?? {};
+  __concrete = input.concrete ? new Set(input.concrete) : null;
   return f(...__params.map((p, i) => __sym(p.node, p.varName, input.args[i])));
 };`);
   } else {

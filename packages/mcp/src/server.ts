@@ -108,6 +108,12 @@ function reportView(rep: ExploreReport, s: Session): Json {
       ? { focus: { ...rep.focus, focus: { ...rep.focus.focus, file: rel(rep.focus.focus.file) } } }
       : {}),
     unmodeled: s.unmodeled().map((e) => `${e.kind} ${e.detail} at ${loc(e.source) ?? "?"} (x${e.count})`),
+    solver: {
+      calls: rep.solver.calls,
+      ms: Math.round(rep.solver.ms),
+      ...Object.fromEntries(Object.entries(rep.solver.byOutcome).map(([k, v]) => [k, { n: v.n, ms: Math.round(v.ms) }])),
+      cache_hits: rep.solver.cacheHits,
+    },
     ...(rep.resume
       ? {
           resume: {
@@ -196,16 +202,24 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
     "explore",
     {
       description:
-        "Run concolic exploration until the frontier is exhausted or a budget runs out. Strategy defaults to 'directed' when a focus is set, else 'coverage'.",
+        "Run concolic exploration until the frontier is exhausted or a budget runs out. Strategy defaults to 'directed' when a focus is set, else 'coverage'. until='plateau' also stops once runs stop adding coverage or findings.",
       inputSchema: {
         strategy: z.enum(["coverage", "directed", "dfs", "bfs"]).optional(),
         max_runs: z.number().int().positive().optional().describe("default 200"),
         time_ms: z.number().int().positive().optional().describe("default 20000"),
+        until: z.enum(["budget", "plateau"]).optional().describe("default budget"),
+        skip_covered: z.boolean().optional().describe("only solve for branch sides no run has covered"),
       },
     },
     handle(async (a) => {
       const s = need();
-      const rep = await s.explore({ strategy: a.strategy as Strategy | undefined, maxRuns: a.max_runs ?? 200, timeMs: a.time_ms ?? 20_000 });
+      const rep = await s.explore({
+        strategy: a.strategy as Strategy | undefined,
+        maxRuns: a.max_runs ?? 200,
+        timeMs: a.time_ms ?? 20_000,
+        stopWhen: a.until,
+        skipCovered: a.skip_covered,
+      });
       return reportView(rep, s);
     }),
   );

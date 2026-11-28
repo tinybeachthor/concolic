@@ -1,0 +1,11 @@
+{
+  "name": "@concolic/cli",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "concolic": "./src/main.ts"
+  },
+  "exports": {
+    ".": "./src/ci.ts"
+  }
+}

@@ -1,0 +1,160 @@
+// Prometheus metrics for exploration runs, one registry per process.
+//
+// Series are labeled by target ("file#export") and never by branch site or
+// message, so their number stays small. Gauges are computed when scraped,
+// from the sessions that are open at that time.
+import { writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import client from "prom-client";
+
+export const registry = new client.Registry();
+
+const counter = (name: string, help: string, labelNames: string[]) =>
+  new client.Counter({ name, help, labelNames, registers: [registry] });
+const histogram = (name: string, help: string, labelNames: string[], buckets: number[]) =>
+  new client.Histogram({ name, help, labelNames, buckets, registers: [registry] });
+
+const SECONDS = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
+
+export const metrics = {
+  runs: counter("concolic_runs_total", "Target runs, by outcome and by fresh or resumed start.", ["target", "status", "mode"]),
+  runSeconds: histogram("concolic_run_duration_seconds", "Duration of one run (fork to exit).", ["target", "mode"], SECONDS),
+  queries: counter(
+    "concolic_solver_queries_total",
+    "Solver checks made by sessions, by the answering solver, outcome and value tier.",
+    ["target", "solver", "outcome", "tier"],
+  ),
+  querySeconds: histogram(
+    "concolic_solver_query_duration_seconds",
+    "Duration of one check on one solver process (aborted = cancelled by a faster solver).",
+    ["solver", "outcome"],
+    SECONDS,
+  ),
+  queryAssertions: histogram(
+    "concolic_query_assertions",
+    "Path constraints per query, before (full) and after slicing (sliced).",
+    ["target", "stage"],
+    [1, 2, 4, 8, 16, 32, 64, 128, 256],
+  ),
+  cacheHits: counter("concolic_solver_cache_hits_total", "Queries answered without a solver.", ["target", "kind"]),
+  watchdogRestarts: counter("concolic_solver_watchdog_restarts_total", "Solver processes restarted after ignoring their limit.", ["solver"]),
+  portfolioWins: counter("concolic_portfolio_wins_total", "Decisive answers per solver in a portfolio race.", ["solver"]),
+  findings: counter("concolic_findings_total", "Distinct findings first seen in this process.", ["target", "kind"]),
+  v8Replays: counter("concolic_v8_replays_total", "Findings replayed on Node (V8), by verdict.", ["target", "verdict"]),
+  resumes: counter("concolic_resume_total", "Resume attempts from suspended states, by result.", ["target", "result"]),
+  unmodeled: counter("concolic_unmodeled_events_total", "Symbolic data lost to unmodeled operations.", ["target", "kind"]),
+  concretized: counter("concolic_concretized_queries_total", "Queries retried or sent with variables pinned to current values.", ["target", "reason"]),
+  exploreSeconds: histogram(
+    "concolic_explore_duration_seconds",
+    "Duration of one explore() call.",
+    ["target"],
+    [0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600],
+  ),
+};
+
+/** what a live session reports to the gauges */
+export interface GaugeSource {
+  target: string;
+  gauges(): {
+    sidesCovered: number;
+    sidesTotal: number;
+    frontier: Record<string, number>;
+    liveStates: number;
+    concretizedVars: number;
+  };
+}
+
+const sources = new Set<GaugeSource>();
+
+export function trackSession(s: GaugeSource): void {
+  sources.add(s);
+}
+
+export function untrackSession(s: GaugeSource): void {
+  sources.delete(s);
+}
+
+new client.Gauge({
+  name: "concolic_branch_sides",
+  help: "Branch sides of open sessions: covered and total.",
+  labelNames: ["target", "state"],
+  registers: [registry],
+  collect() {
+    this.reset();
+    for (const s of sources) {
+      const g = s.gauges();
+      this.set({ target: s.target, state: "covered" }, g.sidesCovered);
+      this.set({ target: s.target, state: "total" }, g.sidesTotal);
+    }
+  },
+});
+
+new client.Gauge({
+  name: "concolic_frontier_items",
+  help: "Frontier items of open sessions, by status.",
+  labelNames: ["target", "status"],
+  registers: [registry],
+  collect() {
+    this.reset();
+    for (const s of sources) {
+      for (const [status, n] of Object.entries(s.gauges().frontier)) this.set({ target: s.target, status }, n);
+    }
+  },
+});
+
+new client.Gauge({
+  name: "concolic_live_states",
+  help: "Suspended states kept for resuming.",
+  labelNames: ["target"],
+  registers: [registry],
+  collect() {
+    this.reset();
+    for (const s of sources) this.set({ target: s.target }, s.gauges().liveStates);
+  },
+});
+
+new client.Gauge({
+  name: "concolic_concretized_vars",
+  help: "Inputs currently run concrete because they do not reach the focus.",
+  labelNames: ["target"],
+  registers: [registry],
+  collect() {
+    this.reset();
+    for (const s of sources) this.set({ target: s.target }, s.gauges().concretizedVars);
+  },
+});
+
+/** the exposition text of every metric */
+export function metricsText(): Promise<string> {
+  return registry.metrics();
+}
+
+/** writes the exposition text (e.g. for a CI artifact or a textfile collector) */
+export async function writeMetricsFile(file: string): Promise<void> {
+  await writeFile(file, await metricsText());
+}
+
+/** serves GET /metrics on `port` (0 picks a free port) */
+export function serveMetrics(port: number, host = "127.0.0.1"): Promise<Server> {
+  const server = createServer((req, res) => {
+    if (req.url !== "/metrics") {
+      res.writeHead(404).end();
+      return;
+    }
+    metricsText().then(
+      (text) => res.writeHead(200, { "Content-Type": registry.contentType }).end(text),
+      (e: Error) => res.writeHead(500).end(String(e.message)),
+    );
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => resolve(server));
+  });
+}
+
+/** pushes all metrics to a Prometheus Pushgateway under `job` */
+export async function pushMetrics(gatewayUrl: string, job: string): Promise<void> {
+  const url = `${gatewayUrl.replace(/\/$/, "")}/metrics/job/${encodeURIComponent(job)}`;
+  const res = await fetch(url, { method: "PUT", body: await metricsText(), headers: { "Content-Type": registry.contentType } });
+  if (!res.ok) throw new Error(`pushgateway: ${res.status} ${await res.text()}`);
+}

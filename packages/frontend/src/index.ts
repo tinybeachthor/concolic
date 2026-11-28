@@ -1,3 +1,4 @@
 export * from "./bundle.ts";
 export * from "./schema.ts";
 export * from "./branches.ts";
+export * from "./callgraph.ts";

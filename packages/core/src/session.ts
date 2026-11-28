@@ -13,12 +13,16 @@
 import { originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   BUILTIN_MOCKS,
   bundleReplay,
   bundleTarget,
+  callDistances,
+  functionAt,
+  type FunctionInfo,
   defaultArgs,
   extractMockSchema,
   extractSchema,
@@ -30,10 +34,12 @@ import {
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
 import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
+import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
+import { openQueryCache, queryKey, type QueryCache } from "./qcache.ts";
 import { prettyBranch } from "./pretty.ts";
 import { replayOnNode, type ReplayOutcome } from "./replay.ts";
 import { createSolver, type ModelValue, type SmtSolver } from "./solver.ts";
-import { SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace } from "./sym.ts";
+import { numLit, SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
 
 export type Strategy = "coverage" | "directed" | "dfs" | "bfs";
@@ -73,6 +79,75 @@ export interface SessionOptions {
   /** replay each new finding on Node (V8) and record whether it reproduces */
   replayOnV8?: boolean;
   replayTimeoutMs?: number;
+  /**
+   * frontier items solved and run at once (default 1); "auto": one per core
+   * but one, at most 8. Several workers turn resuming off.
+   */
+  workers?: number | "auto";
+  /** drop path constraints unrelated to the branch being flipped (default true) */
+  slice?: boolean;
+  /**
+   * pin variables to their run values when that makes a query easier
+   * (default true; see #plan)
+   */
+  concretize?: boolean;
+  /** name assertions and learn from unsat cores (default true) */
+  unsatCores?: boolean;
+  /** cache solver answers and unsat cores (default true) */
+  cache?: boolean;
+  /**
+   * where the cache file lives; default: .concolic/cache next to the default
+   * ledger, or <ledgerDir>/cache for an explicit ledgerDir
+   */
+  cacheDir?: string;
+  /**
+   * Prometheus exposition text of all metrics is written here when explore()
+   * ends (default: $CONCOLIC_METRICS_FILE)
+   */
+  metricsFile?: string;
+}
+
+export type SolveOutcome = "sat" | "unsat" | "unknown" | "error";
+
+/** solver use (one entry per check on one tier) */
+export interface SolverStats {
+  calls: number;
+  ms: number;
+  byOutcome: Record<SolveOutcome, { n: number; ms: number }>;
+  /** queries answered without a solver */
+  cacheHits: { exact: number; core: number };
+  /** queries sent with variables pinned to their current values */
+  concretized: number;
+  /** path constraints per query before and after slicing (sums) */
+  assertsFull: number;
+  assertsSliced: number;
+}
+
+function emptySolverStats(): SolverStats {
+  return {
+    calls: 0,
+    ms: 0,
+    byOutcome: { sat: { n: 0, ms: 0 }, unsat: { n: 0, ms: 0 }, unknown: { n: 0, ms: 0 }, error: { n: 0, ms: 0 } },
+    cacheHits: { exact: 0, core: 0 },
+    concretized: 0,
+    assertsFull: 0,
+    assertsSliced: 0,
+  };
+}
+
+/** a - b, field by field */
+function statsDelta(a: SolverStats, b: SolverStats): SolverStats {
+  const out = emptySolverStats();
+  out.calls = a.calls - b.calls;
+  out.ms = a.ms - b.ms;
+  for (const k of Object.keys(out.byOutcome) as SolveOutcome[]) {
+    out.byOutcome[k] = { n: a.byOutcome[k].n - b.byOutcome[k].n, ms: a.byOutcome[k].ms - b.byOutcome[k].ms };
+  }
+  out.cacheHits = { exact: a.cacheHits.exact - b.cacheHits.exact, core: a.cacheHits.core - b.cacheHits.core };
+  out.concretized = a.concretized - b.concretized;
+  out.assertsFull = a.assertsFull - b.assertsFull;
+  out.assertsSliced = a.assertsSliced - b.assertsSliced;
+  return out;
 }
 
 /**
@@ -143,6 +218,12 @@ interface TreeNode {
   /** frontier item per side, and how often a diverged side was retried */
   items?: [FrontierItem | undefined, FrontierItem | undefined];
   retries?: [number, number];
+  /**
+   * nodes for the same prefix whose next branch is another site (runs with
+   * different inputs concretized, or nondeterministic targets); on the first
+   * node of a prefix only
+   */
+  alts?: Map<string, TreeNode>;
 }
 
 /** a diverged side is retried from later runs reaching it this many times */
@@ -180,6 +261,8 @@ export interface RunRecord {
   /** facts from the shims (env: keys read, in order) */
   notes?: Record<string, unknown[]>;
   ms: number;
+  /** when the run finished, in ms since the session was created */
+  t: number;
   /** SMT translators by number encoding, created on demand */
   translators: Map<NumberSort, SmtTranslator>;
   sym?: SymTrace;
@@ -232,7 +315,20 @@ export interface ExploreOptions {
   strategy?: Strategy;
   maxRuns?: number;
   timeMs?: number;
+  /**
+   * "plateau": also stop once `plateauRuns` runs in a row added no branch
+   * side and no finding, and no uncovered side has an item left that is not
+   * capped (see sideAttempts). Default "budget".
+   */
+  stopWhen?: "budget" | "plateau";
+  /** default 50 */
+  plateauRuns?: number;
+  /** never solve for branch sides that are already covered (default false) */
+  skipCovered?: boolean;
 }
+
+/** failed attempts (infeasible, unknown, diverged) after which a side ranks last */
+const SIDE_ATTEMPTS = 4;
 
 export interface FocusReport {
   focus: Focus;
@@ -249,12 +345,14 @@ export interface ExploreReport {
   /** time spent executing runs (host fork to exit) */
   runMs: number;
   resume?: ResumeStats;
-  stopped: "exhausted" | "maxRuns" | "time";
+  stopped: "exhausted" | "maxRuns" | "time" | "plateau";
   /** findings first hit during this call, minus ones triaged expected/ignored
       and ones V8 replay showed to be engine artifacts */
   newFindings: Finding[];
   /** new findings that did not reproduce on V8 */
   engineDivergent: Finding[];
+  /** solver use during this call */
+  solver: SolverStats;
   coverage: { sites: number; sidesCovered: number; sidesTotal: number };
   frontier: Record<SideStatus, number>;
   focus?: FocusReport;
@@ -324,8 +422,11 @@ const SMALL = { number: 10_000, strLen: 12, chars: ["\\u{20}", "\\u{7e}"] };
 const LARGE = { strLen: 256, chars: ["\\u{0}", "\\u{ffff}"] };
 
 type VarLike = { name: string; kind: number };
+type QueryResult = { fresh: Map<string, ModelValue> | "unsat" | "unknown" | "error"; resume?: Map<string, ModelValue> };
 type ResumePlan = { state: StateRef; vars: Record<string, unknown> };
-type Opts = Required<Omit<SessionOptions, "tsconfig" | "outDir" | "ledgerDir">> & {
+type Opts = Required<Omit<SessionOptions, "tsconfig" | "outDir" | "ledgerDir" | "metricsFile" | "workers">> & {
+  workers: number;
+  metricsFile?: string;
   tsconfig?: string;
   outDir?: string;
   ledgerDir: string;
@@ -342,6 +443,9 @@ export class Session {
   readonly assumptions: Assumption[] = [];
   focus: Focus | undefined;
   solverCalls = 0;
+  readonly solverStats: SolverStats = emptySolverStats();
+  /** "file#export", the label of this session's metrics */
+  readonly target: string;
   /** solver errors (malformed queries), most recent last */
   readonly solverErrors: string[] = [];
   nondeterministic = 0;
@@ -371,9 +475,30 @@ export class Session {
   #clock = 0;
   #pool: ZygotePool;
   #solver: SmtSolver;
+  /** one solver per worker (the first is #solver) */
+  #solvers: SmtSolver[] = [];
   #map: TraceMap;
   #mapDir: string;
   #siteKeys = new Map<string, string>();
+  #cache: QueryCache;
+  #created = performance.now();
+  // relevance: inputs that focus branches depend on stay symbolic, the
+  // others run concrete once the focus has been reached
+  #relevant = new Set<string>();
+  #seenVars = new Set<string>();
+  #focusReached = false;
+  #relevanceOff = false;
+  #concrete: string[] | undefined;
+  #concreteStale = true;
+  // search
+  #coveredSides = 0;
+  /** failed attempts per "site|dir" */
+  readonly sideAttempts = new Map<string, number>();
+  #gainMemo = new Map<string, number>();
+  #gainVersion = -1;
+  #staticByFile = new Map<string, StaticBranch[]>();
+  /** call distance to the focus per function (directed strategy) */
+  #callDist: Map<FunctionInfo, number> | undefined;
   #nextAssumption = 0;
 
   private constructor(schema: TargetSchema, opts: Opts, pool: ZygotePool, solver: SmtSolver, map: TraceMap, mapDir: string) {
@@ -381,8 +506,23 @@ export class Session {
     this.opts = opts;
     this.#pool = pool;
     this.#solver = solver;
+    this.#solvers = [solver];
     this.#map = map;
     this.#mapDir = mapDir;
+    this.target = `${path.relative(process.cwd(), opts.file)}#${opts.exportName}`;
+    this.#cache = openQueryCache(opts.cache ? path.join(opts.cacheDir, "solver.jsonl") : undefined);
+  }
+
+  /** current values for the process-wide gauges (see metrics.ts) */
+  gauges() {
+    const cov = this.coverageSummary();
+    return {
+      sidesCovered: cov.sidesCovered,
+      sidesTotal: cov.sidesTotal,
+      frontier: this.frontierSummary(),
+      liveStates: this.#states.length,
+      concretizedVars: this.concreteInputs()?.length ?? 0,
+    };
   }
 
   static async create(o: SessionOptions): Promise<Session> {
@@ -398,7 +538,8 @@ export class Session {
       runTimeoutMs: o.runTimeoutMs ?? 2000,
       solverTimeoutMs: o.solverTimeoutMs ?? 1000,
       maxDepth: o.maxDepth ?? 2000,
-      poolSize: o.poolSize ?? 1,
+      workers: o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : Math.max(1, o.workers ?? 1),
+      poolSize: Math.max(o.poolSize ?? 1, o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : (o.workers ?? 1)),
       resume: o.resume ?? "auto",
       checkpointInterval: o.checkpointInterval ?? 8,
       checkpointsPerRun: o.checkpointsPerRun ?? 4,
@@ -406,6 +547,14 @@ export class Session {
       verifyResumes: o.verifyResumes ?? 0,
       replayOnV8: o.replayOnV8 ?? true,
       replayTimeoutMs: o.replayTimeoutMs ?? Math.max(5000, (o.runTimeoutMs ?? 2000) * 2),
+      metricsFile: o.metricsFile ?? process.env.CONCOLIC_METRICS_FILE,
+      slice: o.slice ?? true,
+      concretize: o.concretize ?? true,
+      unsatCores: o.unsatCores ?? true,
+      cache: o.cache ?? true,
+      cacheDir: path.resolve(
+        o.cacheDir ?? (o.ledgerDir ? path.join(o.ledgerDir, "cache") : path.join(process.cwd(), ".concolic", "cache")),
+      ),
     };
     const schema = extractSchema(
       { file: opts.file, exportName: opts.exportName },
@@ -414,8 +563,9 @@ export class Session {
     // the Node shims' symbolic sources (fs reads, process.env)
     schema.mocks = [...BUILTIN_MOCKS];
     const { pool, map, mapDir } = await Session.#start(schema, opts);
-    const s = new Session(schema, opts, pool, createSolver({ timeoutMs: opts.solverTimeoutMs }), map, mapDir);
+    const s = new Session(schema, opts, pool, createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores }), map, mapDir);
     s.#loadLedger();
+    trackSession(s);
     return s;
   }
 
@@ -430,7 +580,9 @@ export class Session {
   }
 
   async close(): Promise<void> {
-    this.#solver.close();
+    untrackSession(this);
+    this.#cache.flush();
+    for (const x of this.#solvers) x.close();
     await this.#pool.close();
   }
 
@@ -528,6 +680,25 @@ export class Session {
 
   setFocus(f: Focus | undefined): void {
     this.focus = f && { ...f, file: path.resolve(f.file) };
+    this.#relevant.clear();
+    this.#seenVars.clear();
+    this.#focusReached = false;
+    this.#relevanceOff = false;
+    this.#concreteStale = true;
+    this.#callDist = undefined;
+    for (const r of this.runs) this.#noteRelevance(r);
+  }
+
+  /** calls between the function holding `file:line` and the focus (0 inside it) */
+  #focusCallDistance(file: string, line: number): number | undefined {
+    const f = this.focus;
+    if (!f) return undefined;
+    this.#callDist ??= callDistances(
+      this.sources().filter((x) => !x.includes("/node_modules/") && !x.startsWith(SHIMS_DIR) && existsSync(x)),
+      f,
+    );
+    const fn = functionAt(this.#callDist.keys(), file, line);
+    return fn ? this.#callDist.get(fn) : undefined;
   }
 
   // ---- running -----------------------------------------------------------
@@ -535,9 +706,22 @@ export class Session {
   /** Runs one concrete input and adds its path to the tree. */
   async runInput(input: RunInput | unknown[], forItem?: FrontierItem, resume?: ResumePlan): Promise<RunRecord> {
     const inp: RunInput = Array.isArray(input) ? { args: input, mocks: {} } : input;
+    return this.#record(inp, await this.#execute(inp, forItem, resume), forItem);
+  }
+
+  #execute(inp: RunInput, forItem?: FrontierItem, resume?: ResumePlan): Promise<RunResult> {
     const checkpoints = this.#resumeActive() ? this.#checkpointDepths(forItem) : [];
-    const r = resume ? await this.#resumeRun(inp, resume, checkpoints) : await this.#pool.run(inp, { timeoutMs: this.opts.runTimeoutMs, checkpoints });
+    const concrete = this.concreteInputs();
+    const sent = concrete?.length ? ({ ...inp, concrete } as RunInput) : inp;
+    return resume ? this.#resumeRun(sent, resume, checkpoints) : this.#pool.run(sent, { timeoutMs: this.opts.runTimeoutMs, checkpoints });
+  }
+
+  /** adds a finished run to the tree, coverage and findings (synchronous) */
+  #record(inp: RunInput, r: RunResult, forItem?: FrontierItem): RunRecord {
     this.runMs += r.ms;
+    const mode = r.resumed !== undefined ? "resumed" : "fresh";
+    metrics.runs.inc({ target: this.target, status: r.status, mode });
+    metrics.runSeconds.observe({ target: this.target, mode }, r.ms / 1000);
     if (forItem) this.#noteRunTime(r); // the seed run is not typical
     const sym = r.sym;
     const rec: RunRecord = {
@@ -552,6 +736,7 @@ export class Session {
       resumedFrom: r.resumed,
       notes: r.notes,
       ms: r.ms,
+      t: performance.now() - this.#created,
       sym,
       translators: new Map(),
     };
@@ -563,6 +748,7 @@ export class Session {
         if (ev.line > 0) this.#noteEvent(ev.kind, ev.detail, ev.line, ev.col, ev.count);
       }
     }
+    this.#noteRelevance(rec);
     // judge the item first: a diverged side may be retried from this very run
     if (forItem) forItem.status = this.#reached(rec, forItem) ? "seen" : "diverged";
     this.#addToTree(rec);
@@ -574,7 +760,79 @@ export class Session {
   // ---- suspended states ------------------------------------------------------
 
   #resumeActive(): boolean {
-    return this.opts.resume !== false && this.resumeStats.active;
+    // a state keeps the concrete inputs of its own run, which a new input
+    // need not share once inputs are concretized
+    // with several workers, runs go to several zygotes at once
+    return this.opts.resume !== false && this.resumeStats.active && this.opts.workers === 1 && !this.concreteInputs()?.length;
+  }
+
+  // ---- relevance -------------------------------------------------------------
+
+  /**
+   * Inputs (variable names) runs currently treat as concrete: with a focus,
+   * once it has been reached, every input no focus branch depends on.
+   */
+  concreteInputs(): string[] | undefined {
+    if (!this.opts.concretize || !this.focus || !this.#focusReached || this.#relevanceOff) return undefined;
+    if (this.#concreteStale) {
+      this.#concrete = [...this.#seenVars].filter((n) => !this.#relevant.has(n)).sort();
+      this.#concreteStale = false;
+    }
+    return this.#concrete;
+  }
+
+  #noteRelevance(rec: RunRecord): void {
+    const sym = rec.sym;
+    if (!this.focus || !sym) return;
+    const f = this.focus;
+    for (const v of sym.vars) {
+      if (!this.#seenVars.has(v.name)) {
+        this.#seenVars.add(v.name);
+        this.#concreteStale = true;
+      }
+    }
+    let tr: SmtTranslator | undefined;
+    sym.trace.forEach(([, , , node], i) => {
+      const src = this.sites.get(rec.decisions[i]![0])?.source;
+      if (!src) return;
+      const inFocus = src.file === f.file && src.line >= f.startLine && src.line <= f.endLine;
+      if (inFocus) this.#focusReached = true;
+      // Branches in the function(s) holding the focus count too: a focus
+      // condition not reached yet may test an input that so far only
+      // appeared there (concretized, it could never be solved for).
+      else if (this.#focusCallDistance(src.file, src.line) !== 0) return;
+      tr ??= this.#translator(rec, this.opts.numberSort);
+      for (const v of tr.varsOf(node)) {
+        if (!this.#relevant.has(v)) {
+          this.#relevant.add(v);
+          this.#concreteStale = true;
+        }
+      }
+    });
+  }
+
+  /**
+   * Gives up concretizing (the focus stays uncovered without the other
+   * inputs) and re-runs the runs that reached the focus fully symbolic, so
+   * their branches on those inputs join the frontier. False if it was off.
+   */
+  async #relax(): Promise<boolean> {
+    if (!this.concreteInputs()?.length) return false;
+    this.#relevanceOff = true;
+    const f = this.focus!;
+    const seen = new Set<string>();
+    for (const r of [...this.runs]) {
+      const inFocus = r.decisions.some(([site]) => {
+        const src = this.sites.get(site)?.source;
+        return !!src && src.file === f.file && src.line >= f.startLine && src.line <= f.endLine;
+      });
+      const key = JSON.stringify(r.input);
+      if (!inFocus || seen.has(key)) continue;
+      seen.add(key);
+      await this.runInput(r.input);
+      if (seen.size >= 32) break;
+    }
+    return true;
   }
 
   /** auto mode: compares mean run times and stops resuming when it does not pay */
@@ -608,11 +866,13 @@ export class Session {
     const r = await st.zygote.resume(st.id, plan.vars, inp, { timeoutMs, checkpoints });
     if (r.status === "error" && r.error?.name === "ResumeError") {
       this.resumeStats.errors++;
+      metrics.resumes.inc({ target: this.target, result: "error" });
       this.resumeErrors.push(r.error.message);
       this.#forgetState(st);
       return this.#pool.run(inp, { timeoutMs, checkpoints });
     }
     this.resumeStats.resumed++;
+    metrics.resumes.inc({ target: this.target, result: "resumed" });
     if (this.opts.verifyResumes > 0 && Math.random() < this.opts.verifyResumes) {
       const fresh = await this.#pool.run(inp, { timeoutMs });
       this.resumeStats.verified++;
@@ -620,6 +880,7 @@ export class Session {
       const b = runSignature(fresh);
       if (a !== b) {
         this.resumeStats.mismatches++;
+        metrics.resumes.inc({ target: this.target, result: "mismatch" });
         this.resumeMismatches.push({ input: inp, state: st.id, resumed: a, rerun: b });
         for (const c of r.checkpoints) r.zygote?.drop(c.state); // states from a bad resume
         return { ...fresh, checkpoints: [] };
@@ -639,8 +900,10 @@ export class Session {
       let node: TreeNode | undefined = this.#root;
       for (let i = 0; i < c.depth && node; i++) {
         const d = rec.decisions[i];
-        node = d ? node.children[d[1] ? 1 : 0] : undefined;
+        node = d ? this.#at(node, d[0]).children[d[1] ? 1 : 0] : undefined;
       }
+      const next = rec.decisions[c.depth];
+      if (node && next) node = this.#at(node, next[0]);
       if (!node || node.state || !r.zygote) {
         r.zygote?.drop(c.state);
         continue;
@@ -694,22 +957,42 @@ export class Session {
       s = { site, source: Session.#siteSource(site), covered: [false, false] };
       this.sites.set(site, s);
     }
-    s.covered[taken ? 1 : 0] = true;
+    const d = taken ? 1 : 0;
+    if (!s.covered[d]) {
+      s.covered[d] = true;
+      this.#coveredSides++;
+    }
   }
 
   #noteEvent(kind: string, detail: string, line: number, col: number, count: number): void {
     const source = this.toSource(line, col);
     const key = `${kind}|${detail}|${source ? `${source.file}:${source.line}:${source.column}` : `${line}:${col}`}`;
+    metrics.unmodeled.inc({ target: this.target, kind }, count);
     const e = this.events.get(key);
     if (e) e.count += count;
     else this.events.set(key, { kind, detail, source, count });
   }
 
+  /** the node for `site` at `node`'s prefix (created as a sibling if needed) */
+  #at(node: TreeNode, site: string): TreeNode {
+    if (node.site === undefined || node.site === site) {
+      node.site ??= site;
+      return node;
+    }
+    node.alts ??= new Map();
+    let a = node.alts.get(site);
+    if (!a) {
+      this.nondeterministic++;
+      a = { site, children: [undefined, undefined], status: [undefined, undefined], parent: node.parent, depth: node.depth };
+      node.alts.set(site, a);
+    }
+    return a;
+  }
+
   #addToTree(rec: RunRecord): void {
     let node = this.#root;
     rec.decisions.forEach(([site, taken], depth) => {
-      if (node.site && node.site !== site) this.nondeterministic++;
-      node.site ??= site;
+      node = this.#at(node, site);
       const d = taken ? 1 : 0;
       const o = 1 - d;
       node.status[d] = "seen";
@@ -765,6 +1048,7 @@ export class Session {
       }
       return;
     }
+    metrics.findings.inc({ target: this.target, kind: rec.status });
     this.findingsByKey.set(key, {
       id: this.findingsByKey.size,
       key,
@@ -789,6 +1073,14 @@ export class Session {
       if (loc && !loc.file.endsWith("<harness>")) return loc;
     }
     return undefined;
+  }
+
+  /** absolute paths of the source files bundled for the target */
+  sources(): string[] {
+    return (this.#map.sources ?? [])
+      .filter((x): x is string => !!x)
+      .map((x) => path.resolve(this.#mapDir, x))
+      .filter((f) => !f.endsWith("<harness>"));
   }
 
   /** bundle line/col (1-based) -> original TypeScript position */
@@ -830,11 +1122,13 @@ export class Session {
     sort: NumberSort,
     extra: string[],
     resumeExtra?: string[],
-  ): Promise<{ fresh: Map<string, ModelValue> | "unsat" | "unknown" | "error"; resume?: Map<string, ModelValue> }> {
+    assumptions: Assumption[] = this.assumptions,
+    solver: SmtSolver = this.#solver,
+  ): Promise<QueryResult> {
     const declared = new Set(traceVars.map((v) => v.name));
     const vars = [...traceVars];
     const decls = [...traceDecls];
-    for (const a of this.assumptions) {
+    for (const a of assumptions) {
       for (const av of a.compiled.vars) {
         if (declared.has(av.name)) continue;
         declared.add(av.name);
@@ -844,14 +1138,28 @@ export class Session {
       }
     }
     const domains = vars.flatMap((v) => this.#domain(v, sort));
-    const assumed = this.assumptions.map((a) => a.compiled.smt(sort));
+    const assumed = assumptions.map((a) => a.compiled.smt(sort));
     const names = vars.map((v) => smtVarName(v.name));
     // Only variables the constraints mention take model values; the rest
     // keep their current values. (Z3 picks arbitrary values for the others,
     // e.g. an unmentioned "present" flag of a value the path relies on.)
+    // through define-funs (named subterms) to the variables they use
+    const funs = new Map<string, string>();
+    for (const d of decls) {
+      const m = /^\(define-fun (\|[^|]*\|)/.exec(d);
+      if (m) funs.set(m[1]!, d);
+    }
     const mentions = (cs: string[]) => {
       const out = new Set<string>();
-      for (const c of cs) for (const m of c.matchAll(/\|[^|]*\|/g)) out.add(m[0]);
+      const scan = (text: string) => {
+        for (const m of text.matchAll(/\|[^|]*\|/g)) {
+          if (out.has(m[0])) continue;
+          out.add(m[0]);
+          const body = funs.get(m[0]);
+          if (body) scan(body);
+        }
+      };
+      for (const c of cs) scan(c);
       return out;
     };
     const freshMentioned = mentions([...extra, ...assumed]);
@@ -868,18 +1176,54 @@ export class Session {
     };
     for (const tier of ["small", "large"] as const) {
       const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier));
-      const layers = [[...domains, ...bounds, ...assumed, ...extra]];
+      const layer = [...domains, ...bounds, ...assumed, ...extra];
+      const layers = [layer];
       // an empty resume layer would re-check the same constraints
-      if (resumeExtra?.length) layers.push(resumeExtra);
+      const resuming = !!resumeExtra?.length;
+      if (resuming) layers.push(resumeExtra!);
+
+      // known answers: an unsat core inside this query, or the same query
+      // (cores are per number sort: the same text means different things in
+      // Int and Real)
+      const scoped = (cs: string[]) => cs.map((c) => `${sort}\u0000${c}`);
+      const boundSet = new Set(bounds);
+      const core = this.#cache.unsatCore(scoped(layer));
+      if (core) {
+        this.solverStats.cacheHits.core++;
+        metrics.cacheHits.inc({ target: this.target, kind: "core" });
+        // a core without size bounds holds for every tier
+        if (!core.some((c) => boundSet.has(c.slice(sort.length + 1)))) return { fresh: "unsat" };
+        continue;
+      }
+      const key = queryKey(decls, layer);
+      const known = this.#cache.get(key);
+      if (known && (known.s === "unsat" || (known.s === "unknown" && known.b >= this.opts.solverTimeoutMs) || (known.s === "sat" && !resuming))) {
+        this.solverStats.cacheHits.exact++;
+        metrics.cacheHits.inc({ target: this.target, kind: "exact" });
+        if (known.s === "unsat") continue;
+        if (known.s === "unknown") return { fresh: "unknown" };
+        const m = new Map(Object.entries(known.m));
+        return resumeExtra ? { fresh: byName(m, freshMentioned), resume: byName(m, resumeMentioned) } : { fresh: byName(m, freshMentioned) };
+      }
+
       this.solverCalls++;
       let res;
+      const tq = performance.now();
       try {
-        res = await this.#solver.checkLayers(decls, layers, names);
+        res = await solver.checkLayers(decls, layers, names);
       } catch (e) {
         this.solverErrors.push(String((e as Error).message));
+        this.#noteQuery("error", undefined, tier, performance.now() - tq);
         return { fresh: "error" };
       }
       const [f, r] = res;
+      this.#noteQuery(f!.status, f!.solver, tier, performance.now() - tq);
+      if (f!.status === "sat") this.#cache.set(key, { s: "sat", m: Object.fromEntries(f!.model) });
+      else if (f!.status === "unknown") this.#cache.set(key, { s: "unknown", b: this.opts.solverTimeoutMs });
+      else if (f!.core?.length) {
+        this.#cache.addCore(scoped(f!.core));
+        if (!f!.core.some((c) => boundSet.has(c))) return { fresh: "unsat" };
+      } else this.#cache.set(key, { s: "unsat" });
       if (resumeExtra && !resumeExtra.length && f!.status === "sat") {
         return { fresh: byName(f!.model, freshMentioned), resume: byName(f!.model, resumeMentioned) };
       }
@@ -888,6 +1232,15 @@ export class Session {
       if (f!.status === "unknown") return { fresh: "unknown" };
     }
     return { fresh: "unsat" };
+  }
+
+  #noteQuery(outcome: SolveOutcome, solver: string | undefined, tier: string, ms: number): void {
+    const st = this.solverStats;
+    st.calls++;
+    st.ms += ms;
+    st.byOutcome[outcome].n++;
+    st.byOutcome[outcome].ms += ms;
+    metrics.queries.inc({ target: this.target, solver: solver ?? "none", outcome, tier });
   }
 
   /** an input satisfying the assumptions alone */
@@ -907,7 +1260,73 @@ export class Session {
    * same query also tries (incrementally) to keep that state's pins and
    * input structure; if that holds, the run resumes from the state.
    */
-  async #plan(item: FrontierItem): Promise<{ input: RunInput; resume?: ResumePlan } | null> {
+  /**
+   * Constraint independence: the prefix constraints and assumptions
+   * transitively sharing input variables with the target branch, and those
+   * variables. The rest can be dropped: only variables the kept constraints
+   * mention take model values, the others keep the base run's values, which
+   * satisfy the dropped constraints.
+   */
+  #slice(
+    targetVars: ReadonlySet<string>,
+    all: { c: string; vars: ReadonlySet<string>; node: number }[],
+    keepAll = false,
+  ): { constraints: string[]; nodes: number[]; assumptions: Assumption[]; vars: Set<string> } {
+    const assumptionVars = this.assumptions.map((a) => new Set(a.compiled.vars.map((v) => v.name)));
+    if (!this.opts.slice || keepAll) {
+      const vars = new Set([...targetVars, ...all.flatMap((x) => [...x.vars]), ...assumptionVars.flatMap((x) => [...x])]);
+      return { constraints: all.map((x) => x.c), nodes: all.map((x) => x.node), assumptions: this.assumptions, vars };
+    }
+    // union-find over variable names
+    const parent = new Map<string, string>();
+    const find = (x: string): string => {
+      let r = x;
+      for (let p = parent.get(r); p !== undefined && p !== r; p = parent.get(r)) r = p;
+      if (!parent.has(r)) parent.set(r, r);
+      for (let y = x; y !== r; ) {
+        const next = parent.get(y)!;
+        parent.set(y, r);
+        y = next;
+      }
+      return r;
+    };
+    const union = (vs: Iterable<string>) => {
+      let first: string | undefined;
+      for (const v of vs) {
+        const r = find(v);
+        if (first === undefined) first = r;
+        else if (r !== first) parent.set(r, first);
+      }
+    };
+    union(targetVars);
+    for (const x of all) union(x.vars);
+    for (const vs of assumptionVars) union(vs);
+    const anyOf = (vs: ReadonlySet<string>) => vs.values().next().value as string | undefined;
+    const t = anyOf(targetVars);
+    const root = t === undefined ? undefined : find(t);
+    const connected = (vs: ReadonlySet<string>) => {
+      const v = anyOf(vs);
+      return v !== undefined && root !== undefined && find(v) === root;
+    };
+    const vars = new Set<string>();
+    if (root !== undefined) for (const v of parent.keys()) if (find(v) === root) vars.add(v);
+    const kept = all.filter((x) => connected(x.vars));
+    return {
+      constraints: kept.map((x) => x.c),
+      nodes: kept.map((x) => x.node),
+      assumptions: this.assumptions.filter((_, i) => connected(assumptionVars[i]!)),
+      vars,
+    };
+  }
+
+  #solverFor(worker: number): SmtSolver {
+    while (this.#solvers.length <= worker) {
+      this.#solvers.push(createSolver({ timeoutMs: this.opts.solverTimeoutMs, unsatCores: this.opts.unsatCores }));
+    }
+    return this.#solvers[worker]!;
+  }
+
+  async #plan(item: FrontierItem, solver: SmtSolver = this.#solver): Promise<{ input: RunInput; resume?: ResumePlan } | null> {
     const base = this.runs[item.fromRun]!;
     const sym = base.sym;
     if (!sym) {
@@ -936,14 +1355,24 @@ export class Session {
       item.status = "unsupported";
       return null;
     }
-    const prefix: string[] = [];
+    const all: { c: string; vars: ReadonlySet<string>; node: number }[] = [];
     for (let i = 0; i < item.depth; i++) {
       const [, , , node, taken] = sym.trace[i]!;
       const c = tr.branch(node, taken === 1);
-      if (c) prefix.push(c);
+      if (c) all.push({ c, vars: tr.varsOf(node), node });
     }
-    const vars: VarLike[] = [...sym.vars];
-    const decls = tr.declarations();
+    const targetNode = sym.trace[item.depth]![3];
+    const targetVars = tr.varsOf(targetNode);
+    // A resume layer pins the state's values, which may involve variables
+    // whose prefix constraints slicing would drop: resume queries keep them.
+    const sliced = this.#slice(targetVars, all, !!st);
+    const prefix = sliced.constraints;
+    this.solverStats.assertsFull += all.length + 1;
+    this.solverStats.assertsSliced += prefix.length + 1;
+    metrics.queryAssertions.observe({ target: this.target, stage: "full" }, all.length + 1);
+    metrics.queryAssertions.observe({ target: this.target, stage: "sliced" }, prefix.length + 1);
+    const vars: VarLike[] = sym.vars.filter((v) => sliced.vars.has(v.name));
+    const decls = vars.map((v) => this.#declare(v, sort));
 
     // resume layer: the state's pins and input structure stay as they were
     let resumeExtra: string[] | undefined;
@@ -965,7 +1394,7 @@ export class Session {
         if (isStructuralVar(this.schema, v.name)) extra.push(`(= ${smtVarName(v.name)} ${literalFor(v.kind, v.concrete, sort)})`);
       }
       if (ok) {
-        resumeExtra = trS === tr ? extra : [...extra, ...trS.auxAssertions()];
+        resumeExtra = extra;
         resumeTr = trS;
         const declared = new Set(vars.map((v) => v.name));
         for (const v of ssym.vars) {
@@ -977,9 +1406,47 @@ export class Session {
       }
     }
 
-    // auxiliary constants of both translators (all terms are translated by now)
-    decls.push(...new Set([...tr.auxDeclarations(), ...(resumeTr?.auxDeclarations() ?? [])]));
-    const q = await this.#query(vars, decls, sort, [...prefix, target, ...tr.auxAssertions()], resumeExtra);
+    // auxiliary constants the kept constraints use (all terms are translated by now)
+    const fresh = [...prefix, target];
+    const auxF = tr.auxFor(fresh);
+    const auxR = resumeTr && resumeExtra ? resumeTr.auxFor(resumeExtra) : { decls: [], defs: [] };
+    decls.push(...new Set([...auxF.decls, ...auxR.decls]));
+    if (resumeExtra) resumeExtra.push(...auxR.defs);
+    // Taint-guided concretization: variables under number-to-string
+    // conversions are pinned to their current values first; if that fails
+    // the full query decides; if that gives up, only the target branch's own
+    // variables stay free. A pinned unsat proves nothing.
+    const byVar = new Map(sym.vars.map((v) => [v.name, v]));
+    const pin = (names: Iterable<string>) => {
+      const eqs: string[] = [];
+      for (const n of names) {
+        const v = byVar.get(n);
+        if (!v || !sliced.vars.has(n)) continue;
+        const lit = pinLiteral(v.kind, v.concrete, sort);
+        if (lit) eqs.push(`(= ${smtVarName(n)} ${lit})`);
+      }
+      return eqs;
+    };
+    const hard = this.opts.concretize ? pin(tr.hardVarsOf([targetNode, ...sliced.nodes])) : [];
+    const nonTarget = this.opts.concretize ? pin([...sliced.vars].filter((n) => !targetVars.has(n))) : [];
+    const attempts: { pins: string[]; reason?: string }[] = [];
+    if (hard.length) attempts.push({ pins: hard, reason: "hard" });
+    attempts.push({ pins: [] });
+    let q!: QueryResult;
+    for (let i = 0; i < attempts.length; i++) {
+      const a = attempts[i]!;
+      if (a.reason) {
+        this.solverStats.concretized++;
+        metrics.concretized.inc({ target: this.target, reason: a.reason });
+      }
+      q = await this.#query(vars, decls, sort, [...fresh, ...auxF.defs, ...a.pins], resumeExtra, sliced.assumptions, solver);
+      if (q.fresh instanceof Map || q.fresh === "error") break;
+      // the full query gave up: retry with only the target's variables free
+      else if (!a.reason && q.fresh === "unknown" && nonTarget.length) {
+        attempts.push({ pins: nonTarget, reason: "unknown" });
+      }
+    }
+    if (q.fresh === "unsat" && attempts[attempts.length - 1]!.reason) q = { fresh: "unknown" };
     if (q.resume && st) {
       const input = applyModel(base.input, this.schema, q.resume);
       const values: Record<string, unknown> = {};
@@ -990,7 +1457,10 @@ export class Session {
       return { input, resume: { state: st, vars: values } };
     }
     if (q.fresh instanceof Map) {
-      if (st) this.resumeStats.fallbacks++;
+      if (st) {
+        this.resumeStats.fallbacks++;
+        metrics.resumes.inc({ target: this.target, result: "fallback" });
+      }
       return { input: applyModel(base.input, this.schema, q.fresh) };
     }
     item.status = q.fresh === "error" ? "unsupported" : q.fresh === "unknown" ? "unknown" : "infeasible";
@@ -1070,9 +1540,65 @@ export class Session {
     return file.includes("/node_modules/") || file.startsWith(SHIMS_DIR);
   }
 
-  #pick(strategy: Strategy): FrontierItem | undefined {
+  /** the static branch a site belongs to (same file and line, nearest column) */
+  #staticBranch(site: string): StaticBranch | undefined {
+    const src = this.sites.get(site)?.source;
+    if (!src) return undefined;
+    let list = this.#staticByFile.get(src.file);
+    if (!list) {
+      try {
+        list = staticBranches(src.file);
+      } catch {
+        list = [];
+      }
+      this.#staticByFile.set(src.file, list);
+    }
+    let best: StaticBranch | undefined;
+    for (const b of list) {
+      if (src.line < b.line || src.line > b.endLine) continue;
+      if (!best || Math.abs(b.column - src.column) < Math.abs(best.column - src.column)) best = b;
+    }
+    return best;
+  }
+
+  /**
+   * Static branches not yet covered on both sides inside the code that only
+   * `dir` of `site` leads into: what flipping that side can open up.
+   */
+  #gain(site: string, dir: boolean): number {
+    if (this.#gainVersion !== this.#coveredSides) {
+      this.#gainMemo.clear();
+      this.#gainVersion = this.#coveredSides;
+    }
+    const key = `${site}|${dir}`;
+    const hit = this.#gainMemo.get(key);
+    if (hit !== undefined) return hit;
+    let gain = 0;
+    const b = this.#staticBranch(site);
+    const range = b?.guards[dir ? 1 : 0];
+    if (b && range) {
+      const covered = new Map<number, [boolean, boolean]>();
+      for (const s of this.sites.values()) {
+        if (s.source?.file !== b.file) continue;
+        const c = covered.get(s.source.line) ?? [false, false];
+        covered.set(s.source.line, [c[0] || s.covered[0], c[1] || s.covered[1]]);
+      }
+      for (const x of this.#staticByFile.get(b.file) ?? []) {
+        if (x.line < range[0] || x.line > range[1]) continue;
+        const c = covered.get(x.line);
+        if (!c || !c[0] || !c[1]) gain++;
+      }
+    }
+    this.#gainMemo.set(key, gain);
+    return gain;
+  }
+
+  #pick(strategy: Strategy, skipCovered = false, exclude?: Set<FrontierItem>): FrontierItem | undefined {
     const uncovered = (it: FrontierItem) => !this.sites.get(it.site)?.covered[it.dir ? 1 : 0];
     const lib = (it: FrontierItem) => (this.#isLibrarySite(it.site) ? 1 : 0);
+    const capped = (it: FrontierItem) => ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) >= SIDE_ATTEMPTS ? 1 : 0);
+    // uncovered sides first, then the ones guarding more uncovered code
+    const value = (it: FrontierItem) => (uncovered(it) ? [0, capped(it), -this.#gain(it.site, it.dir)] : [1, capped(it), 0]);
     let score: (it: FrontierItem) => number[];
     if (strategy === "dfs") score = (it) => [-it.depth, -it.id];
     else if (strategy === "bfs") score = (it) => [it.depth, it.id];
@@ -1083,18 +1609,25 @@ export class Session {
       const targets = this.#focusTargets();
       score = (it) => {
         const src = this.sites.get(it.site)?.source;
-        let dist = 1e6;
-        if (src && src.file === f.file) {
-          dist = src.line >= f.startLine && src.line <= f.endLine ? 0 : Math.min(...targets.map((t) => Math.abs(t - src.line)));
+        // calls away from the focus first, then lines away within the file
+        let calls = 1e3;
+        let lines = 1e6;
+        if (src) {
+          if (src.file === f.file && src.line >= f.startLine && src.line <= f.endLine) calls = lines = 0;
+          else {
+            calls = this.#focusCallDistance(src.file, src.line) ?? 1e3;
+            if (src.file === f.file) lines = Math.min(...targets.map((t) => Math.abs(t - src.line)));
+          }
         }
-        return [dist, lib(it), uncovered(it) ? 0 : 1, it.depth];
+        return [calls, lines, lib(it), ...value(it), it.depth];
       };
-    } else score = (it) => [lib(it), uncovered(it) ? 0 : 1, it.depth];
+    } else score = (it) => [lib(it), ...value(it), it.depth];
 
     let best: FrontierItem | undefined;
     let bestScore: number[] = [];
     for (const it of this.items) {
-      if (it.status !== "open") continue;
+      if (it.status !== "open" || exclude?.has(it)) continue;
+      if (skipCovered && !uncovered(it)) continue;
       const s = score(it);
       if (!best || lexLess(s, bestScore)) {
         best = it;
@@ -1102,6 +1635,17 @@ export class Session {
       }
     }
     return best;
+  }
+
+  /** no progress for a while, and nothing promising left */
+  #plateaued(sinceProgress: number, plateauRuns: number): boolean {
+    if (sinceProgress < plateauRuns) return false;
+    if (sinceProgress >= plateauRuns * 4) return true;
+    for (const it of this.items) {
+      if (it.status !== "open" || this.sites.get(it.site)?.covered[it.dir ? 1 : 0]) continue;
+      if ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) < SIDE_ATTEMPTS) return false;
+    }
+    return true;
   }
 
   /** Explores until the frontier is exhausted or a budget runs out. */
@@ -1112,11 +1656,15 @@ export class Session {
     const t0 = performance.now();
     const runs0 = this.runs.length;
     const solver0 = this.solverCalls;
+    const stats0 = structuredClone(this.solverStats);
     const runMs0 = this.runMs;
     const known = new Set([...this.findingsByKey.values()].filter((f) => f.firstRun >= 0).map((f) => f.key));
     let stopped: ExploreReport["stopped"] = "exhausted";
 
     if (this.runs.length === 0) await this.runInput((await this.#solveSeed()) ?? this.defaultInput());
+    const plateauRuns = o.plateauRuns ?? 50;
+    let lastProgress = -1;
+    let progressAt = this.runs.length;
     while (true) {
       if (this.runs.length - runs0 >= maxRuns) {
         stopped = "maxRuns";
@@ -1126,16 +1674,60 @@ export class Session {
         stopped = "time";
         break;
       }
-      const item = this.#pick(strategy);
-      if (!item) break;
-      const plan = await this.#plan(item);
-      if (plan) await this.runInput(plan.input, item, plan.resume);
+      const progress = this.#coveredSides + this.findingsByKey.size;
+      if (progress !== lastProgress) {
+        lastProgress = progress;
+        progressAt = this.runs.length;
+      }
+      if (o.stopWhen === "plateau" && this.#plateaued(this.runs.length - progressAt, plateauRuns)) {
+        const fr = this.focusReport();
+        if (fr && fr.fullyCovered < fr.branches && (await this.#relax())) {
+          progressAt = this.runs.length;
+          continue;
+        }
+        stopped = "plateau";
+        break;
+      }
+      // a batch of the best items, one per worker: solved and run at once,
+      // recorded in pick order (so the outcome does not depend on timing)
+      const room = Math.min(this.opts.workers, maxRuns - (this.runs.length - runs0));
+      const batch = new Set<FrontierItem>();
+      for (let k = 0; k < room; k++) {
+        const it = this.#pick(strategy, o.skipCovered, batch);
+        if (!it) break;
+        batch.add(it);
+      }
+      if (!batch.size) {
+        const fr = this.focusReport();
+        if (fr && fr.fullyCovered < fr.branches && (await this.#relax())) continue;
+        break;
+      }
+      const items = [...batch];
+      if (items.length === 1) {
+        const item = items[0]!;
+        const plan = await this.#plan(item);
+        if (plan) await this.runInput(plan.input, item, plan.resume);
+      } else {
+        const plans = await Promise.all(items.map((it, k) => this.#plan(it, this.#solverFor(k))));
+        const results = await Promise.all(items.map((it, k) => (plans[k] ? this.#execute(plans[k].input, it) : undefined)));
+        items.forEach((it, k) => {
+          if (plans[k] && results[k]) this.#record(plans[k].input, results[k], it);
+        });
+      }
+      for (const item of items) {
+        if (item.status === "seen") continue;
+        const k = `${item.site}|${item.dir}`;
+        this.sideAttempts.set(k, (this.sideAttempts.get(k) ?? 0) + 1);
+      }
     }
 
     const fresh = [...this.findingsByKey.values()].filter(
       (f) => f.firstRun >= runs0 && !known.has(f.key) && f.triage !== "expected" && f.triage !== "ignored",
     );
     if (this.opts.replayOnV8) for (const f of fresh) if (!f.v8) await this.replayFinding(f.id);
+    metrics.exploreSeconds.observe({ target: this.target }, (performance.now() - t0) / 1000);
+    this.#cache.flush();
+    if (this.opts.metricsFile) await writeMetricsFile(this.opts.metricsFile);
     return {
       runs: this.runs.length - runs0,
       totalRuns: this.runs.length,
@@ -1146,6 +1738,7 @@ export class Session {
       stopped,
       newFindings: fresh.filter((f) => f.v8?.verdict !== "divergent"),
       engineDivergent: fresh.filter((f) => f.v8?.verdict === "divergent"),
+      solver: statsDelta(this.solverStats, stats0),
       coverage: this.coverageSummary(),
       frontier: this.frontierSummary(),
       focus: this.focusReport(),
@@ -1176,6 +1769,7 @@ export class Session {
       o = { status: "error", detail: (e as Error).message, ms: 0 };
     }
     f.v8 = { verdict: verdictFor(f, o), status: o.status, name: o.error?.name, message: o.error?.message, detail: o.detail, ms: o.ms };
+    metrics.v8Replays.inc({ target: this.target, verdict: f.v8.verdict });
     await this.#saveLedger();
     return f.v8;
   }
@@ -1450,6 +2044,18 @@ function numBV(n: number): string {
 function runSignature(r: RunResult): string {
   const trace = (r.sym?.trace ?? []).map((t) => `${t[0]}:${t[1]}:${t[2]}:${t[4]}`).join(" ");
   return JSON.stringify([r.status, r.value ?? null, r.error?.name ?? null, r.error?.message ?? null, trace]);
+}
+
+/** literal for pinning a variable to its run value, or undefined if inexpressible */
+function pinLiteral(kind: number, concrete: unknown, sort: NumberSort): string | undefined {
+  if (kind !== SymKind.NUM) return literalFor(kind, concrete, sort);
+  const n = Number(concrete);
+  if (!Number.isFinite(n) || (sort !== "Real" && !Number.isInteger(n))) return undefined;
+  try {
+    return numLit(n, sort).s;
+  } catch {
+    return undefined;
+  }
 }
 
 function literalFor(kind: number, concrete: unknown, sort: NumberSort): string {
