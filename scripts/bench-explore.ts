@@ -143,11 +143,13 @@ function totals(results: TargetResult[]): string {
   if (queries) {
     const ops = new Map<string, number>();
     for (const r of results) for (const [k, n] of Object.entries(r.solver.refine.unknownByOp)) ops.set(k, (ops.get(k) ?? 0) + n);
-    const stages = ["refine", "relate", "guess", "lazy", "repair", "fallback"] as const;
+    const stages = ["refine", "relate", "abstract", "guess", "lazy", "repair", "fallback"] as const;
     const stage = (k: (typeof stages)[number]) => `${k} ${sum((r) => r.solver.refine.byStage[k] ?? 0)}`;
     lines.push(
       `refinement: ${queries} queries (${stages.map(stage).join(", ")}), ` +
         `${fmtMs(Math.round(sum((r) => r.solver.refine.ms)))} in the pass`,
+      `"?" atoms entailed: ${sum((r) => r.solver.refine?.atomsEntailed ?? 0)}, ` +
+        `guesses ${(["witness", "implied", "cached"] as const).map((k) => `${k} ${sum((r) => r.solver.refine?.candidateHits[k] ?? 0)}`).join(", ")}`,
       `"?" atoms by op: ${[...ops].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(", ")}`,
     );
   }

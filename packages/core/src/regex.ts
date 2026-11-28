@@ -404,6 +404,88 @@ class Emitter {
   }
 }
 
+// ---- shapes --------------------------------------------------------------------
+
+/**
+ * What a pattern says about the strings it matches, for abstract reasoning:
+ *   anchored  a match means every character is in `chars` and the length is in
+ *             [min, max]; with `exact`, that is also sufficient
+ *   search    a match means some character is in `chars`; with `exact`, that
+ *             is also sufficient
+ * undefined: nothing is known.
+ */
+export interface RegexShape {
+  kind: "anchored" | "search";
+  chars: [number, number][];
+  min: number;
+  max: number;
+  exact: boolean;
+}
+
+export function regexShape(source: string, flags: number): RegexShape | undefined {
+  if (flags & (LRE_FLAG.GLOBAL | LRE_FLAG.STICKY | LRE_FLAG.MULTILINE)) return undefined;
+  let root: RNode;
+  try {
+    root = new Parser(source, flags).parse();
+  } catch (e) {
+    if (e instanceof RegexUnsupported) return undefined;
+    throw e;
+  }
+  const em = new Emitter(flags);
+  /** characters and length range of a pattern without anchors */
+  const measure = (n: RNode): { chars: Ranges; min: number; max: number } | undefined => {
+    if (n.t === "set") return { chars: em.ranges(n), min: 1, max: 1 };
+    if (n.t === "rep") {
+      const x = measure(n.node);
+      if (!x || n.max < n.min) return undefined;
+      return { chars: x.chars, min: x.min * n.min, max: x.max === 0 || n.max === 0 ? 0 : x.max * n.max };
+    }
+    if (n.t !== "cat" && n.t !== "alt") return undefined;
+    const parts = (n.t === "cat" ? n.items : n.alts).map(measure);
+    if (parts.some((x) => !x)) return undefined;
+    const xs = parts as { chars: Ranges; min: number; max: number }[];
+    const chars = norm(xs.flatMap((x) => x.chars));
+    return n.t === "cat"
+      ? { chars, min: xs.reduce((a, x) => a + x.min, 0), max: xs.reduce((a, x) => a + x.max, 0) }
+      : { chars, min: Math.min(...xs.map((x) => x.min)), max: Math.max(...xs.map((x) => x.max)) };
+  };
+  const alts = root.t === "alt" ? root.alts : [root];
+  const shapes: RegexShape[] = [];
+  for (const a of alts) {
+    const items = a.t === "cat" ? [...a.items] : [a];
+    let bol = false;
+    let eol = false;
+    while (items[0]?.t === "bol") {
+      items.shift();
+      bol = true;
+    }
+    while (items[items.length - 1]?.t === "eol") {
+      items.pop();
+      eol = true;
+    }
+    const one = items.length === 1 ? items[0]! : undefined;
+    const single = one?.t === "set" || (one?.t === "rep" && one.node.t === "set");
+    if (bol && eol) {
+      const m = measure({ t: "cat", items });
+      if (!m) return undefined;
+      shapes.push({ kind: "anchored", ...m, exact: single });
+    } else if (!bol && !eol && (one?.t === "set" || (one?.t === "rep" && one.node.t === "set" && one.min === 1))) {
+      const set = (one.t === "set" ? one : one.node) as Extract<RNode, { t: "set" }>;
+      shapes.push({ kind: "search", chars: em.ranges(set), min: 1, max: Infinity, exact: true });
+    } else return undefined;
+  }
+  if (shapes.length === 1) return shapes[0];
+  if (shapes.some((x) => x.kind !== shapes[0]!.kind)) return undefined;
+  return {
+    kind: shapes[0]!.kind,
+    chars: norm(shapes.flatMap((x) => x.chars)),
+    min: Math.min(...shapes.map((x) => x.min)),
+    max: Math.max(...shapes.map((x) => x.max)),
+    // a union of character searches is a search; of anchored classes it is not
+    exact: shapes[0]!.kind === "search",
+  };
+}
+
 /**
  * SMT Bool for `new RegExp(source, flags).test(subject)` (subject is an SMT
  * String term). Throws RegexUnsupported for features outside the model.

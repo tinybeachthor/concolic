@@ -51,7 +51,7 @@ describe("metrics", () => {
         sample(text, name, { ...t, ...match }) - sample(before, name, { ...t, ...match });
       expect(f.queries).toBeGreaterThan(0);
       expect(Object.values(f.byStage).reduce((a, b) => a + b, 0)).toBe(f.queries);
-      expect(f.decided.sat + f.decided.unsat).toBe(f.byStage.refine + f.byStage.relate + f.byStage.guess);
+      expect(f.decided.sat + f.decided.unsat).toBe(f.byStage.refine + f.byStage.relate + f.byStage.abstract + f.byStage.guess);
       expect(since("concolic_refine_resolved_total")).toBe(f.queries);
       for (const stage of Object.keys(f.byStage) as (keyof typeof f.byStage)[]) {
         expect(since("concolic_refine_resolved_total", { stage })).toBe(f.byStage[stage]);

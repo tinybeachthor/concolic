@@ -1758,7 +1758,7 @@ export class Session {
     metrics.refineSeconds.observe(t, o.ms / 1000);
     st.byStage[o.stage]++;
     metrics.refineResolved.inc({ ...t, stage: o.stage, outcome });
-    const solverFree = o.stage === "refine" || o.stage === "relate" || o.stage === "guess";
+    const solverFree = o.stage === "refine" || o.stage === "relate" || o.stage === "abstract" || o.stage === "guess";
     if (solverFree && (outcome === "sat" || outcome === "unsat")) {
       st.decided[outcome]++;
       const calls = this.solverStats.byOutcome[outcome];
@@ -1790,6 +1790,8 @@ export class Session {
     metrics.refineWitnessFailures.inc(t, o.witnessFailed);
     st.atomsDropped += o.dropped;
     metrics.refineAtomsDropped.inc(t, o.dropped);
+    st.atomsEntailed += o.entailed;
+    metrics.refineAtomsEntailed.inc(t, o.entailed);
     st.withheld += o.withheld;
     metrics.refineAtomsWithheld.inc(t, o.withheld);
   }

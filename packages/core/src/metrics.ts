@@ -52,7 +52,7 @@ export const metrics = {
   refineDecided: counter("concolic_refine_decided_total", "Queries the refinement pass answered with no solver call.", ["target", "outcome"]),
   refineResolved: counter(
     "concolic_refine_resolved_total",
-    "Queries by the stage of the refinement loop that resolved them (refine, relate, guess, lazy, repair, fallback).",
+    "Queries by the stage of the refinement loop that resolved them (refine, relate, abstract, guess, lazy, repair, fallback).",
     ["target", "stage", "outcome"],
   ),
   refineSeconds: histogram(
@@ -67,6 +67,7 @@ export const metrics = {
   refineStaticVars: counter("concolic_refine_static_vars_total", "Variables solved by a witness and removed from queries.", ["target"]),
   refineWitnessFailures: counter("concolic_refine_witness_failures_total", "Static variables sent to the solver: no witness found.", ["target"]),
   refineAtomsDropped: counter("concolic_refine_atoms_dropped_total", "Atoms removed because other atoms entail them.", ["target"]),
+  refineAtomsEntailed: counter("concolic_refine_atoms_entailed_total", "\"?\" atoms removed because precise atoms entail them.", ["target"]),
   refineAtomsWithheld: counter("concolic_refine_atoms_withheld_total", "Precise atoms the lazy stage never sent to the solver.", ["target"]),
   refineEvalInconclusive: counter(
     "concolic_refine_eval_inconclusive_total",

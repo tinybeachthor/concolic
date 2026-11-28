@@ -263,17 +263,27 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
      of integers, string equalities and truth of whole conditions. A
      contradiction there is a proof; on the benchmarks this settles about
      half the unsat queries that would otherwise reach a solver.
-  3. *guess*: a witness near the run's values, or a recent solver model, is
-     checked against the "?" constraints by evaluating them
-     (`evaluate.ts`, with SMT-LIB semantics).
-  4. *lazy* (off by default; `refineRounds: 3` turns it on): the solver
+  3. *abstract* (`absint.ts`, integer queries): terms are evaluated over
+     abstract values (numbers as intervals with a congruence, strings as
+     parts with a length range and character sets), so a constraint such as
+     `(name + ";").charCodeAt(k) === 61` says something about `name`. A "?"
+     constraint that can only go the other way is a proof of unsat; one the
+     precise constraints entail is dropped. Each remaining one is also read
+     backwards into necessary facts about its variables (a character at a
+     position, a length range, a residue), which with the ranges `relate`
+     derives can expose further contradictions.
+  4. *guess*: a witness near the run's values, a value that also meets the
+     facts learned backwards, or a recent solver model is checked against the
+     "?" constraints by evaluating them (`evaluate.ts`, with SMT-LIB
+     semantics).
+  5. *lazy* (off by default; `refineRounds: 3` turns it on): the solver
      gets the "?" constraints without the string facts; its model is checked
      against them, moved into the refinements if that keeps the "?"
      constraints true (*repair*), and only violated facts are added (one
      round at most while rounds rarely settle queries). On the benchmarks it
      slowed jshttp/cookie's parser (a round that answers can cost more than
      the full query) and gained one branch side on the config loader.
-  5. *fallback*: the whole minimized query.
+  6. *fallback*: the whole minimized query.
 
   Unsat is only taken from a subset of the constraints and sat only from a
   model checked against all of them. Bit-vector (bitwise) queries skip the

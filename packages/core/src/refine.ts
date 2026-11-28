@@ -7,15 +7,20 @@
 // the solver's. The static side proves unsat when precise atoms contradict,
 // picks witnesses for variables no "?" atom mentions, and drops precise
 // atoms the others entail. relate.ts finds contradictions between "?" atoms
-// without knowing what their terms compute. refineSolve() then loops between
-// guessing candidates, solving the "?" part alone and checking the solver's model
-// against what was withheld; the full query is the last resort.
+// without knowing what their terms compute; absint.ts evaluates those terms
+// over abstract values, which refutes some "?" atoms, shows others to follow
+// from the precise ones, and learns what each implies about its variables.
+// refineSolve() then loops between guessing candidates, solving the "?" part
+// alone and checking the solver's model against what was withheld; the full
+// query is the last resort.
 //
 // The soundness rule: unsat only from a subset of the constraints, sat only
 // from a model checked against all of them. Whatever the domain does not
 // capture exactly goes to the solver.
+import { AbsEval, literalStr, member, Narrow, normNum, containsNum, meetAbs, sameAbs, HEAD, type Abs, type Part } from "./absint.ts";
+import { ALL_CHARS, has, intersect, single, subtract, unite, type Ranges } from "./charset.ts";
 import { Evaluator, exact, type Value } from "./evaluate.ts";
-import { contradicts } from "./relate.ts";
+import { relate, type Bounds } from "./relate.ts";
 import type { ModelValue } from "./solver.ts";
 import { SymKind, SymOp, toNumber, type SmtTranslator, type SymNumber } from "./sym.ts";
 
@@ -465,6 +470,177 @@ function strWitness(r: StrRef, prefer: string | undefined): string | undefined {
   return undefined;
 }
 
+// ---- abstract values ---------------------------------------------------------
+
+/** the values of `r` as absint.ts sees them (integers only); a superset */
+export function abstractOf(r: Ref): Abs {
+  if (r.kind === "bool") return { k: "bool", v: r.val };
+  if (r.kind === "num") {
+    let { lo, hi } = r;
+    while (lo <= hi && r.ne.has(lo)) lo++;
+    while (hi >= lo && r.ne.has(hi)) hi--;
+    const set = r.oneOf && unite(...r.oneOf.filter((x) => satisfiesNum(r, x)).map((x) => single(x)), []);
+    const n = normNum({ lo, hi, mod: 1, rem: 0, ...(set ? { set } : {}) });
+    // an empty refinement never reaches here; say nothing if it does
+    return { k: "num", n: n ?? { lo: -Infinity, hi: Infinity, mod: 1, rem: 0 } };
+  }
+  if (r.eq !== undefined) return { k: "str", s: literalStr(r.eq) };
+  if (r.oneOf) {
+    const values = r.oneOf.filter((s) => satisfiesStr(r, s));
+    const parts = values.map((s) => literalStr(s)[0]);
+    const lengths = values.map((s) => s.length);
+    const head: Ranges[] = [];
+    for (let i = 0; i < Math.min(HEAD, ...(lengths.length ? [Math.max(...lengths)] : [0])); i++) {
+      head.push(unite(...values.filter((s) => s.length > i).map((s) => single(s.charCodeAt(i))), []));
+    }
+    const chars = unite(...parts.flatMap((p) => (p ? [p.chars] : [])), []);
+    return { k: "str", s: [{ lo: Math.min(...lengths, Infinity), hi: Math.max(...lengths, 0), chars, head }] };
+  }
+  const required = [r.prefix, r.suffix, ...r.contains];
+  let lo = Math.max(r.len.lo, ...required.map((t) => t.length));
+  const hi = r.len.hi;
+  while (r.len.ne.has(lo) || (lo === 0 && r.ne.has(""))) lo++;
+  let chars = ALL_CHARS;
+  for (const t of r.notContains) if (t.length === 1) chars = subtract(chars, single(t.charCodeAt(0)));
+  const head: Ranges[] = [];
+  for (let i = 0; i < Math.min(r.prefix.length, HEAD); i++) head.push(intersect(chars, single(r.prefix.charCodeAt(i))));
+  // a suffix sits at known positions only when the length is known
+  if (lo === hi && hi <= HEAD) {
+    for (let j = 0; j < r.suffix.length; j++) {
+      const at = hi - r.suffix.length + j;
+      while (head.length <= at) head.push(chars);
+      head[at] = intersect(head[at]!, single(r.suffix.charCodeAt(j)));
+    }
+  }
+  return { k: "str", s: [{ lo, hi, chars, head }] };
+}
+
+/** characters tried first when a position must change */
+const FRIENDLY = [..."a0b1 -_.;="].map((c) => c.charCodeAt(0));
+
+function someChar(set: Ranges): number | undefined {
+  const friendly = FRIENDLY.find((c) => has(set, c));
+  if (friendly !== undefined) return friendly;
+  const printable = intersect(set, [[33, 126]]);
+  const c = (printable[0] ?? set[0])?.[0];
+  return c !== undefined && c <= 0xffff ? c : undefined;
+}
+
+/**
+ * A value inside both the refinement and the implied abstract value, near
+ * `prefer`; undefined if none was found.
+ */
+export function impliedWitness(r: Ref | undefined, a: Abs, prefer: ModelValue | undefined, bound: number): ModelValue | undefined {
+  const ok = (v: ModelValue) => member(a, v) && (!r || satisfies(r, v));
+  if (a.k === "bool") {
+    const v = a.v ?? (typeof prefer === "boolean" ? prefer : false);
+    return ok(v) ? v : undefined;
+  }
+  if (a.k === "num") {
+    const n = a.n;
+    const lo = Math.max(n.lo, -bound);
+    const hi = Math.min(n.hi, bound);
+    if (lo > hi) return undefined;
+    const clamp = (x: number) => Math.min(Math.max(x, lo), hi);
+    const p = clamp(typeof prefer === "number" && Number.isInteger(prefer) ? prefer : 0);
+    const starts = [p, ...(n.set ?? []).flatMap(([x, y]) => [Math.min(Math.max(p, x), y)])];
+    const step = Math.max(n.mod, 1);
+    for (const s of starts) {
+      const from = step > 1 ? s + ((((n.rem - s) % step) + step) % step) : s;
+      for (let k = 0; k <= 16; k++) {
+        for (const x of [from + k * step, from - k * step]) {
+          if (Math.abs(x) <= bound && containsNum(n, x) && ok(x)) return x;
+        }
+      }
+    }
+    return undefined;
+  }
+  const p: Part = a.s[0] ?? { lo: 0, hi: 0, chars: [], head: [] };
+  if (p.lo > MAX_WITNESS_LEN) return undefined;
+  const run = typeof prefer === "string" ? prefer : "";
+  if (typeof prefer === "string" && ok(prefer)) return prefer;
+  const bases = [run];
+  const own = r?.kind === "str" ? strWitness(r, run) : undefined;
+  if (own !== undefined) bases.push(own);
+  for (const base of bases) {
+    for (const length of new Set([Math.min(Math.max(base.length, p.lo), p.hi), p.lo, p.lo + 1])) {
+      if (length > p.hi || length > MAX_WITNESS_LEN) continue;
+      let s = "";
+      for (let i = 0; i < length; i++) {
+        const set = p.head[i] ?? p.chars;
+        const c = i < base.length && has(set, base.charCodeAt(i)) ? base.charCodeAt(i) : someChar(set);
+        if (c === undefined) break;
+        s += String.fromCharCode(c);
+      }
+      if (s.length === length && ok(s)) return s;
+    }
+  }
+  return undefined;
+}
+
+/** rounds of narrowing, and the time after which no further round starts */
+const NARROW_ROUNDS = 3;
+const NARROW_MS = 2;
+
+/** what each variable must be, given the precise facts and the "?" atoms */
+export interface Implied {
+  values: Map<string, Abs>;
+  /** per narrowed variable, the constraint texts that narrowed it */
+  sources: Map<string, Set<string>>;
+}
+
+/**
+ * Narrows `values` (the refinements) by what the "?" atoms imply, and by the
+ * ranges `bounds` derived from `boundSources`. False: they contradict.
+ */
+function propagate(
+  q: RefineQuery,
+  atoms: readonly PathAtom[],
+  values: Map<string, Abs>,
+  facts: (name: string) => readonly string[],
+  bounds?: { map: ReadonlyMap<string, Bounds>; sources: readonly string[] },
+): Implied | false {
+  const sources = new Map<string, Set<string>>();
+  const sourcesOf = (name: string) => {
+    let s = sources.get(name);
+    if (!s) sources.set(name, (s = new Set()));
+    return s;
+  };
+  for (const [name, { lo, hi }] of bounds?.map ?? []) {
+    const old = values.get(name);
+    if (!old) continue;
+    const range: Abs =
+      old.k === "str"
+        ? { k: "str", s: [{ lo: Math.max(lo, 0), hi, chars: ALL_CHARS, head: [] }] }
+        : { k: "num", n: { lo, hi, mod: 1, rem: 0 } };
+    const next = meetAbs(old, range);
+    if (!next) return false;
+    if (sameAbs(old, next)) continue;
+    values.set(name, next);
+    for (const c of bounds!.sources) sourcesOf(name).add(c);
+  }
+  const narrow = new Narrow(q.tr.trace, values);
+  const started = performance.now();
+  for (let round = 0; round < NARROW_ROUNDS; round++) {
+    let changed = false;
+    for (const a of atoms) {
+      if (!narrow.assume(a.node, a.taken)) return false;
+      if (!narrow.touched.size) continue;
+      changed = true;
+      // the atom, and whatever was known about the variables it relates
+      const from = [a.c];
+      for (const v of a.vars) from.push(...facts(v), ...(sources.get(v) ?? []));
+      for (const name of narrow.touched) {
+        const s = sourcesOf(name);
+        for (const c of from) s.add(c);
+      }
+    }
+    if (!changed || performance.now() - started > NARROW_MS) break;
+    narrow.refresh();
+  }
+  return { values, sources };
+}
+
 // ---- minimization ----------------------------------------------------------
 
 /**
@@ -600,7 +776,7 @@ export type QueryResult = {
   resume?: Map<string, ModelValue>;
 };
 
-export type Stage = "refine" | "relate" | "guess" | "lazy" | "repair" | "fallback";
+export type Stage = "refine" | "relate" | "abstract" | "guess" | "lazy" | "repair" | "fallback";
 
 export interface RefineOutcome {
   result: QueryResult;
@@ -612,7 +788,9 @@ export interface RefineOutcome {
   /** solver calls of the lazy stage */
   rounds: number;
   /** which kind of candidate the guess stage found */
-  candidate?: "witness" | "cached";
+  candidate?: "witness" | "implied" | "cached";
+  /** "?" atoms dropped because the precise ones entail them */
+  entailed: number;
   precise: number;
   /** the root op of each "?" atom */
   unknownOps: number[];
@@ -647,6 +825,8 @@ function rootOp(tr: SmtTranslator, id: number): number {
  * Answers a query with as little solver work as the refinements allow:
  *   refine    contradiction, or every constraint precise: no solver
  *   relate    the relations between the "?" atoms' terms contradict
+ *   abstract  evaluated over abstract values, a "?" atom (or what it implies)
+ *             contradicts; those the precise facts entail are dropped
  *   guess     a witness or a recent model also satisfies the "?" atoms
  *   lazy      the solver gets the "?" atoms and only the facts it needs
  *   repair    its model, moved into the refinements, still satisfies "?"
@@ -660,7 +840,7 @@ export async function refineSolve(
   let started = performance.now();
   const out: RefineOutcome = {
     result: { fresh: "unsat" }, proof: false, stage: "refine", ms: 0, rounds: 0, precise: 0,
-    unknownOps: [], dropped: 0, staticVars: 0, witnessFailed: 0, withheld: 0, inconclusive: [], sent: 0,
+    unknownOps: [], dropped: 0, staticVars: 0, witnessFailed: 0, withheld: 0, inconclusive: [], sent: 0, entailed: 0,
   };
   const done = (stage: Stage, result: QueryResult, proof = false) => {
     out.ms += performance.now() - started;
@@ -712,17 +892,50 @@ export async function refineSolve(
   }
 
   // contradictions between the terms of "?" atoms (see relate.ts)
+  let relations: ReturnType<typeof relate> | undefined;
   if (unknown.length) {
     const ranges = [...q.vars.values()].flatMap((v) => (v.domain ? [{ name: v.name, lo: v.domain.lo, hi: v.domain.hi }] : []));
-    if (contradicts(q.tr, q.atoms, q.pins, ranges)) {
-      const proof = !q.pins.length || contradicts(q.tr, q.atoms, [], ranges);
+    relations = relate(q.tr, q.atoms, q.pins, ranges);
+    if (relations.contradiction) {
+      const proof = !q.pins.length || relate(q.tr, q.atoms, [], ranges).contradiction;
       return done("relate", { fresh: "unsat" }, proof);
     }
   }
 
+  // what the "?" atoms' terms can be (see absint.ts)
+  let open: PathAtom[] = unknown;
+  let implied: Implied | undefined;
+  if (int && unknown.length) {
+    const factsOf = (name: string) => precise.get(name)?.map((p) => p.c) ?? [];
+    /** the abstract value of every variable under the precise atoms (and pins) */
+    const refined = (pins: boolean) =>
+      new Map(
+        [...q.vars.values()].map((v): [string, Abs] => {
+          let r = pins ? refs.get(v.name) : undefined;
+          if (!r) {
+            r = createRef(v.kind, int, v.domain);
+            for (const p of precise.get(v.name) ?? []) if (!p.pin) meet(r, p.atom);
+          }
+          return [v.name, abstractOf(r)];
+        }),
+      );
+    const bounds = () => relations && { map: relations.bounds(), sources: [...q.atoms.map((a) => a.c), ...pinned] };
+    // without the pins first: a contradiction there is a proof
+    const free = propagate(q, unknown, refined(false), factsOf, q.pins.length ? undefined : bounds());
+    if (!free) return done("abstract", { fresh: "unsat" }, true);
+    const fixedToo = q.pins.length ? propagate(q, unknown, refined(true), factsOf, bounds()) : free;
+    if (!fixedToo) return done("abstract", { fresh: "unsat" }, false);
+    implied = fixedToo;
+    // atoms the precise ones (which stay) entail say nothing more
+    const values = refined(true);
+    const ev = new AbsEval(q.tr.trace, (name) => values.get(name));
+    open = unknown.filter((a) => ev.truth(a.node) !== a.taken);
+    out.entailed = unknown.length - open.length;
+  }
+
   // variables the solver has to see
   const residual = new Set<string>(q.opaque);
-  for (const a of unknown) for (const v of a.vars) residual.add(v);
+  for (const a of open) for (const v of a.vars) residual.add(v);
   if (q.minimizeOnly) for (const v of precise.keys()) residual.add(v);
 
   /** values of variables solved here */
@@ -748,12 +961,12 @@ export async function refineSolve(
     kept.set(name, keep);
   }
 
-  if (!residual.size) return done("refine", { fresh: fixed });
+  if (!residual.size) return done(out.entailed ? "abstract" : "refine", { fresh: fixed });
 
   const select = (withheld?: (name: string) => boolean): Selection => {
     const wanted = new Set<string>();
     const vars = new Set<string>();
-    for (const a of unknown) {
+    for (const a of open) {
       wanted.add(a.c);
       for (const v of a.vars) vars.add(v);
     }
@@ -784,7 +997,7 @@ export async function refineSolve(
   /** do all "?" atoms hold with these values (others: the run's)? */
   const holds = (values: ReadonlyMap<string, ModelValue>): boolean => {
     const ev = new Evaluator(q.tr.trace, (name): Value | undefined => values.get(name) ?? fixed.get(name) ?? q.vars.get(name)?.concrete);
-    for (const a of unknown) {
+    for (const a of open) {
       const t = ev.truth(a.node);
       if (t === undefined) {
         out.inconclusive.push(ev.blocked ?? 0);
@@ -807,7 +1020,7 @@ export async function refineSolve(
     return witness(r, prefer, v.bound);
   };
 
-  const guided = !q.minimizeOnly && unknown.length > 0;
+  const guided = !q.minimizeOnly && open.length > 0;
 
   // ---- 1. guess (assumptions cannot be checked here)
   if (guided && !q.opaque.size) {
@@ -825,6 +1038,18 @@ export async function refineSolve(
     if (first) {
       out.candidate = "witness";
       return done("guess", merged({ fresh: first }));
+    }
+    // values that also meet what the "?" atoms imply
+    if (implied) {
+      const narrowed = attempt((name) => {
+        const v = q.vars.get(name)!;
+        const a = implied.values.get(name);
+        return (a && impliedWitness(refs.get(name), a, v.concrete, v.bound)) ?? place(name, v.concrete);
+      });
+      if (narrowed) {
+        out.candidate = "implied";
+        return done("guess", merged({ fresh: narrowed }));
+      }
     }
     for (let i = opts.models.length - 1; i >= 0; i--) {
       const m = opts.models[i]!;
@@ -941,7 +1166,9 @@ export interface RefineStats {
   /** unsat proven on a subset of the query */
   lazyUnsat: number;
   /** which candidate source answered in the guess stage */
-  candidateHits: { witness: number; cached: number };
+  candidateHits: { witness: number; implied: number; cached: number };
+  /** "?" atoms dropped because precise ones entail them */
+  atomsEntailed: number;
   /** candidate checks the evaluator could not decide */
   evalInconclusive: number;
   /** precise atoms never sent to the solver */
@@ -964,8 +1191,9 @@ export interface RefineStats {
 
 export function emptyRefineStats(): RefineStats {
   return {
-    queries: 0, ms: 0, decided: { unsat: 0, sat: 0 }, byStage: { refine: 0, relate: 0, guess: 0, lazy: 0, repair: 0, fallback: 0 },
-    lazyRounds: [], lazyUnsat: 0, candidateHits: { witness: 0, cached: 0 }, evalInconclusive: 0, withheld: 0, roundsK: 0,
+    queries: 0, ms: 0, decided: { unsat: 0, sat: 0 },
+    byStage: { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0 },
+    lazyRounds: [], lazyUnsat: 0, candidateHits: { witness: 0, implied: 0, cached: 0 }, atomsEntailed: 0, evalInconclusive: 0, withheld: 0, roundsK: 0,
     solverMsAvoided: 0, staticVars: 0, witnessFailed: 0, atoms: { precise: 0, unknown: 0 }, atomsDropped: 0, unknownByOp: {},
   };
 }
@@ -982,6 +1210,7 @@ export function refineStatsDelta(a: RefineStats, b: RefineStats): RefineStats {
     lazyRounds: Array.from(a.lazyRounds, (n, i) => (n ?? 0) - (b.lazyRounds[i] ?? 0)),
     lazyUnsat: a.lazyUnsat - b.lazyUnsat,
     candidateHits: minus(a.candidateHits, b.candidateHits),
+    atomsEntailed: a.atomsEntailed - b.atomsEntailed,
     evalInconclusive: a.evalInconclusive - b.evalInconclusive,
     withheld: a.withheld - b.withheld,
     roundsK: a.roundsK,
