@@ -8,7 +8,7 @@
 // term is computed only adds models, so a contradiction found here holds for
 // the real constraints: an unsat proof, independent of size bounds. Finding
 // none says nothing.
-import { SymKind, SymOp, toNumber, Unsupported, type SmtTranslator, type SymNode, type SymNumber } from "./sym.ts";
+import { smtVarName, SymKind, SymOp, toNumber, Unsupported, type SmtTranslator, type SymNode, type SymNumber } from "./sym.ts";
 
 /** a branch condition and which way it went */
 export interface Condition {
@@ -20,6 +20,12 @@ export interface Condition {
 export interface Binding {
   name: string;
   value: number | boolean | string;
+}
+
+/** -Infinity and Infinity where unbounded */
+export interface Bounds {
+  lo: number;
+  hi: number;
 }
 
 /** a numeric variable's range, from the schema */
@@ -310,6 +316,32 @@ class Facts {
     }
   }
 
+  // ---- bounds ----
+
+  /**
+   * The tightest range the differences give each numeric variable and each
+   * string variable's length. Only meaningful once check() found nothing.
+   */
+  bounds(): Map<string, Bounds> {
+    const out = new Map<string, Bounds>();
+    if (this.#edges.length > MAX_UNKNOWNS) return out;
+    const up = distances(this.#edges, ZERO);
+    const reverse: [number, number][][] = this.#edges.map(() => []);
+    this.#edges.forEach((es, y) => es.forEach(([x, w]) => reverse[x]!.push([y, w])));
+    const down = distances(reverse, ZERO);
+    if (!up || !down) return out;
+    for (const v of this.#tr.trace.vars) {
+      if (v.kind !== SymKind.NUM && v.kind !== SymKind.STR) continue;
+      const key = smtVarName(v.name);
+      const at = v.kind === SymKind.NUM ? this.#ids.get(key) : this.#lengths.get(key);
+      if (at === undefined) continue;
+      const hi = up[at]!;
+      const lo = -down[at]!;
+      if (Number.isFinite(hi) || Number.isFinite(lo)) out.set(v.name, { lo, hi });
+    }
+    return out;
+  }
+
   // ---- deciding ----
 
   check(): boolean {
@@ -380,6 +412,32 @@ function distances(edges: readonly [number, number][][], source?: number): numbe
   return dist;
 }
 
+/** what relating the conditions' terms shows */
+export interface Relations {
+  /** the conditions contradict each other: they are unsatisfiable */
+  contradiction: boolean;
+  /**
+   * Ranges of numeric variables and string lengths (by variable name) that
+   * the conditions imply.
+   */
+  bounds: () => Map<string, Bounds>;
+}
+
+/** relates the conditions (with the bindings and ranges); integer queries only */
+export function relate(
+  tr: SmtTranslator,
+  conditions: readonly Condition[],
+  bindings: readonly Binding[] = [],
+  ranges: readonly Range[] = [],
+): Relations {
+  if (tr.numberSort !== "Int") return { contradiction: false, bounds: () => new Map() };
+  const facts = new Facts(tr);
+  for (const c of conditions) facts.condition(c);
+  for (const b of bindings) facts.binding(b);
+  for (const r of ranges) facts.range(r);
+  return { contradiction: facts.check(), bounds: () => facts.bounds() };
+}
+
 /**
  * True if the conditions (with the bindings and ranges) contradict each other
  * in the relations between their terms: they are unsatisfiable. Integer
@@ -391,10 +449,5 @@ export function contradicts(
   bindings: readonly Binding[] = [],
   ranges: readonly Range[] = [],
 ): boolean {
-  if (tr.numberSort !== "Int") return false;
-  const facts = new Facts(tr);
-  for (const c of conditions) facts.condition(c);
-  for (const b of bindings) facts.binding(b);
-  for (const r of ranges) facts.range(r);
-  return facts.check();
+  return relate(tr, conditions, bindings, ranges).contradiction;
 }

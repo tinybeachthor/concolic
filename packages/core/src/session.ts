@@ -29,15 +29,22 @@ import {
   isUndefinedMarker,
   sourceLine,
   staticBranches,
+  stripRefinements,
+  type SchemaNode,
   type StaticBranch,
   type TargetSchema,
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
+import { declaredFor, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
 import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
 import { openQueryCache, queryKey, type QueryCache } from "./qcache.ts";
 import {
+  createRef,
   emptyRefineStats,
+  meet,
+  satisfies,
+  type Hint,
   opName,
   refineSolve,
   refineStatsDelta,
@@ -74,6 +81,11 @@ export interface SessionOptions {
   numberBound?: number;
   /** upper bound for symbolic array lengths */
   maxArrayLength?: number;
+  /**
+   * treat refinements declared in the target's types (branded types, template
+   * literal types) as preconditions on inputs. Default true.
+   */
+  typeRefinements?: boolean;
   runTimeoutMs?: number;
   /** per solver check, in ms (default 1000) */
   solverTimeoutMs?: number;
@@ -129,6 +141,11 @@ export interface SessionOptions {
    * CONCOLIC_BV=0 turns it off.
    */
   bv?: boolean;
+  /**
+   * give the bit-vector encoding the variable ranges the refinement pass
+   * infers from the path. Default true.
+   */
+  refineHints?: boolean;
   /**
    * answer what refinement domains can before the solver, and give it only
    * the rest (see refine.ts; default true)
@@ -588,6 +605,8 @@ export class Session {
   readonly sideAttempts = new Map<string, number>();
   /** sides an optimistic model was tried for */
   #optimisticTried = new Set<string>();
+  /** declared refinements compiled per schema node and variable */
+  #declaredTerms = new WeakMap<SchemaNode, Map<string, Declared | undefined>>();
   /** recent solver models, candidate answers for later queries (newest last) */
   #models: Map<string, ModelValue>[] = [];
   #rounds: RoundBudget;
@@ -633,6 +652,7 @@ export class Session {
       numberSort: o.numberSort ?? "Int",
       numberBound: o.numberBound ?? 2 ** 31,
       maxArrayLength: o.maxArrayLength ?? 6,
+      typeRefinements: o.typeRefinements ?? true,
       runTimeoutMs: o.runTimeoutMs ?? 2000,
       solverTimeoutMs: o.solverTimeoutMs ?? 1000,
       quickTimeoutMs: Math.min(o.quickTimeoutMs ?? 150, o.solverTimeoutMs ?? 1000),
@@ -654,6 +674,7 @@ export class Session {
       bv: o.bv ?? process.env.CONCOLIC_BV !== "0",
       refine: o.refine ?? true,
       refineRounds: o.refineRounds ?? 0,
+      refineHints: o.refineHints ?? true,
       refineCandidates: o.refineCandidates ?? 8,
       cache: o.cache ?? true,
       cacheDir: path.resolve(
@@ -666,11 +687,42 @@ export class Session {
     );
     // the Node shims' symbolic sources (fs reads, process.env)
     schema.mocks = [...BUILTIN_MOCKS];
-    const { pool, map, mapDir } = await Session.#start(schema, opts);
-    const s = new Session(schema, opts, pool, createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores }), map, mapDir);
+    const solver = createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores });
+    let s: Session;
+    try {
+      // before bundling: the harness takes the refined types' example values
+      const skipped = await Session.#declaredTypes(
+        schema.params.map((p) => ({ name: p.name, node: p.node })),
+        opts,
+        solver,
+      );
+      if (!opts.typeRefinements) for (const p of schema.params) p.node = stripRefinements(p.node);
+      const { pool, map, mapDir } = await Session.#start(schema, opts);
+      s = new Session(schema, opts, pool, solver, map, mapDir);
+      s.#noteSkipped(skipped);
+    } catch (e) {
+      solver.close();
+      throw e;
+    }
     s.#loadLedger();
     trackSession(s);
     return s;
+  }
+
+  static async #declaredTypes(
+    roots: { name: string; node: SchemaNode }[],
+    opts: Opts,
+    solver: SmtSolver,
+  ): Promise<SkippedRefinement[]> {
+    return opts.typeRefinements ? prepareRefinements(roots, opts.numberSort, solver) : [];
+  }
+
+  /** declared refinements that are not applied, listed with the unmodeled operations */
+  #noteSkipped(skipped: SkippedRefinement[]): void {
+    for (const x of skipped) {
+      const detail = `${x.at}: ${x.detail}`;
+      this.events.set(`unmodeled-refinement|${detail}`, { kind: "unmodeled-refinement", detail, count: 1 });
+    }
   }
 
   static async #start(schema: TargetSchema, opts: Opts) {
@@ -712,7 +764,10 @@ export class Session {
     if (current.some((m) => m.exportName === exportName && (m.module !== ms.module || m.builtin))) {
       throw new Error(`a different function named ${exportName} is already mocked`);
     }
+    const skipped = await Session.#declaredTypes([{ name: `${exportName}()`, node: ms.returns }], this.opts, this.#solver);
+    if (!this.opts.typeRefinements) ms.returns = stripRefinements(ms.returns);
     await this.#rebuild({ ...this.schema, mocks: [...current.filter((m) => m.exportName !== exportName), ms] });
+    this.#noteSkipped(skipped);
   }
 
   async unmock(exportName: string): Promise<void> {
@@ -1230,6 +1285,7 @@ export class Session {
     assumptions: Assumption[] = this.assumptions,
     solver: SmtSolver = this.#solver,
     mode: SolveMode = "full",
+    narrowed: Hint[] = [],
   ): Promise<QueryResult> {
     const quick = mode === "quick";
     const budget = quick ? this.opts.quickTimeoutMs : this.opts.solverTimeoutMs;
@@ -1284,6 +1340,11 @@ export class Session {
     };
     const tiers: Tier[] = [...(this.opts.bv ? (["tiny"] as const) : []), "small", ...(quick ? [] : (["large"] as const))];
     for (const tier of tiers) {
+      // the path puts a variable outside this tier: nothing to find in it
+      if (tier !== "large" && narrowed.some((h) => this.#outside(h, tier))) {
+        if (quick && tier !== "tiny") return { fresh: "scope" };
+        continue;
+      }
       const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier));
       const layer = [...domains, ...bounds, ...assumed, ...extra];
       const layers = [layer];
@@ -1326,8 +1387,17 @@ export class Session {
       // string theory for what the encoding does not cover
       if (this.opts.bv) {
         try {
-          res = await checkBv(this.#bvFor(solver), decls, layers, names, { timeoutMs: budget });
-          for (const x of res) x.solver = "z3-bv";
+          // The ranges the path implies narrow the encoding. They add nothing
+          // to the query, so models, cache keys and cores stay those of the
+          // query itself: a core lists what a range follows from instead.
+          const inLayers = new Set(layers.flat());
+          const from = new Map(narrowed.filter((h) => !inLayers.has(h.text)).map((h) => [h.text, [...h.from, ...assumed]]));
+          const hinted = [[...layers[0]!, ...from.keys()], ...layers.slice(1)];
+          res = await checkBv(this.#bvFor(solver), decls, hinted, names, { timeoutMs: budget });
+          for (const x of res) {
+            x.solver = "z3-bv";
+            if (x.core) x.core = [...new Set(x.core.flatMap((c) => from.get(c) ?? [c]))];
+          }
         } catch (e) {
           if (!(e instanceof BvUnsupported)) this.solverErrors.push(`bv: ${String((e as Error).message)}`);
           res = undefined;
@@ -1598,13 +1668,16 @@ export class Session {
     attempts.push({ pins: [] });
     // bit-vector queries have no refinements
     const refining = this.opts.refine && sort !== "BV";
-    const opaque = new Set(sliced.assumptions.flatMap((a) => a.compiled.vars.map((v) => v.name)));
+    const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
     /** the solver on these constraints: all variables when resuming, else the ones they use */
-    const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = []) => {
+    const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = [], narrowed: Hint[] = []) => {
       const aux = tr.auxFor(constraints);
       const qvars = used && !resumeExtra ? vars.filter((v) => used.has(v.name) || opaque.has(v.name)) : vars;
       const decls = [...qvars.map((v) => this.#declare(v, sort)), ...new Set([...aux.decls, ...auxR.decls])];
-      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode);
+      // a range follows from its constraints and the variables' domains
+      const domains = narrowed.length ? qvars.flatMap((v) => this.#domain(v, sort)) : [];
+      const hints = narrowed.map((h) => ({ ...h, from: [...h.from, ...domains] }));
+      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode, hints);
     };
     let q!: QueryResult;
     /** unsat without relying on pins */
@@ -1618,8 +1691,11 @@ export class Session {
       }
       if (refining) {
         const o = await this.#refine(
-          { tr, atoms: [...sliced.atoms, targetAtom], pins: a.pins, opaque, vars: this.#refineVars(vars, sort), minimizeOnly: !!st },
-          (s) => ask(s.constraints, s.vars),
+          {
+            tr, atoms: [...sliced.atoms, targetAtom], pins: a.pins, opaque, minimizeOnly: !!st,
+            vars: this.#refineVars(vars, sort, sliced.assumptions),
+          },
+          (s) => ask(s.constraints, s.vars, [], s.narrowed),
         );
         q = o.result;
         sent = o.sent;
@@ -1693,10 +1769,13 @@ export class Session {
       return this.#query(vars, decls, sort, [target, ...aux.defs], undefined, sliced.assumptions, solver, "quick");
     };
     const atom: PathAtom = { c: target, vars: targetVars, node: targetNode, taken: item.dir };
-    const opaque = new Set(sliced.assumptions.flatMap((a) => a.compiled.vars.map((v) => v.name)));
+    const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
     const q =
       this.opts.refine && sort !== "BV"
-        ? (await this.#refine({ tr, atoms: [atom], pins: [], opaque, vars: this.#refineVars(vars, sort), minimizeOnly: false }, ask)).result
+        ? (await this.#refine(
+            { tr, atoms: [atom], pins: [], opaque, vars: this.#refineVars(vars, sort, sliced.assumptions), minimizeOnly: false },
+            ask,
+          )).result
         : await ask();
     metrics.optimistic.inc({ target: this.target, result: q.fresh instanceof Map ? "sat" : q.fresh });
     if (q.fresh === "unsat") {
@@ -1709,11 +1788,15 @@ export class Session {
   }
 
   /** what the refinement pass knows about each variable */
-  #refineVars(vars: SymVar[], sort: NumberSort): Map<string, RefineVar> {
+  #refineVars(vars: SymVar[], sort: NumberSort, assumptions: Assumption[]): Map<string, RefineVar> {
+    const assumed = assumptions.flatMap((a) => a.compiled.atoms(sort) ?? []);
     return new Map(
       vars.map((v) => {
         const length = nodeForVar(this.schema, v.name)?.path.role === "length";
-        const domain = this.#domainOf(v, sort);
+        let domain = this.#domainOf(v, sort);
+        const kinds = v.kind === SymKind.STR ? ["str", "len"] : v.kind === SymKind.BOOL ? ["bool"] : ["num"];
+        const facts = assumed.filter((a) => a.v === v.name && kinds.includes(a.kind));
+        if (facts.length) domain = { ...domain, atoms: [...(domain?.atoms ?? []), ...facts] };
         return [
           v.name,
           {
@@ -1729,6 +1812,26 @@ export class Session {
     );
   }
 
+  /**
+   * Variables of assumptions the refinement pass cannot take into account by
+   * itself: the assumption is more than facts about single variables, or the
+   * run the query starts from does not satisfy it, so the solver must.
+   */
+  #opaqueVars(assumptions: Assumption[], input: RunInput, sort: NumberSort): Set<string> {
+    const out = new Set<string>();
+    for (const a of assumptions) {
+      const atoms = a.compiled.atoms(sort);
+      for (const v of a.compiled.vars) {
+        const value = valueOfVar(input, this.schema, v.name);
+        const kind = Session.#assumptionVar(v).kind;
+        const ref = createRef(kind, sort === "Int");
+        const holds = atoms && value !== undefined && atoms.every((x) => x.v !== v.name || meet(ref, x)) && satisfies(ref, value);
+        if (!holds) out.add(v.name);
+      }
+    }
+    return out;
+  }
+
   /** refineSolve with this session's candidate models and round budget, counted */
   async #refine(q: RefineQuery, ask: (s: Selection) => Promise<QueryResult>): Promise<RefineOutcome> {
     const o = await refineSolve(
@@ -1741,7 +1844,7 @@ export class Session {
         }
         return r;
       },
-      { rounds: this.#rounds.rounds, models: this.#models },
+      { rounds: this.#rounds.rounds, models: this.#models, hints: this.opts.refineHints && this.opts.bv },
     );
     if (o.rounds) this.#rounds.note(o.stage !== "fallback");
     this.#noteRefine(o);
@@ -1758,7 +1861,7 @@ export class Session {
     metrics.refineSeconds.observe(t, o.ms / 1000);
     st.byStage[o.stage]++;
     metrics.refineResolved.inc({ ...t, stage: o.stage, outcome });
-    const solverFree = o.stage === "refine" || o.stage === "relate" || o.stage === "guess";
+    const solverFree = o.stage === "refine" || o.stage === "relate" || o.stage === "abstract" || o.stage === "guess";
     if (solverFree && (outcome === "sat" || outcome === "unsat")) {
       st.decided[outcome]++;
       const calls = this.solverStats.byOutcome[outcome];
@@ -1790,12 +1893,27 @@ export class Session {
     metrics.refineWitnessFailures.inc(t, o.witnessFailed);
     st.atomsDropped += o.dropped;
     metrics.refineAtomsDropped.inc(t, o.dropped);
+    st.atomsEntailed += o.entailed;
+    metrics.refineAtomsEntailed.inc(t, o.entailed);
     st.withheld += o.withheld;
     metrics.refineAtomsWithheld.inc(t, o.withheld);
   }
 
-  /** what every model must satisfy: literal unions, array lengths */
+  /** what every model must satisfy: literal unions, array lengths, declared refinements */
   #domainOf(v: VarLike, sort: NumberSort): Domain | undefined {
+    const base = this.#baseDomain(v, sort);
+    const r = nodeForVar(this.schema, v.name);
+    const kind = v.kind === SymKind.STR ? "string" : v.kind === SymKind.NUM ? "number" : undefined;
+    if (!r || r.path.role !== "value" || r.node.kind !== kind) return base;
+    let known = this.#declaredTerms.get(r.node);
+    if (!known) this.#declaredTerms.set(r.node, (known = new Map()));
+    const key = `${sort} ${v.name}`;
+    if (!known.has(key)) known.set(key, declaredFor(r.node, v.name, sort));
+    const d = known.get(key);
+    return d ? { ...base, smt: d.smt, atoms: d.atoms, ...(d.opaque ? { opaque: true } : {}) } : base;
+  }
+
+  #baseDomain(v: VarLike, sort: NumberSort): Domain | undefined {
     const r = nodeForVar(this.schema, v.name);
     if (!r) return undefined;
     if (r.path.role === "length" && r.node.kind === "array") return { lo: 0, hi: r.node.maxLength };
@@ -1823,9 +1941,19 @@ export class Session {
     const name = smtVarName(v.name);
     const lit = (x: ModelValue) =>
       typeof x === "string" ? strLit(x) : sort === "BV" ? numBV(x as number) : numInt(x as number, sort);
-    if (d.oneOf) return [`(or ${d.oneOf.map((x) => `(= ${name} ${lit(x)})`).join(" ")})`];
+    const declared = d.smt ?? [];
+    if (d.oneOf) return [`(or ${d.oneOf.map((x) => `(= ${name} ${lit(x)})`).join(" ")})`, ...declared];
+    if (d.lo === undefined) return declared;
     const [ge, le] = sort === "BV" ? ["bvsge", "bvsle"] : [">=", "<="];
-    return [`(${ge} ${name} ${lit(d.lo!)})`, `(${le} ${name} ${lit(d.hi!)})`];
+    return [`(${ge} ${name} ${lit(d.lo)})`, `(${le} ${name} ${lit(d.hi!)})`, ...declared];
+  }
+
+  /** is every value in the hint's range beyond the tier's bounds */
+  #outside(h: Hint, tier: "tiny" | "small"): boolean {
+    if (h.kind === "num" && nodeForVar(this.schema, h.name)?.path.role === "length") return tier === "tiny" && h.lo > TINY.arrayLen;
+    if (h.kind === "len") return h.lo > (tier === "tiny" ? TINY.strLen : SMALL.strLen);
+    // numbers are bounded alike in both
+    return h.lo > SMALL.number || h.hi < -SMALL.number;
   }
 
   /** size limits per solver tier */

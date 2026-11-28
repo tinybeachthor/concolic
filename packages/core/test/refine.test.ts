@@ -184,13 +184,16 @@ describe("solving loop", () => {
     expect(out).toMatchObject({ proof: false, result: { fresh: "unsat" } });
   });
 
-  /** s starts with "ab", and then s.indexOf("z") === 3 */
+  /** s.lastIndexOf("z") === n, which absint.ts learns nothing from */
+  const lastAt = (tb: TraceBuilder, s: number, c: string, n: number) =>
+    tb.op(SymOp.SEQ, BOOL, tb.op3(SymOp.LASTINDEXOF, NUM, s, tb.str(c), tb.num(9)), tb.num(n));
+
+  /** s starts with "ab", and then s.lastIndexOf("z") === 3 */
   function indexed() {
     const tb = new TraceBuilder();
     const s = tb.var("s", STR, "");
     const starts = tb.op(SymOp.STARTS, BOOL, s, tb.str("ab"));
-    const at = tb.op(SymOp.SEQ, BOOL, tb.op3(SymOp.INDEXOF, NUM, s, tb.str("z"), tb.num(0)), tb.num(3));
-    return queryOf(tb, "Int", [[starts, true], [at, true]]);
+    return queryOf(tb, "Int", [[starts, true], [lastAt(tb, s, "z", 3), true]]);
   }
 
   it("guesses from recent models", async () => {
@@ -216,12 +219,11 @@ describe("solving loop", () => {
   });
 
   it("withholds string facts, and adds only the violated ones", async () => {
-    // also: t starts with "q", and t.indexOf("q") === 0
+    // also: t starts with "q", and t.lastIndexOf("q") === 0
     const tb = new TraceBuilder();
     const s = tb.var("s", STR, "");
     const t = tb.var("t", STR, "");
-    const at = (v: number, c: string, i: number) =>
-      tb.op(SymOp.SEQ, BOOL, tb.op3(SymOp.INDEXOF, NUM, v, tb.str(c), tb.num(0)), tb.num(i));
+    const at = (v: number, c: string, i: number) => lastAt(tb, v, c, i);
     const q = queryOf(tb, "Int", [
       [tb.op(SymOp.STARTS, BOOL, s, tb.str("ab")), true],
       [tb.op(SymOp.STARTS, BOOL, t, tb.str("q")), true],
@@ -345,6 +347,12 @@ describe("loop against Z3 on random conjunctions", () => {
       if (r.chance(0.15)) term = tb.op(SymOp.NEG, NUM, term);
       return tb.op(compare(), BOOL, term, tb.num(constant()));
     };
+    /** s + ";" + t and the like */
+    const glued = () => {
+      let out = r.pick(strs);
+      for (let i = r.int(1, 2); i > 0; i--) out = tb.op(SymOp.ADD, STR, out, r.chance(0.6) ? tb.str(r.pick([";", "a", "b;"])) : r.pick(strs));
+      return out;
+    };
     const unknown = (): number => {
       const [x, y] = nums as [number, number];
       const choices = [
@@ -359,6 +367,19 @@ describe("loop against Z3 on random conjunctions", () => {
           () => tb.op(SymOp.SEQ, BOOL, tb.op(SymOp.ADD, STR, s, t), tb.str(word() + word())),
           () => tb.op(compare(), BOOL, tb.op(SymOp.STRLEN, NUM, s), x),
           () => tb.op(compare(), BOOL, tb.op3(SymOp.LASTINDEXOF, NUM, s, t, tb.num(2)), x),
+          // about concatenations and slices (absint.ts)
+          () => tb.op(compare(), BOOL, tb.op(SymOp.CHARCODE, NUM, glued(), tb.num(r.int(-1, 4))), tb.num(r.pick([-1, 59, 97, 98]))),
+          () => tb.op(compare(), BOOL, tb.op(SymOp.STRLEN, NUM, glued()), tb.num(r.int(0, 6))),
+          () => tb.op(compare(), BOOL, tb.op3(SymOp.INDEXOF, NUM, glued(), tb.str(r.pick(["a", "b", ";", "a;"])), tb.num(r.int(0, 2))), tb.num(r.int(-1, 4))),
+          () => tb.op(r.pick([SymOp.STARTS, SymOp.ENDS, SymOp.INCLUDES]), BOOL, glued(), tb.str(r.pick([";", "a", "b;", "ab"]))),
+          () => tb.op(r.pick([SymOp.SEQ, SymOp.SNE]), BOOL, tb.op3(SymOp.SLICE, STR, glued(), tb.num(r.int(-2, 3)), tb.num(r.int(-1, 4))), tb.str(word())),
+        );
+      }
+      // over the reals a product's model has no exact double
+      if (sort === "Int") {
+        choices.push(
+          () => tb.op(compare(), BOOL, tb.op(SymOp.MUL, NUM, x, tb.num(r.pick([2, 3, -4]))), tb.num(constant())),
+          () => tb.op(compare(), BOOL, tb.op(SymOp.MOD, NUM, x, tb.num(r.pick([2, 3]))), tb.num(r.int(-2, 2))),
         );
       }
       return r.pick(choices)();
@@ -375,24 +396,40 @@ describe("loop against Z3 on random conjunctions", () => {
     return { q, pins, rounds: r.int(0, 3) };
   }
 
+  const SAMPLES = Number(process.env.REFINE_SAMPLES ?? 300);
+
   for (const sort of ["Int", "Real"] as const) {
     it(`agrees with the full query (${sort})`, async () => {
-      const stages: Record<Stage, number> = { refine: 0, relate: 0, guess: 0, lazy: 0, repair: 0, fallback: 0 };
+      const stages: Record<Stage, number> = { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0 };
       const models: Map<string, ModelValue>[] = [];
       let compared = 0;
-      for (let seed = 1; seed <= 300; seed++) {
+      let hints = 0;
+      for (let seed = 1; seed <= SAMPLES; seed++) {
         const { q, pins, rounds } = sample(seed, sort);
         const check = (constraints: string[], used?: ReadonlySet<string>) => {
           const aux = q.tr.auxFor(constraints);
           const names = [...q.vars.keys()].filter((n) => !used || used.has(n));
           const decls = q.tr.declarations().filter((d) => names.some((n) => d.startsWith(`(declare-const ${smtVarName(n)} `)));
-          return solver.check([...decls, ...aux.decls], [...constraints, ...aux.defs], names.map(smtVarName));
+          // UTF-16 units, as every query of a session bounds them
+          const units = q.tr.trace.vars
+            .filter((v) => v.kind === STR && names.includes(v.name))
+            .map((v) => `(str.in_re ${smtVarName(v.name)} (re.* (re.range "\\u{0}" "\\u{ffff}")))`);
+          return solver.check([...decls, ...aux.decls], [...constraints, ...aux.defs, ...units], names.map(smtVarName));
         };
         const full = [...q.atoms.map((a) => a.c), ...pins.map((p) => p.c)];
         const direct = await check(full);
         const out = await refineSolve(
           { ...q, pins, opaque: new Set(), minimizeOnly: false },
           async (s) => {
+            // every range handed along holds for the query, and for what it names
+            for (const h of s.narrowed ?? []) {
+              hints++;
+              for (const under of [s.constraints, h.from]) {
+                const used = new Set([h.name, ...q.atoms.filter((a) => under.includes(a.c)).flatMap((a) => [...a.vars])]);
+                for (const p of pins) used.add(p.name);
+                expect((await check([...under, `(not ${h.text})`], used)).status, `seed ${seed}: ${h.text} from ${under.join(" ")}`).not.toBe("sat");
+              }
+            }
             const res = await check(s.constraints, s.vars);
             if (res.status !== "sat") return { fresh: res.status };
             const m = new Map<string, ModelValue>();
@@ -403,7 +440,7 @@ describe("loop against Z3 on random conjunctions", () => {
             models.push(m);
             return { fresh: m };
           },
-          { rounds, models: models.slice(-8) },
+          { rounds, models: models.slice(-8), hints: true },
         );
         stages[out.stage]++;
         const fresh = out.result.fresh;
@@ -421,12 +458,14 @@ describe("loop against Z3 on random conjunctions", () => {
           compared++;
         }
       }
-      expect(compared).toBeGreaterThan(270);
+      expect(compared).toBeGreaterThan(0.9 * SAMPLES);
       expect(stages.refine).toBeGreaterThan(20);
       expect(stages.guess).toBeGreaterThan(5);
       expect(stages.fallback).toBeGreaterThan(5);
+      if (sort === "Int") expect(hints).toBeGreaterThan(5);
       if (sort === "Int") expect(stages.relate).toBeGreaterThan(0);
-      if (sort === "Int") expect(stages.lazy + stages.repair).toBeGreaterThan(5);
+      if (sort === "Int") expect(stages.abstract).toBeGreaterThan(5);
+      if (sort === "Int") expect(stages.lazy + stages.repair).toBeGreaterThan(0);
     });
   }
 });

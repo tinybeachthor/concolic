@@ -2,7 +2,7 @@
 // solver time goes, on a fixed set of targets.
 //
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
-//                                 [--out file.json] [--compare base.json] [--no-refine]
+//                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -66,6 +66,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     ledgerDir: mkdtempSync(path.join(os.tmpdir(), "concolic-bench-")),
     replayOnV8: false,
     refine: !process.argv.includes("--no-refine"),
+    refineHints: !process.argv.includes("--no-hints"),
   });
   try {
     const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until });
@@ -143,11 +144,13 @@ function totals(results: TargetResult[]): string {
   if (queries) {
     const ops = new Map<string, number>();
     for (const r of results) for (const [k, n] of Object.entries(r.solver.refine.unknownByOp)) ops.set(k, (ops.get(k) ?? 0) + n);
-    const stages = ["refine", "relate", "guess", "lazy", "repair", "fallback"] as const;
+    const stages = ["refine", "relate", "abstract", "guess", "lazy", "repair", "fallback"] as const;
     const stage = (k: (typeof stages)[number]) => `${k} ${sum((r) => r.solver.refine.byStage[k] ?? 0)}`;
     lines.push(
       `refinement: ${queries} queries (${stages.map(stage).join(", ")}), ` +
         `${fmtMs(Math.round(sum((r) => r.solver.refine.ms)))} in the pass`,
+      `"?" atoms entailed: ${sum((r) => r.solver.refine?.atomsEntailed ?? 0)}, ` +
+        `guesses ${(["witness", "implied", "cached"] as const).map((k) => `${k} ${sum((r) => r.solver.refine?.candidateHits[k] ?? 0)}`).join(", ")}`,
       `"?" atoms by op: ${[...ops].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(", ")}`,
     );
   }

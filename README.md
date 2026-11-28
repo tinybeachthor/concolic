@@ -15,7 +15,9 @@ vitest export. Solved inputs can resume from suspended processes left at
 symbolic branches instead of re-running from the start. Node built-ins are
 shimmed, with file reads and `process.env` as symbolic inputs, and every
 finding is replayed on real Node (V8) to tell bugs from engine artifacts. Types with methods
-(`Map`, `Date`, class instances) and other unions stay concrete.
+(`Map`, `Date`, class instances) and other unions stay concrete. Branded
+primitives and template literal types are symbolic too, and what they declare
+holds for every input (see "Declared refinements").
 
 ## Layout
 
@@ -76,6 +78,26 @@ decisive answer wins; on string constraints each settles many queries the
 other times out on. Queries using Z3-only syntax (`seq.map` for case mapping,
 `seq.last_indexof`, `bv2int`) go to Z3 alone. `CONCOLIC_SOLVERS=z3` turns the
 race off; `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
+
+## Declared refinements
+
+A parameter, field or mocked return type may say more than its base type.
+Exploration treats that as a precondition, like a literal union: every input
+satisfies it, so code only invalid values reach is not explored.
+
+| Type | Read as |
+| --- | --- |
+| `Refined<number, "n >= 0 && n <= 100">` ([ts-refinement](https://github.com/trvswgnr/ts-refinement)) | the predicate, over the one name it uses; nested `Refined`s add up |
+| `Refined<string, NotBlank>` ([ts-refined](https://github.com/jedahu/ts-refined)) | `NotBlank.test`, when it is an expression in the source |
+| `` `ord_${string}` ``, `` `sku-${number}` `` | a prefix and suffix, or a regex (numbers: canonical decimals) |
+| any other brand (`string & { __brand: "id" }`) | the base type |
+
+Predicates are the expressions assumptions take (comparisons, `&&`, `||`,
+`!`, `+ - * %`, `.length`, `startsWith`/`endsWith`/`includes`,
+`/re/.test(x)`, `Number.isInteger`). One that cannot be read, or that no
+value is found for, is left out and listed by `unmodeled()` as
+`unmodeled-refinement`. `typeRefinements: false` (MCP `open_target`:
+`type_refinements`) ignores them all. `examples/refined.ts` shows each kind.
 
 ## Node built-ins
 
@@ -263,24 +285,44 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
      of integers, string equalities and truth of whole conditions. A
      contradiction there is a proof; on the benchmarks this settles about
      half the unsat queries that would otherwise reach a solver.
-  3. *guess*: a witness near the run's values, or a recent solver model, is
-     checked against the "?" constraints by evaluating them
-     (`evaluate.ts`, with SMT-LIB semantics).
-  4. *lazy* (off by default; `refineRounds: 3` turns it on): the solver
+  3. *abstract* (`absint.ts`, integer queries): terms are evaluated over
+     abstract values (numbers as intervals with a congruence, strings as
+     parts with a length range and character sets), so a constraint such as
+     `(name + ";").charCodeAt(k) === 61` says something about `name`. A "?"
+     constraint that can only go the other way is a proof of unsat; one the
+     precise constraints entail is dropped. Each remaining one is also read
+     backwards into necessary facts about its variables (a character at a
+     position, a length range, a residue), which with the ranges `relate`
+     derives can expose further contradictions.
+  4. *guess*: a witness near the run's values, a value that also meets the
+     facts learned backwards, or a recent solver model is checked against the
+     "?" constraints by evaluating them (`evaluate.ts`, with SMT-LIB
+     semantics).
+  5. *lazy* (off by default; `refineRounds: 3` turns it on): the solver
      gets the "?" constraints without the string facts; its model is checked
      against them, moved into the refinements if that keeps the "?"
      constraints true (*repair*), and only violated facts are added (one
      round at most while rounds rarely settle queries). On the benchmarks it
      slowed jshttp/cookie's parser (a round that answers can cost more than
      the full query) and gained one branch side on the config loader.
-  5. *fallback*: the whole minimized query.
+  6. *fallback*: the whole minimized query. The bit-vector encoding also
+     gets the ranges step 3 inferred from the path (`refineHints`), so it
+     builds shorter strings and narrower numbers, and a tier the path rules
+     out (say, a string of at least 5 units in the tiny tier) is skipped.
+     Ranges are never part of the query: its cache key is unchanged, and an
+     unsat core lists the constraints a range follows from.
+
+  Declared refinements and assumptions that are facts about single variables
+  (`n <= 40`, `id.startsWith("ord_")`) are part of the refinements, so they
+  take part in every step; the solver answers for the others.
 
   Unsat is only taken from a subset of the constraints and sat only from a
   model checked against all of them. Bit-vector (bitwise) queries skip the
   pass, and resume queries only drop entailed constraints.
 
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
-`concretize`, `bv`, `optimistic`, `refine`, `quickTimeoutMs: 0`) for
+`concretize`, `bv`, `optimistic`, `refine`, `refineHints`,
+`quickTimeoutMs: 0`) for
 comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
 on the examples and jshttp/cookie, and `--compare` prints the difference to
