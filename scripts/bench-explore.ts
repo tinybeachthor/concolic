@@ -3,6 +3,7 @@
 //
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
+//                                 [--no-medium]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -52,6 +53,8 @@ export interface TargetResult {
   /** [elapsed ms, sides covered] whenever coverage grew */
   curve: [number, number][];
   solver: SolverStats;
+  /** frontier items by status when exploration stopped */
+  frontier: Record<string, number>;
 }
 
 function arg(name: string): string | undefined {
@@ -67,6 +70,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     replayOnV8: false,
     refine: !process.argv.includes("--no-refine"),
     refineHints: !process.argv.includes("--no-hints"),
+    ...(process.argv.includes("--no-medium") ? { mediumTimeoutMs: 0 } : {}),
   });
   try {
     const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until });
@@ -94,6 +98,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
       findings,
       curve,
       solver: s.solverStats,
+      frontier: rep.frontier,
     };
   } finally {
     await s.close();
@@ -128,6 +133,16 @@ function refinement(r: TargetResult): string {
     `assertions ${r.solver.assertsFull}/${r.solver.assertsSliced}/${r.solver.assertsRefined}`,
     `refine ${fmtMs(Math.round(f.ms))}`,
     `lazy rounds [${f.lazyRounds.slice(1).join(" ")}]`,
+  ].join("  ");
+}
+
+/** core lifting and the two retry budgets (absent in older results) */
+function retries(r: TargetResult): string {
+  const l = r.solver.lifts;
+  if (!l || (!l.n && !r.solver.deferred)) return "";
+  return [
+    " ".repeat(4) + `lifts ${l.proven}/${l.n} proven in ${fmtMs(Math.round(l.ms))}, ${r.solver.cacheHits.lift} skipped`,
+    `deferred ${r.solver.deferred}, again ${r.solver.deferredAgain}`,
   ].join("  ");
 }
 
@@ -191,6 +206,7 @@ for (const t of TARGETS) {
   results.push(r);
   console.log(summary(r));
   if (refinement(r)) console.log(refinement(r));
+  if (retries(r)) console.log(retries(r));
 }
 console.log(totals(results));
 if (out) writeFileSync(out, JSON.stringify(results, null, 1));
