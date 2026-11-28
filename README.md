@@ -256,14 +256,26 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   `CONCOLIC_BV=0`) turns it off.
 - **Core lifting**: a bit-vector unsat core includes the size bounds of its
   variables (the encoding relies on them). Without them it is small, and the
-  string theory often proves it unsat for every size at once (100 ms budget),
-  which settles the item without the bigger tiers.
-- **Two passes**: items are first solved with a short budget (150 ms,
-  `quickTimeoutMs`) and only the tiny and small tiers. One whose query gives
-  up, or is unsat only within those bounds, is `deferred` and retried with
-  the full budget and the large tier once no open item is left, or the
-  first pass has stopped paying off. `explore({ hardPass: false })` skips the
-  second pass.
+  string theory often proves it unsat for every size at once, which settles
+  the item without the bigger tiers. Z3 gets 50 ms (it proves one at once or
+  not at all), cvc5 100 ms. On 474 logged lifts this took 19% less time than
+  100 ms for both and proved 161 instead of 162; 250 ms for cvc5 proved 205
+  but took 56% longer. A core that did not lift is remembered in the cache,
+  since the same cores come back.
+- **Budgets by likelihood of sat**: items are first solved with a short
+  budget (150 ms, `quickTimeoutMs`) and only the tiny and small tiers. One
+  whose query gives up, or is unsat only within those bounds, is `deferred`
+  and retried with every tier and a middle budget (300 ms,
+  `mediumTimeoutMs`) once no open item is left, or the first pass has stopped
+  paying off. Only what gives up there too gets the full budget, after
+  everything else: in a logged benchmark run no bit-vector sat answer took
+  longer than about 100 ms, so longer solves mostly end in unsat or unknown.
+  On the two cookie round trips, which run out their 60 s, this tries about
+  13% more items for the same coverage, settles about 6% fewer (items still
+  waiting for the full budget stay `deferred`), and an exploration that
+  stops at the plateau may leave a few such items.
+  `explore({ hardPass: false })` skips both retries, `mediumTimeoutMs: 0`
+  the middle one.
 - **Optimistic solving** (as in QSYM and Kirenenko): when the full query
   fails, a model of the flipped branch alone is run once per branch side. It
   may leave the item's path but often reaches the side from elsewhere; if
@@ -320,10 +332,17 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   model checked against all of them. Bit-vector (bitwise) queries skip the
   pass, and resume queries only drop entailed constraints.
 
+Stochastic local search (a probabilistic solver) does not help here: the
+search finds models but cannot prove unsat, and unsat and unknown queries
+are most of the solver time. Measured on logged queries (Z3 5.1.0),
+`qfbv-sls` and `sls-smt` solved 43 and 46 of 66 satisfiable ones, more slowly
+in total than bit-blasting, which solved all of them; 32 sampled queries that
+had given up turned out unsat given 30 s; and `smt.sls.enable` changed
+nothing measurable.
+
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
 `concretize`, `bv`, `optimistic`, `refine`, `refineHints`,
-`quickTimeoutMs: 0`) for
-comparison;
+`quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
 on the examples and jshttp/cookie, and `--compare` prints the difference to
 an earlier run. `scripts/bench-queries.ts` replays logged queries

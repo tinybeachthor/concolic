@@ -1,11 +1,12 @@
 // Solver speedups must not change what exploration finds: each is compared
 // against a session with it turned off.
-import { mkdtempSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import nodePath from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { Session, type SessionOptions } from "../src/index.ts";
+import { metrics, Session, SolverPortfolio, Solver, type SessionOptions } from "../src/index.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const tmp = () => mkdtempSync(nodePath.join(tmpdir(), "concolic-"));
@@ -159,4 +160,119 @@ describe("refinement", () => {
       expect(off.rep.solver.refine.queries).toBe(0);
     });
   }
+});
+
+/** a one-function target written to a temporary directory */
+function target(source: string): string {
+  const file = nodePath.join(tmp(), "target.ts");
+  writeFileSync(file, source);
+  return file;
+}
+
+describe("core lifting", () => {
+  it("does not repeat a lift that failed", async () => {
+    // unsat within the tiny and the small tier, sat beyond: both tiers' cores
+    // are the same condition once their size bounds are dropped
+    const file = target(`export function far(s: string) { return s.indexOf("x") > 14 ? 1 : 0; }`);
+    const s = await Session.create({ file, exportName: "far", ledgerDir: tmp(), replayOnV8: false, refine: false });
+    try {
+      const rep = await s.explore({ maxRuns: 20 });
+      expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
+      expect(rep.solver.lifts.n).toBeGreaterThan(0);
+      expect(rep.solver.lifts.proven).toBe(0);
+      expect(rep.solver.cacheHits.lift).toBeGreaterThan(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  const cvc5 = spawnSync("cvc5", ["--version"], { stdio: "ignore" }).status === 0;
+  it.skipIf(!cvc5)("gives each solver its own budget, also after another gave up", async () => {
+    // 6 pigeons in 5 holes: quick with a budget, not within 1 ms
+    const n = 6;
+    const at = (p: number, h: number) => `p${p}h${h}`;
+    const pigeons = [...Array(n).keys()];
+    const holes = pigeons.slice(1);
+    const decls = pigeons.flatMap((p) => holes.map((h) => `(declare-const ${at(p, h)} Bool)`));
+    const asserts = [
+      ...pigeons.map((p) => `(or ${holes.map((h) => at(p, h)).join(" ")})`),
+      ...holes.flatMap((h) =>
+        pigeons.flatMap((p) => pigeons.slice(p + 1).map((q) => `(not (and ${at(p, h)} ${at(q, h)}))`)),
+      ),
+    ];
+    const portfolio = new SolverPortfolio([new Solver({ kind: "z3" }), new Solver({ kind: "cvc5" })]);
+    try {
+      const r = await portfolio.check(decls, asserts, [], { timeoutMs: 1, budgets: { z3: 1, cvc5: 5000 } });
+      expect(r.status).toBe("unsat");
+      expect(r.solver).toBe("cvc5");
+    } finally {
+      portfolio.close();
+    }
+  });
+});
+
+describe("retry budgets", () => {
+  // two branches that factor a semiprime: within these budgets, unknown
+  const source = `
+    export function factors(a: number, b: number, c: number, d: number) {
+      if (a > 1 && b > 1 && a * b === 999985999949) return 1;
+      if (c > 1 && d > 1 && c * d === 999962000357) return 2;
+      return 0;
+    }`;
+
+  async function run(extra: Partial<SessionOptions>, hardPass = true) {
+    const s = await Session.create({
+      file: target(source),
+      exportName: "factors",
+      ledgerDir: tmp(),
+      replayOnV8: false,
+      refine: false,
+      concretize: false,
+      optimistic: false,
+      quickTimeoutMs: 2,
+      mediumTimeoutMs: 4,
+      solverTimeoutMs: 8,
+      ...extra,
+    });
+    /** at each deferral: the budget that gave up, and the items given up on so far */
+    const deferrals: [string, number][] = [];
+    const inc = metrics.deferred.inc.bind(metrics.deferred);
+    metrics.deferred.inc = ((labels: { budget: string }) => {
+      deferrals.push([labels.budget, s.frontier({ status: "unknown" }).length]);
+      inc(labels as Parameters<typeof inc>[0]);
+    }) as typeof metrics.deferred.inc;
+    try {
+      const rep = await s.explore({ maxRuns: 100, hardPass });
+      return { rep, deferrals };
+    } finally {
+      metrics.deferred.inc = inc;
+      await s.close();
+    }
+  }
+
+  it("tries the full budget only after every medium retry, and never calls it infeasible", async () => {
+    const { rep, deferrals } = await run({});
+    const hard = rep.solver.deferred;
+    expect(hard).toBeGreaterThanOrEqual(2);
+    expect(rep.solver.deferredAgain).toBe(hard);
+    // no item is given up on while another still waits for its medium retry
+    expect(deferrals.filter(([budget]) => budget === "medium")).toEqual(Array(hard).fill(["medium", 0]));
+    expect(rep.frontier.unknown).toBe(hard);
+    expect(rep.frontier.deferred).toBe(0);
+    expect(rep.frontier.infeasible).toBe(0);
+  });
+
+  it("retries with the full budget at once without a medium budget", async () => {
+    const { rep } = await run({ mediumTimeoutMs: 0 });
+    expect(rep.solver.deferred).toBeGreaterThanOrEqual(2);
+    expect(rep.solver.deferredAgain).toBe(0);
+    expect(rep.frontier.unknown).toBe(rep.solver.deferred);
+    expect(rep.frontier.deferred).toBe(0);
+  });
+
+  it("leaves items deferred without a second pass", async () => {
+    const { rep } = await run({}, false);
+    expect(rep.solver.deferredAgain).toBe(0);
+    expect(rep.frontier.deferred).toBe(rep.solver.deferred);
+  });
 });
