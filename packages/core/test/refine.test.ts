@@ -403,6 +403,7 @@ describe("loop against Z3 on random conjunctions", () => {
       const stages: Record<Stage, number> = { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0 };
       const models: Map<string, ModelValue>[] = [];
       let compared = 0;
+      let hints = 0;
       for (let seed = 1; seed <= SAMPLES; seed++) {
         const { q, pins, rounds } = sample(seed, sort);
         const check = (constraints: string[], used?: ReadonlySet<string>) => {
@@ -420,6 +421,15 @@ describe("loop against Z3 on random conjunctions", () => {
         const out = await refineSolve(
           { ...q, pins, opaque: new Set(), minimizeOnly: false },
           async (s) => {
+            // every range handed along holds for the query, and for what it names
+            for (const h of s.narrowed ?? []) {
+              hints++;
+              for (const under of [s.constraints, h.from]) {
+                const used = new Set([h.name, ...q.atoms.filter((a) => under.includes(a.c)).flatMap((a) => [...a.vars])]);
+                for (const p of pins) used.add(p.name);
+                expect((await check([...under, `(not ${h.text})`], used)).status, `seed ${seed}: ${h.text} from ${under.join(" ")}`).not.toBe("sat");
+              }
+            }
             const res = await check(s.constraints, s.vars);
             if (res.status !== "sat") return { fresh: res.status };
             const m = new Map<string, ModelValue>();
@@ -430,7 +440,7 @@ describe("loop against Z3 on random conjunctions", () => {
             models.push(m);
             return { fresh: m };
           },
-          { rounds, models: models.slice(-8) },
+          { rounds, models: models.slice(-8), hints: true },
         );
         stages[out.stage]++;
         const fresh = out.result.fresh;
@@ -452,6 +462,7 @@ describe("loop against Z3 on random conjunctions", () => {
       expect(stages.refine).toBeGreaterThan(20);
       expect(stages.guess).toBeGreaterThan(5);
       expect(stages.fallback).toBeGreaterThan(5);
+      if (sort === "Int") expect(hints).toBeGreaterThan(5);
       if (sort === "Int") expect(stages.relate).toBeGreaterThan(0);
       if (sort === "Int") expect(stages.abstract).toBeGreaterThan(5);
       if (sort === "Int") expect(stages.lazy + stages.repair).toBeGreaterThan(0);

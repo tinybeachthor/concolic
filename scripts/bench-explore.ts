@@ -2,7 +2,7 @@
 // solver time goes, on a fixed set of targets.
 //
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
-//                                 [--out file.json] [--compare base.json] [--no-refine]
+//                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -66,6 +66,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     ledgerDir: mkdtempSync(path.join(os.tmpdir(), "concolic-bench-")),
     replayOnV8: false,
     refine: !process.argv.includes("--no-refine"),
+    refineHints: !process.argv.includes("--no-hints"),
   });
   try {
     const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until });

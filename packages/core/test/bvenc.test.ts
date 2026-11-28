@@ -99,6 +99,32 @@ describe("bit-vector encoding", () => {
     expect(r.core).not.toContain(`(<= (str.len |y|) 4)`);
   });
 
+  it("reads length and negated bounds, and agrees with the string theory under them", async () => {
+    const forms = [
+      (n: number) => `(<= ${n} (str.len |x|))`,
+      (n: number) => `(>= (str.len |x|) ${n})`,
+      (n: number) => `(= (str.len |x|) ${n})`,
+      (n: number) => `(not (< (str.len |x|) ${n}))`,
+      (n: number) => `(not (>= (str.len |x|) ${n}))`,
+      (n: number) => `(not (<= ${n} |n|))`,
+    ];
+    let unsat = 0;
+    // 7 is past the bound on x: the lengths contradict
+    for (const [i, f] of FORMULAS.entries()) {
+      for (const form of forms) {
+        const layer = [...BOUNDS, form([0, 1, 3, 6, 7][i % 5]!), f];
+        const r = (await checkBv(bv, DECLS, [layer], VARS, { cores: true }))[0]!;
+        const want = (await z3.check(DECLS, layer, [], { cores: false })).status;
+        if (want !== "unknown" && r.status !== "unknown") expect(r.status, layer.join(" ")).toBe(want);
+        if (r.status !== "unsat") continue;
+        unsat++;
+        for (const c of r.core!) expect(layer).toContain(c);
+        expect((await z3.check(DECLS, r.core!, [], { cores: false })).status, `core ${r.core!.join(" ")}`).not.toBe("sat");
+      }
+    }
+    expect(unsat).toBeGreaterThan(10);
+  });
+
   it("refuses what it cannot bound or encode", () => {
     expect(() => encodeBv(["(declare-const |s| String)"], [["(= |s| \"a\")"]], [])).toThrow(BvUnsupported);
     expect(() => encodeBv(["(declare-const |r| Real)"], [["(> |r| 0.5)"]], [])).toThrow(BvUnsupported);

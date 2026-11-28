@@ -283,14 +283,20 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
      round at most while rounds rarely settle queries). On the benchmarks it
      slowed jshttp/cookie's parser (a round that answers can cost more than
      the full query) and gained one branch side on the config loader.
-  6. *fallback*: the whole minimized query.
+  6. *fallback*: the whole minimized query. The bit-vector encoding also
+     gets the ranges step 3 inferred from the path (`refineHints`), so it
+     builds shorter strings and narrower numbers, and a tier the path rules
+     out (say, a string of at least 5 units in the tiny tier) is skipped.
+     Ranges are never part of the query: its cache key is unchanged, and an
+     unsat core lists the constraints a range follows from.
 
   Unsat is only taken from a subset of the constraints and sat only from a
   model checked against all of them. Bit-vector (bitwise) queries skip the
   pass, and resume queries only drop entailed constraints.
 
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
-`concretize`, `bv`, `optimistic`, `refine`, `quickTimeoutMs: 0`) for
+`concretize`, `bv`, `optimistic`, `refine`, `refineHints`,
+`quickTimeoutMs: 0`) for
 comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
 on the examples and jshttp/cookie, and `--compare` prints the difference to

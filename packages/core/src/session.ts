@@ -37,6 +37,7 @@ import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } fr
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
 import { openQueryCache, queryKey, type QueryCache } from "./qcache.ts";
 import {
+  type Hint,
   emptyRefineStats,
   opName,
   refineSolve,
@@ -129,6 +130,11 @@ export interface SessionOptions {
    * CONCOLIC_BV=0 turns it off.
    */
   bv?: boolean;
+  /**
+   * give the bit-vector encoding the variable ranges the refinement pass
+   * infers from the path. Default true.
+   */
+  refineHints?: boolean;
   /**
    * answer what refinement domains can before the solver, and give it only
    * the rest (see refine.ts; default true)
@@ -654,6 +660,7 @@ export class Session {
       bv: o.bv ?? process.env.CONCOLIC_BV !== "0",
       refine: o.refine ?? true,
       refineRounds: o.refineRounds ?? 0,
+      refineHints: o.refineHints ?? true,
       refineCandidates: o.refineCandidates ?? 8,
       cache: o.cache ?? true,
       cacheDir: path.resolve(
@@ -1230,6 +1237,7 @@ export class Session {
     assumptions: Assumption[] = this.assumptions,
     solver: SmtSolver = this.#solver,
     mode: SolveMode = "full",
+    narrowed: Hint[] = [],
   ): Promise<QueryResult> {
     const quick = mode === "quick";
     const budget = quick ? this.opts.quickTimeoutMs : this.opts.solverTimeoutMs;
@@ -1284,6 +1292,11 @@ export class Session {
     };
     const tiers: Tier[] = [...(this.opts.bv ? (["tiny"] as const) : []), "small", ...(quick ? [] : (["large"] as const))];
     for (const tier of tiers) {
+      // the path puts a variable outside this tier: nothing to find in it
+      if (tier !== "large" && narrowed.some((h) => this.#outside(h, tier))) {
+        if (quick && tier !== "tiny") return { fresh: "scope" };
+        continue;
+      }
       const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier));
       const layer = [...domains, ...bounds, ...assumed, ...extra];
       const layers = [layer];
@@ -1326,8 +1339,17 @@ export class Session {
       // string theory for what the encoding does not cover
       if (this.opts.bv) {
         try {
-          res = await checkBv(this.#bvFor(solver), decls, layers, names, { timeoutMs: budget });
-          for (const x of res) x.solver = "z3-bv";
+          // The ranges the path implies narrow the encoding. They add nothing
+          // to the query, so models, cache keys and cores stay those of the
+          // query itself: a core lists what a range follows from instead.
+          const inLayers = new Set(layers.flat());
+          const from = new Map(narrowed.filter((h) => !inLayers.has(h.text)).map((h) => [h.text, h.from]));
+          const hinted = [[...layers[0]!, ...from.keys()], ...layers.slice(1)];
+          res = await checkBv(this.#bvFor(solver), decls, hinted, names, { timeoutMs: budget });
+          for (const x of res) {
+            x.solver = "z3-bv";
+            if (x.core) x.core = [...new Set(x.core.flatMap((c) => from.get(c) ?? [c]))];
+          }
         } catch (e) {
           if (!(e instanceof BvUnsupported)) this.solverErrors.push(`bv: ${String((e as Error).message)}`);
           res = undefined;
@@ -1600,11 +1622,14 @@ export class Session {
     const refining = this.opts.refine && sort !== "BV";
     const opaque = new Set(sliced.assumptions.flatMap((a) => a.compiled.vars.map((v) => v.name)));
     /** the solver on these constraints: all variables when resuming, else the ones they use */
-    const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = []) => {
+    const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = [], narrowed: Hint[] = []) => {
       const aux = tr.auxFor(constraints);
       const qvars = used && !resumeExtra ? vars.filter((v) => used.has(v.name) || opaque.has(v.name)) : vars;
       const decls = [...qvars.map((v) => this.#declare(v, sort)), ...new Set([...aux.decls, ...auxR.decls])];
-      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode);
+      // a range follows from its constraints and the variables' domains
+      const domains = narrowed.length ? qvars.flatMap((v) => this.#domain(v, sort)) : [];
+      const hints = narrowed.map((h) => ({ ...h, from: [...h.from, ...domains] }));
+      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode, hints);
     };
     let q!: QueryResult;
     /** unsat without relying on pins */
@@ -1619,7 +1644,7 @@ export class Session {
       if (refining) {
         const o = await this.#refine(
           { tr, atoms: [...sliced.atoms, targetAtom], pins: a.pins, opaque, vars: this.#refineVars(vars, sort), minimizeOnly: !!st },
-          (s) => ask(s.constraints, s.vars),
+          (s) => ask(s.constraints, s.vars, [], s.narrowed),
         );
         q = o.result;
         sent = o.sent;
@@ -1741,7 +1766,7 @@ export class Session {
         }
         return r;
       },
-      { rounds: this.#rounds.rounds, models: this.#models },
+      { rounds: this.#rounds.rounds, models: this.#models, hints: this.opts.refineHints && this.opts.bv },
     );
     if (o.rounds) this.#rounds.note(o.stage !== "fallback");
     this.#noteRefine(o);
@@ -1828,6 +1853,14 @@ export class Session {
     if (d.oneOf) return [`(or ${d.oneOf.map((x) => `(= ${name} ${lit(x)})`).join(" ")})`];
     const [ge, le] = sort === "BV" ? ["bvsge", "bvsle"] : [">=", "<="];
     return [`(${ge} ${name} ${lit(d.lo!)})`, `(${le} ${name} ${lit(d.hi!)})`];
+  }
+
+  /** is every value in the hint's range beyond the tier's bounds */
+  #outside(h: Hint, tier: "tiny" | "small"): boolean {
+    if (h.kind === "num" && nodeForVar(this.schema, h.name)?.path.role === "length") return tier === "tiny" && h.lo > TINY.arrayLen;
+    if (h.kind === "len") return h.lo > (tier === "tiny" ? TINY.strLen : SMALL.strLen);
+    // numbers are bounded alike in both
+    return h.lo > SMALL.number || h.hi < -SMALL.number;
   }
 
   /** size limits per solver tier */

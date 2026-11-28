@@ -22,7 +22,7 @@ import { ALL_CHARS, has, intersect, single, subtract, unite, type Ranges } from 
 import { Evaluator, exact, type Value } from "./evaluate.ts";
 import { relate, type Bounds } from "./relate.ts";
 import type { ModelValue } from "./solver.ts";
-import { SymKind, SymOp, toNumber, type SmtTranslator, type SymNumber } from "./sym.ts";
+import { smtVarName, SymKind, SymOp, toNumber, type SmtTranslator, type SymNumber } from "./sym.ts";
 
 // ---- atoms -----------------------------------------------------------------
 
@@ -578,6 +578,27 @@ export function impliedWitness(r: Ref | undefined, a: Abs, prefer: ModelValue | 
   return undefined;
 }
 
+const intLiteral = (n: number) => (n < 0 ? `(- ${-n})` : `${n}`);
+
+/** the ranges narrowing found, tighter than the domains, as assertions */
+function hintsFor(q: RefineQuery, implied: Implied, vars: ReadonlySet<string>): Hint[] {
+  const out: Hint[] = [];
+  for (const name of vars) {
+    const from = implied.sources.get(name);
+    const a = implied.values.get(name);
+    const v = q.vars.get(name);
+    if (!from?.size || !a || !v || a.k === "bool") continue;
+    const kind = a.k === "num" ? "num" : "len";
+    const { lo, hi } = a.k === "num" ? a.n : (a.s[0] ?? { lo: 0, hi: 0 });
+    const term = kind === "num" ? smtVarName(name) : `(str.len ${smtVarName(name)})`;
+    const add = (text: string, from_: number, to: number) => out.push({ text, name, kind, lo: from_, hi: to, from: [...from] });
+    const [min, max] = kind === "num" ? [v.domain?.lo ?? -Infinity, v.domain?.hi ?? Infinity] : [0, Infinity];
+    if (lo > min && Math.abs(lo) <= MAX_CONST) add(`(<= ${intLiteral(lo)} ${term})`, lo, Infinity);
+    if (hi < max && Math.abs(hi) <= MAX_CONST) add(`(<= ${term} ${intLiteral(hi)})`, -Infinity, hi);
+  }
+  return out;
+}
+
 /** rounds of narrowing, and the time after which no further round starts */
 const NARROW_ROUNDS = 3;
 const NARROW_MS = 2;
@@ -765,10 +786,27 @@ export interface RefineQuery {
   minimizeOnly: boolean;
 }
 
+/**
+ * A range every model of the selected constraints keeps a variable in: it
+ * adds nothing to the query, but spares a bounded encoding the other values.
+ */
+export interface Hint {
+  /** an SMT assertion on one variable's value, or its length */
+  text: string;
+  name: string;
+  /** "len": a string's length */
+  kind: "num" | "len";
+  lo: number;
+  hi: number;
+  /** the query's constraints it follows from (with the domains) */
+  from: string[];
+}
+
 /** what the solver is asked: constraint texts and the variables they use */
 export interface Selection {
   constraints: string[];
   vars: Set<string>;
+  narrowed?: Hint[];
 }
 
 export type QueryResult = {
@@ -810,6 +848,8 @@ export interface RefineOptions {
   rounds: number;
   /** recent solver models to try as candidates, newest last */
   models: readonly ReadonlyMap<string, ModelValue>[];
+  /** give the full query the ranges narrowing found (Selection.narrowed) */
+  hints?: boolean;
 }
 
 type Precise = { atom: Atom; c: string; pin: boolean };
@@ -905,6 +945,8 @@ export async function refineSolve(
   // what the "?" atoms' terms can be (see absint.ts)
   let open: PathAtom[] = unknown;
   let implied: Implied | undefined;
+  /** the same without the pins: what the path alone implies */
+  let unpinned: Implied | undefined;
   if (int && unknown.length) {
     const factsOf = (name: string) => precise.get(name)?.map((p) => p.c) ?? [];
     /** the abstract value of every variable under the precise atoms (and pins) */
@@ -926,6 +968,7 @@ export async function refineSolve(
     const fixedToo = q.pins.length ? propagate(q, unknown, refined(true), factsOf, bounds()) : free;
     if (!fixedToo) return done("abstract", { fresh: "unsat" }, false);
     implied = fixedToo;
+    unpinned = free;
     // atoms the precise ones (which stay) entail say nothing more
     const values = refined(true);
     const ev = new AbsEval(q.tr.trace, (name) => values.get(name));
@@ -1109,6 +1152,8 @@ export async function refineSolve(
 
   // ---- 3. fallback
   const sel = select();
+  // (not for the lazy rounds: their constraints need not imply the hints)
+  if (unpinned && opts.hints) sel.narrowed = hintsFor(q, unpinned, sel.vars);
   const r = await ask(sel);
   return done("fallback", merged(r), r.fresh === "unsat" && !sel.constraints.some((c) => pinned.has(c)));
 }
