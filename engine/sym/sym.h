@@ -60,6 +60,10 @@ typedef enum SymOp {
     S_STRIDX,   /* a[b] on a string (undefined when out of range) */
     S_ISDIGITS, /* a is a non-empty string of ASCII digits */
     S_PARSEINT, /* parseInt(a) (S_STRTOINT is Number(a)) */
+    S_LASTINDEXOF, /* a.lastIndexOf(PAIR(t, from)) */
+    S_LOWER,    /* a.toLowerCase() */
+    S_UPPER,    /* a.toUpperCase() */
+    S_RETEST,   /* PAIR(STR pattern, NUM flags).test(a), no g/y flags */
     S_OP_COUNT
 } SymOp;
 

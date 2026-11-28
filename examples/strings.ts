@@ -27,7 +27,7 @@ export type Level = "debug" | "info" | "warn" | "error";
 
 /** Literal-union input and string building. */
 export function formatLog(level: Level, msg: string, code?: number): string {
-  const tag = level.toUpperCase(); // not modeled: reported as unmodeled-call
+  const tag = level.toUpperCase();
   if (level === "error" && code === undefined) throw new Error("planted: error without code");
   if (msg.includes("\n")) return `[${tag}] <multiline>`;
   return code !== undefined ? `[${tag}] ${msg} (${code})` : `[${tag}] ${msg}`;

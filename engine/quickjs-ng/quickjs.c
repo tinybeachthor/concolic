@@ -17143,13 +17143,22 @@ static __exception int js_for_of_start(JSContext *ctx, JSValue *sp,
    objs. If 'done' is true or in case of exception, 'enum_rec' is set
    to undefined. If 'done' is true, 'value' is always set to
    undefined. */
+/* CONCOLIC: */
+/* shadow for the `done` flag of the last js_array_iterator_next call */
+static uint32_t sym_iter_done;
+
 static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
 {
     JSValue value = JS_UNDEFINED;
     int done = 1;
 
+    uint32_t done_sym = 0;
+
     if (likely(!JS_IsUndefined(sp[offset]))) {
+        sym_iter_done = 0;
         value = JS_IteratorNext(ctx, sp[offset], sp[offset + 1], 0, NULL, &done);
+        done_sym = sym_iter_done; /* CONCOLIC: set by js_array_iterator_next */
+        sym_iter_done = 0;
         if (JS_IsException(value))
             done = -1;
         if (done) {
@@ -17167,6 +17176,7 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
     }
     sp[0] = value;
     sp[1] = js_bool(done);
+    sp[1].sym = done >= 0 ? done_sym : 0;
     return 0;
 }
 
@@ -18169,6 +18179,13 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
                                  JSValueConst this_obj, int argc,
                                  JSValueConst *argv, JSValueConst ret,
                                  bool *modeled);
+static bool sym_regexp_plain(JSContext *ctx, JSValueConst v);
+/* set by sym_model_native: modeled, the result is concrete, nothing to pin */
+static bool sym_model_nopin;
+static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv);
+static JSValue js_regexp_test(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv);
 
 /* comparing a number/bool against null/undefined/object/symbol with
    ===, !==, ==, != gives a result that does not depend on the value */
@@ -18244,7 +18261,19 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
             has_sym = argv[i].sym != 0;
     }
     sym_keep_ret = false;
-    ret = call_func(ctx, func_obj, this_obj, argc, argv, flags);
+    if (has_sym && p->class_id == JS_CLASS_C_FUNCTION && argc >= 1 && argc <= 4 &&
+        (void *)p->u.cfunc.c_function.generic == (void *)js_regexp_test &&
+        sym_regexp_plain(ctx, this_obj)) {
+        /* modeled as a whole: the exec call inside must not pin the input */
+        JSValue cargs[4];
+        for (int i = 0; i < argc; i++) {
+            cargs[i] = argv[i];
+            cargs[i].sym = 0;
+        }
+        ret = call_func(ctx, func_obj, this_obj, argc, cargs, flags);
+    } else {
+        ret = call_func(ctx, func_obj, this_obj, argc, argv, flags);
+    }
     if (is_c) {
         if (sym_keep_ret) {
             sym_keep_ret = false;
@@ -18252,9 +18281,10 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
             ret.sym = 0;
             if (has_sym && !JS_IsException(ret)) {
                 bool modeled = false;
-                uint32_t node = sym_model_native(ctx, p, this_obj, argc, argv,
-                                                 ret, &modeled);
-                if (!modeled || !node) {
+                uint32_t node;
+                sym_model_nopin = false;
+                node = sym_model_native(ctx, p, this_obj, argc, argv, ret, &modeled);
+                if (!modeled || (!node && !sym_model_nopin)) {
                     /* the result depends on symbolic inputs we did not model */
                     sym_pin_value(ctx, this_obj);
                     for (int i = 0; i < argc; i++)
@@ -45685,6 +45715,9 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
     }
     idx = it->idx;
     if (idx >= len) {
+        /* CONCOLIC: done is `idx >= length` on a symbolic-length array */
+        if (unlikely(sym_active) && it->obj.sym && sym_kind(it->obj.sym) == SK_NUM)
+            sym_iter_done = sym_node(S_GE, SK_BOOL, sym_num(idx), it->obj.sym);
         JS_FreeValue(ctx, it->obj);
         it->obj = JS_UNDEFINED;
     done:
@@ -45694,11 +45727,15 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
     it->idx = idx + 1;
     *pdone = false;
     if (it->kind == JS_ITERATOR_KIND_KEY) {
+        if (unlikely(sym_active) && it->obj.sym && sym_kind(it->obj.sym) == SK_NUM)
+            sym_iter_done = sym_node(S_GE, SK_BOOL, sym_num(idx), it->obj.sym);
         return js_uint32(idx);
     } else {
         val = JS_GetPropertyUint32(ctx, it->obj, idx);
         if (JS_IsException(val))
             return JS_EXCEPTION;
+        if (unlikely(sym_active) && it->obj.sym && sym_kind(it->obj.sym) == SK_NUM)
+            sym_iter_done = sym_node(S_GE, SK_BOOL, sym_num(idx), it->obj.sym);
         if (it->kind == JS_ITERATOR_KIND_VALUE) {
             return val;
         } else {
@@ -65652,6 +65689,27 @@ static uint32_t sym_index_arg(JSContext *ctx, int argc, JSValueConst *argv,
     return sym_operand(ctx, argv[i]);
 }
 
+/* a RegExp object with the built-in exec and neither the g nor y flag */
+static bool sym_regexp_plain(JSContext *ctx, JSValueConst v)
+{
+    JSObject *p;
+    JSValue exec;
+    bool ok;
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id != JS_CLASS_REGEXP || !p->u.regexp.bytecode)
+        return false;
+    if (lre_get_flags(str8(p->u.regexp.bytecode)) & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))
+        return false;
+    exec = JS_GetProperty(ctx, v, JS_ATOM_exec);
+    ok = JS_VALUE_GET_TAG(exec) == JS_TAG_OBJECT &&
+         JS_VALUE_GET_OBJ(exec)->class_id == JS_CLASS_C_FUNCTION &&
+         (void *)JS_VALUE_GET_OBJ(exec)->u.cfunc.c_function.generic == (void *)js_regexp_exec;
+    JS_FreeValue(ctx, exec);
+    return ok;
+}
+
 static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
                                  JSValueConst this_obj, int argc,
                                  JSValueConst *argv, JSValueConst ret,
@@ -65688,16 +65746,26 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
                 return 0; /* at() out of range gives undefined */
             return sym_node(fn == (void *)js_string_at ? S_AT : S_STRAT, SK_STR, s, a);
         }
-        if (fn == (void *)js_string_indexOf && magic == 0) {
+        if (fn == (void *)js_string_indexOf) {
             *modeled = true;
             if (argc < 1 || !sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) || !ret_int)
                 return 0;
             s = sym_operand(ctx, this_obj);
             a = sym_operand(ctx, argv[0]);
-            b = sym_index_arg(ctx, argc, argv, 1, sym_num(0));
+            /* lastIndexOf searches from the end: from >= length is the default */
+            b = sym_index_arg(ctx, argc, argv, 1,
+                              magic == 0 ? sym_num(0) : sym_node(S_STRLEN, SK_NUM, s, 0));
             if (!s || !a || !b)
                 return 0;
-            return sym_node(S_INDEXOF, SK_NUM, s, sym_node(S_PAIR, SK_NUM, a, b));
+            return sym_node(magic == 0 ? S_INDEXOF : S_LASTINDEXOF, SK_NUM, s,
+                            sym_node(S_PAIR, SK_NUM, a, b));
+        }
+        if (fn == (void *)js_string_toLowerCase) {
+            *modeled = true;
+            if (!ret_str)
+                return 0;
+            s = sym_operand(ctx, this_obj);
+            return sym_node(magic ? S_LOWER : S_UPPER, SK_STR, s, 0);
         }
         if (fn == (void *)js_string_includes) {
             *modeled = true;
@@ -65729,6 +65797,30 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
             *modeled = true;
             return this_obj.sym;
         }
+    }
+
+    /* re.test(s) on a built-in RegExp without g/y (no lastIndex state) */
+    if ((void *)f.generic == (void *)js_regexp_test && sym_regexp_plain(ctx, this_obj) &&
+        argc >= 1 && sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) && ret_bool) {
+        JSRegExp *re = &JS_VALUE_GET_OBJ(this_obj)->u.regexp;
+        int flags = lre_get_flags(str8(re->bytecode));
+        uint32_t s = argv[0].sym, pat;
+        *modeled = true;
+        if (!s)
+            return 0;
+        pat = sym_operand(ctx, JS_MKPTR(JS_TAG_STRING, re->pattern));
+        if (!pat)
+            return 0;
+        return sym_node(S_RETEST, SK_BOOL, s, sym_node(S_PAIR, SK_NUM, pat, sym_num(flags)));
+    }
+
+    /* arr.values() / keys() / entries(): the iterator keeps arr (and its
+       length shadow); js_array_iterator_next reports `done` symbolically */
+    if ((void *)f.generic_magic == (void *)js_create_array_iterator && !(magic & 4) &&
+        JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT) {
+        *modeled = true;
+        sym_model_nopin = true;
+        return 0;
     }
 
     /* String(x) */
@@ -66010,12 +66102,14 @@ static JSValue sym_eval_op(SymEval *ev, int op, uint32_t a, uint32_t b, double c
     A = sym_eval(ev, a);
     if (JS_IsException(A))
         return A;
-    if (b && op != S_INDEXOF && op != S_SLICE && op != S_SUBSTRING) {
+#define SYM_PAIR_OP(o) ((o) == S_INDEXOF || (o) == S_LASTINDEXOF || (o) == S_SLICE || \
+                           (o) == S_SUBSTRING || (o) == S_RETEST)
+    if (b && !SYM_PAIR_OP(op)) {
         B = sym_eval(ev, b);
         if (JS_IsException(B))
             return B;
     }
-    if (op == S_INDEXOF || op == S_SLICE || op == S_SUBSTRING) {
+    if (SYM_PAIR_OP(op)) {
         int pop, pkind;
         uint32_t pa, pb;
         double pc;
@@ -66067,6 +66161,38 @@ static JSValue sym_eval_op(SymEval *ev, int op, uint32_t a, uint32_t b, double c
     case S_AT: r = js_string_at(ctx, A, 1, &B); break;
     case S_CHARCODE: r = js_string_charCodeAt(ctx, A, 1, &B); break;
     case S_INDEXOF: r = js_string_indexOf(ctx, A, 2, args, 0); break;
+    case S_LASTINDEXOF: r = js_string_indexOf(ctx, A, 2, args, 1); break;
+    case S_LOWER: r = js_string_toLowerCase(ctx, A, 0, NULL, 1); break;
+    case S_UPPER: r = js_string_toLowerCase(ctx, A, 0, NULL, 0); break;
+    case S_RETEST: {
+        /* args: pattern source, lre flags */
+        static const struct { int bit; char c; } fl[] = {
+            { LRE_FLAG_INDICES, 'd' }, { LRE_FLAG_IGNORECASE, 'i' },
+            { LRE_FLAG_MULTILINE, 'm' }, { LRE_FLAG_DOTALL, 's' },
+            { LRE_FLAG_UNICODE, 'u' }, { LRE_FLAG_UNICODE_SETS, 'v' },
+        };
+        char fs[8];
+        int n = 0, bits;
+        JSValue cargs[2], re;
+        if (JS_ToInt32(ctx, &bits, args[1])) {
+            r = JS_EXCEPTION;
+            break;
+        }
+        for (size_t i = 0; i < countof(fl); i++)
+            if (bits & fl[i].bit)
+                fs[n++] = fl[i].c;
+        cargs[0] = args[0];
+        cargs[1] = JS_NewStringLen(ctx, fs, n);
+        re = JS_CallConstructor(ctx, ctx->regexp_ctor, 2, cargs);
+        JS_FreeValue(ctx, cargs[1]);
+        if (JS_IsException(re)) {
+            r = re;
+            break;
+        }
+        r = js_regexp_test(ctx, re, 1, &A);
+        JS_FreeValue(ctx, re);
+        break;
+    }
     case S_INCLUDES: r = js_string_includes(ctx, A, 1, &B, 0); break;
     case S_STARTS: r = js_string_includes(ctx, A, 1, &B, 1); break;
     case S_ENDS: r = js_string_includes(ctx, A, 1, &B, 2); break;
@@ -66103,7 +66229,7 @@ static JSValue sym_eval_op(SymEval *ev, int op, uint32_t a, uint32_t b, double c
         r = JS_EXCEPTION;
         break;
     }
-    if (op == S_INDEXOF || op == S_SLICE || op == S_SUBSTRING) {
+    if (SYM_PAIR_OP(op)) {
         JS_FreeValue(ctx, args[0]);
         JS_FreeValue(ctx, args[1]);
     }

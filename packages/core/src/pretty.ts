@@ -2,6 +2,7 @@
 // parameter names instead of internal variable names.
 import type { TargetSchema } from "../../frontend/src/index.ts";
 import { displayName } from "./inputs.ts";
+import { regexFlagString } from "./regex.ts";
 import { SymKind, SymOp, toNumber, type SymNumber, type SymTrace } from "./sym.ts";
 
 const BIN: Partial<Record<number, string>> = {
@@ -67,13 +68,30 @@ export function prettyExpr(trace: SymTrace, id: number, schema: TargetSchema, en
       case SymOp.CHARCODE:
         return `${p(a)}.charCodeAt(${p(b, true)})`;
       case SymOp.INDEXOF:
+      case SymOp.LASTINDEXOF:
       case SymOp.SLICE:
       case SymOp.SUBSTRING: {
         const pair = trace.nodes[b];
         const args = pair ? [p(pair[2], true), p(pair[3], true)] : ["?"];
-        const name = op === SymOp.INDEXOF ? "indexOf" : op === SymOp.SLICE ? "slice" : "substring";
+        const name =
+          op === SymOp.INDEXOF ? "indexOf" : op === SymOp.LASTINDEXOF ? "lastIndexOf" : op === SymOp.SLICE ? "slice" : "substring";
         if (op === SymOp.INDEXOF && args[1] === "0") args.pop();
+        if (op === SymOp.LASTINDEXOF && args[1] === `${p(a)}.length`) args.pop();
         return `${p(a)}.${name}(${args.join(", ")})`;
+      }
+      case SymOp.LOWER:
+        return `${p(a)}.toLowerCase()`;
+      case SymOp.UPPER:
+        return `${p(a)}.toUpperCase()`;
+      case SymOp.RETEST: {
+        const pair = trace.nodes[b];
+        const cOf = (i: number) => {
+          const x = trace.nodes[i];
+          return x ? toNumber(x[4] as SymNumber) : NaN;
+        };
+        const src = pair ? trace.strs?.[cOf(pair[2])] : undefined;
+        const flags = pair ? regexFlagString(cOf(pair[3])) : "";
+        return `/${src ?? "?"}/${flags}.test(${p(a, true)})`;
       }
       case SymOp.INCLUDES:
         return `${p(a)}.includes(${p(b, true)})`;

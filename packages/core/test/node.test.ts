@@ -15,7 +15,7 @@ const shim = createRequire(import.meta.url);
 
 async function explore(file: string, exportName: string) {
   const s = await Session.create({ file: ex(file), exportName, ledgerDir: tmp() });
-  const rep = await s.explore({ maxRuns: 300 });
+  const rep = await s.explore({ maxRuns: 300, timeMs: 30_000 });
   return { s, rep };
 }
 
@@ -103,8 +103,10 @@ describe("V8 replay", () => {
       }
     }
     const vitest = nodePath.join(root, "node_modules/vitest/vitest.mjs");
-    const r = spawnSync(process.execPath, [vitest, "run", "--root", dir], { cwd: root, encoding: "utf8" });
-    const out = r.stdout + r.stderr;
+    // no colors: the parent run may be in a terminal (FORCE_COLOR is inherited)
+    const env = { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" };
+    const r = spawnSync(process.execPath, [vitest, "run", "--root", dir], { cwd: root, encoding: "utf8", env });
+    const out = nodeUtil.stripVTControlCharacters(r.stdout + r.stderr);
     expect(out).toMatch(/RangeError: planted: port out of range/);
     expect(out).toMatch(/Error: planted: trace logging in production/);
     expect(out).toMatch(/Tests\s+2 failed/);

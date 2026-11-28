@@ -81,7 +81,8 @@ describe("Session (M2)", () => {
       expect(rep.newFindings.map((f) => f.message)).toEqual(["planted: error without code"]);
       expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
       expect(rep.frontier.diverged).toBe(0);
-      expect(s.unmodeled().map((e) => e.detail)).toContain("toUpperCase");
+      // toUpperCase is modeled: the level stays symbolic past it
+      expect(s.unmodeled().map((e) => e.detail)).not.toContain("toUpperCase");
       // every run uses one of the declared levels
       for (const r of s.runs) expect(["debug", "info", "warn", "error"]).toContain(r.args[0]);
     } finally {

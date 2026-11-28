@@ -1,5 +1,9 @@
 // Minimal Z3 driver over SMT-LIB2 on stdin/stdout (`z3 -in`).
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { appendFileSync } from "node:fs";
+
+/** CONCOLIC_SMT_LOG=<file> appends every query with its time and results */
+const SMT_LOG = process.env.CONCOLIC_SMT_LOG;
 
 export type SatResult = "sat" | "unsat" | "unknown";
 export type ModelValue = number | boolean | string;
@@ -12,8 +16,15 @@ export interface SolveResult {
 }
 
 export interface SolverOptions {
+  kind?: SolverKind;
   z3Path?: string;
-  /** per check-sat timeout */
+  cvc5Path?: string;
+  /**
+   * Per check-sat budget, as milliseconds on an unloaded machine. Enforced
+   * as a deterministic resource limit (Z3 rlimit, cvc5 rlimit-per) so the
+   * outcome does not depend on load; a wall-clock watchdog at several times
+   * this catches solvers that stop counting.
+   */
   timeoutMs?: number;
 }
 
@@ -82,32 +93,94 @@ function parenBalance(s: string): number {
 
 // ---- solver process --------------------------------------------------------
 
-export class Solver {
-  #proc: ChildProcessWithoutNullStreams;
+export type SolverKind = "z3" | "cvc5";
+
+/** syntax the translator emits that only Z3 accepts (cvc5 would stop parsing) */
+const Z3_ONLY = /\b(?:seq\.map|bv2int|char\.(?:<=|to_bv|from_bv))\b|\(_ Char /;
+
+/** resource units per millisecond of solving, measured on string queries */
+const Z3_RLIMIT_PER_MS = 2000;
+const CVC5_RLIMIT_PER_MS = 220;
+
+/** a query was cancelled because another solver answered first */
+export class SolverAborted extends Error {}
+
+export interface SmtSolver {
+  check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult>;
+  checkLayers(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]>;
+  close(): void;
+}
+
+export class Solver implements SmtSolver {
+  readonly kind: SolverKind;
+  /** checks cut off by the watchdog */
+  hangs = 0;
+  #opts: SolverOptions;
+  #proc!: ChildProcessWithoutNullStreams;
   #buf = "";
   #waiters: { marker: string; resolve: (s: string) => void; reject: (e: Error) => void }[] = [];
   #dead: Error | undefined;
+  #closed = false;
   #queue: Promise<unknown> = Promise.resolve();
   #seq = 0;
+  #prelude: string[];
 
   constructor(opts: SolverOptions = {}) {
-    this.#proc = spawn(opts.z3Path ?? "z3", ["-in", "-smt2"], { stdio: "pipe" });
-    this.#proc.stdout.setEncoding("utf8");
-    this.#proc.stdout.on("data", (d: string) => {
+    this.#opts = opts;
+    this.kind = opts.kind ?? "z3";
+    const t = opts.timeoutMs;
+    this.#prelude =
+      this.kind === "z3"
+        ? [`(set-option :print-success false)`, `(set-option :produce-models true)`, ...(t ? [`(set-option :rlimit ${t * Z3_RLIMIT_PER_MS})`] : [])]
+        : [`(set-logic ALL)`];
+    this.#start();
+  }
+
+  #start(): void {
+    const t = this.#opts.timeoutMs;
+    const proc =
+      this.kind === "z3"
+        ? spawn(this.#opts.z3Path ?? "z3", ["-in", "-smt2"], { stdio: "pipe" })
+        : spawn(
+            this.#opts.cvc5Path ?? "cvc5",
+            ["--lang=smt2", "--incremental", "--strings-exp", "--produce-models", ...(t ? [`--rlimit-per=${t * CVC5_RLIMIT_PER_MS}`] : [])],
+            { stdio: "pipe" },
+          );
+    this.#proc = proc;
+    this.#dead = undefined;
+    this.#buf = "";
+    proc.stdout.setEncoding("utf8");
+    proc.stdout.on("data", (d: string) => {
+      if (proc !== this.#proc) return;
       this.#buf += d;
       this.#drain();
     });
-    this.#proc.on("exit", (code) => {
-      this.#dead = new Error(`z3 exited with code ${code}`);
+    proc.stdin.on("error", () => {}); // EPIPE after a kill or crash; reported via exit
+    proc.on("exit", (code) => {
+      if (proc !== this.#proc) return;
+      this.#dead = new Error(`${this.kind} exited with code ${code}`);
       for (const w of this.#waiters) w.reject(this.#dead);
       this.#waiters = [];
     });
-    this.#proc.on("error", (e) => {
-      this.#dead = e;
+    proc.on("error", (e) => {
+      if (proc === this.#proc) this.#dead = e;
     });
-    this.#send(`(set-option :print-success false)`);
-    this.#send(`(set-option :produce-models true)`);
-    if (opts.timeoutMs) this.#send(`(set-option :timeout ${opts.timeoutMs})`);
+  }
+
+  /** whether this solver can parse a query containing `text` */
+  accepts(text: string): boolean {
+    return this.kind === "z3" || !Z3_ONLY.test(text);
+  }
+
+  /** cancels the running query (it rejects with SolverAborted) and restarts */
+  abort(): void {
+    if (this.#closed) return;
+    const old = this.#proc;
+    const waiters = this.#waiters;
+    this.#waiters = [];
+    this.#start();
+    old.kill("SIGKILL");
+    for (const w of waiters) w.reject(new SolverAborted(`${this.kind} query cancelled`));
   }
 
   #send(cmd: string): void {
@@ -127,7 +200,8 @@ export class Solver {
   #drain(): void {
     while (this.#waiters.length) {
       const w = this.#waiters[0]!;
-      const re = new RegExp(`(^|\\n)${w.marker}\\r?\\n`);
+      // z3 echoes the bare string, cvc5 with quotes
+      const re = new RegExp(`(^|\\n)"?${w.marker}"?\\r?\\n`);
       const m = re.exec(this.#buf);
       if (!m) return;
       const chunk = this.#buf.slice(0, m.index);
@@ -139,62 +213,67 @@ export class Solver {
 
   /**
    * Checks `declarations + assertions` in a fresh scope and returns values
-   * for `vars` (SMT names) when sat. Calls are serialized; each is one round
-   * trip ending in an echo marker, so error output cannot desynchronize
-   * later calls. Solver errors reject the promise.
+   * for `vars` (SMT names) when sat. Solver errors reject the promise.
    */
   async check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult> {
     return (await this.checkLayers(declarations, [assertions], vars))[0]!;
   }
 
   /**
-   * Incremental check in one round trip: each layer's assertions are added
-   * on top of the previous ones and checked, so later layers reuse what Z3
-   * learned for earlier ones. Returns one result per layer.
+   * Incremental check: each layer's assertions are added on top of the
+   * previous ones and checked, so later layers reuse what the solver learned
+   * for earlier ones. Stops at the first layer that is not sat (adding
+   * constraints cannot make it sat, and an unknown would only time out
+   * again). Returns one result per layer checked. Calls are serialized; each
+   * layer is one round trip ending in an echo marker, so error output cannot
+   * desynchronize later calls.
    */
   checkLayers(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]> {
     const run = async (): Promise<SolveResult[]> => {
+      if (this.#dead && !this.#closed) this.#start(); // crashed earlier: start over
       const t0 = performance.now();
-      const marker = `@@done${++this.#seq}`;
-      const cmds = ["(push 1)", ...declarations];
+      const results: SolveResult[] = [];
+      const log: string[] = [];
+      // A fresh context per query: Z3's string solver keeps state across
+      // push/pop that makes later, unrelated queries much slower.
+      let cmds = ["(reset)", ...this.#prelude, ...declarations];
       for (const layer of layers) {
+        const marker = `@@done${++this.#seq}`;
         cmds.push("(push 1)", ...layer.map((a) => `(assert ${a})`), "(check-sat)");
         if (vars.length) cmds.push(`(get-value (${vars.join(" ")}))`);
-      }
-      for (let i = 0; i <= layers.length; i++) cmds.push("(pop 1)");
-      cmds.push(`(echo "${marker}")`);
-      this.#send(cmds.join("\n"));
-      const out = parseSExprs(await this.#readUntil(marker));
-
-      const results: SolveResult[] = [];
-      let cur: SolveResult | undefined;
-      const errors: string[] = [];
-      for (const e of out) {
-        if (typeof e === "string") {
-          if (e === "sat" || e === "unsat" || e === "unknown") {
-            cur = { status: e, model: new Map(), ms: 0 };
-            results.push(cur);
-          }
-          continue;
+        cmds.push(`(echo "${marker}")`);
+        this.#send(cmds.join("\n"));
+        log.push(...cmds);
+        cmds = [];
+        // Solvers do not always honor their limit (e.g. while preprocessing):
+        // past a wall-clock bound the process is restarted and the layer
+        // counts as unknown.
+        let hung = false;
+        const t = this.#opts.timeoutMs;
+        const watchdog = t
+          ? setTimeout(() => {
+              hung = true;
+              this.abort();
+            }, t * 10 + 2000)
+          : undefined;
+        let r: SolveResult;
+        try {
+          r = this.#parseCheck(parseSExprs(await this.#readUntil(marker)));
+        } catch (e) {
+          if (!hung) throw e;
+          this.hangs++;
+          r = { status: "unknown", model: new Map(), ms: 0 };
+        } finally {
+          clearTimeout(watchdog);
         }
-        if (e[0] === "error") {
-          const msg = String(e[1] ?? "");
-          // get-value after unsat/unknown always errors; only other errors matter
-          if (!(cur && cur.status !== "sat" && /model is not available/.test(msg))) errors.push(msg);
-          continue;
-        }
-        if (cur?.status === "sat") {
-          for (const pair of e) {
-            if (!Array.isArray(pair) || pair.length !== 2) continue;
-            cur.model.set(String(pair[0]), evalValue(pair[1]!));
-          }
-        }
-      }
-      if (errors.length || results.length !== layers.length) {
-        throw new Error(`z3: ${errors.join("; ") || "missing check-sat results"}`);
+        results.push(r);
+        if (r.status !== "sat") break;
       }
       const ms = performance.now() - t0;
       for (const r of results) r.ms = ms;
+      if (SMT_LOG) {
+        appendFileSync(SMT_LOG, `; ---- query ${this.kind}#${this.#seq}: ${ms.toFixed(1)} ms → ${results.map((r) => r.status).join(",")}\n${log.join("\n")}\n`);
+      }
       return results;
     };
     const p = this.#queue.then(run, run);
@@ -202,7 +281,145 @@ export class Solver {
     return p;
   }
 
+  /** the result of one check-sat (+ get-value) */
+  #parseCheck(out: SExpr[]): SolveResult {
+    let cur: SolveResult | undefined;
+    const errors: string[] = [];
+    for (const e of out) {
+      if (typeof e === "string") {
+        if (e === "sat" || e === "unsat" || e === "unknown") cur = { status: e, model: new Map(), ms: 0 };
+        continue;
+      }
+      if (e[0] === "error") {
+        // get-value after unsat/unknown always errors; only other errors matter
+        if (!(cur && cur.status !== "sat")) errors.push(String(e[1] ?? ""));
+        continue;
+      }
+      if (cur?.status === "sat") {
+        for (const pair of e) {
+          if (!Array.isArray(pair) || pair.length !== 2) continue;
+          // cvc5 prints simple symbols without |...|
+          const k = String(pair[0]);
+          cur.model.set(k.startsWith("|") ? k : `|${k}|`, evalValue(pair[1]!));
+        }
+      }
+    }
+    if (errors.length || !cur) throw new Error(`${this.kind}: ${errors.join("; ") || "missing check-sat result"}`);
+    return cur;
+  }
+
   close(): void {
+    this.#closed = true;
     if (!this.#dead) this.#proc.stdin.end("(exit)\n");
   }
+}
+
+/** settled: every layer sat, or one unsat (not timed out) */
+function decisive(res: SolveResult[]): boolean {
+  return res.length > 0 && res[res.length - 1]!.status !== "unknown";
+}
+
+/**
+ * Runs each query on several solvers and takes the first decisive answer;
+ * the others are cancelled (and restarted). The first solver starts at once,
+ * the rest only if it has not answered within `hedgeMs`, so easy queries
+ * cost one solver. Solvers skip queries they cannot parse. String
+ * constraints are where Z3 and cvc5 differ most: each settles queries the
+ * other gives up on.
+ */
+export class SolverPortfolio implements SmtSolver {
+  readonly solvers: Solver[];
+  readonly hedgeMs: number;
+  /** decisive answers per solver */
+  readonly wins: Record<string, number> = {};
+  #queue: Promise<unknown> = Promise.resolve();
+
+  constructor(solvers: Solver[], hedgeMs = 50) {
+    if (!solvers.length) throw new Error("empty solver portfolio");
+    this.solvers = solvers;
+    this.hedgeMs = hedgeMs;
+  }
+
+  async check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult> {
+    return (await this.checkLayers(declarations, [assertions], vars))[0]!;
+  }
+
+  checkLayers(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]> {
+    const run = () => this.#race(declarations, layers, vars);
+    const p = this.#queue.then(run, run);
+    this.#queue = p.catch(() => undefined);
+    return p;
+  }
+
+  #race(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]> {
+    const text = declarations.join("\n") + "\n" + layers.map((l) => l.join("\n")).join("\n");
+    const usable = this.solvers.filter((s) => s.accepts(text));
+    return new Promise((resolve, reject) => {
+      const started: Solver[] = [];
+      let finished = 0;
+      let settled = false;
+      let best: SolveResult[] | undefined;
+      const errors: Error[] = [];
+      let hedge: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        clearTimeout(hedge);
+        settled = true;
+      };
+      const maybeEnd = () => {
+        if (settled || finished < started.length) return;
+        if (started.length < usable.length) return startRest(); // the first gave up early
+        done();
+        if (best) resolve(best);
+        else reject(errors[0] ?? new Error("no solver accepted the query"));
+      };
+      const start = (s: Solver) => {
+        started.push(s);
+        s.checkLayers(declarations, layers, vars).then(
+          (res) => {
+            if (settled) return;
+            if (decisive(res)) {
+              done();
+              this.wins[s.kind] = (this.wins[s.kind] ?? 0) + 1;
+              for (const o of started) if (o !== s) o.abort();
+              resolve(res);
+            } else if (!best || res.length > best.length) best = res;
+          },
+          (e: Error) => {
+            if (!(e instanceof SolverAborted)) errors.push(e);
+          },
+        ).finally(() => {
+          finished++;
+          maybeEnd();
+        });
+      };
+      const startRest = () => {
+        clearTimeout(hedge);
+        for (const s of usable) if (!started.includes(s) && !settled) start(s);
+      };
+      if (!usable.length) return reject(new Error("no solver accepted the query"));
+      start(usable[0]!);
+      if (usable.length > 1) hedge = setTimeout(startRest, this.hedgeMs);
+    });
+  }
+
+  close(): void {
+    for (const s of this.solvers) s.close();
+  }
+}
+
+let cvc5Available: boolean | undefined;
+
+/**
+ * The solver a session uses: Z3, raced against cvc5 when it is installed.
+ * CONCOLIC_SOLVERS (e.g. "z3" or "z3,cvc5") overrides the choice.
+ */
+export function createSolver(opts: SolverOptions = {}): SmtSolver {
+  const want = (process.env.CONCOLIC_SOLVERS ?? "z3,cvc5").split(",").map((x) => x.trim()) as SolverKind[];
+  const kinds = want.filter((k) => {
+    if (k !== "cvc5") return k === "z3";
+    cvc5Available ??= spawnSync(opts.cvc5Path ?? "cvc5", ["--version"], { stdio: "ignore" }).status === 0;
+    return cvc5Available;
+  });
+  if (kinds.length <= 1) return new Solver({ ...opts, kind: kinds[0] ?? "z3" });
+  return new SolverPortfolio(kinds.map((kind) => new Solver({ ...opts, kind })));
 }

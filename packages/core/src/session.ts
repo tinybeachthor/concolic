@@ -32,7 +32,7 @@ import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAs
 import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
 import { prettyBranch } from "./pretty.ts";
 import { replayOnNode, type ReplayOutcome } from "./replay.ts";
-import { Solver, type ModelValue } from "./solver.ts";
+import { createSolver, type ModelValue, type SmtSolver } from "./solver.ts";
 import { SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
 
@@ -52,6 +52,7 @@ export interface SessionOptions {
   /** upper bound for symbolic array lengths */
   maxArrayLength?: number;
   runTimeoutMs?: number;
+  /** per solver check, in ms (default 1000) */
   solverTimeoutMs?: number;
   /** branches deeper than this in a trace are not flipped */
   maxDepth?: number;
@@ -369,13 +370,13 @@ export class Session {
   #states: StateRef[] = [];
   #clock = 0;
   #pool: ZygotePool;
-  #solver: Solver;
+  #solver: SmtSolver;
   #map: TraceMap;
   #mapDir: string;
   #siteKeys = new Map<string, string>();
   #nextAssumption = 0;
 
-  private constructor(schema: TargetSchema, opts: Opts, pool: ZygotePool, solver: Solver, map: TraceMap, mapDir: string) {
+  private constructor(schema: TargetSchema, opts: Opts, pool: ZygotePool, solver: SmtSolver, map: TraceMap, mapDir: string) {
     this.schema = schema;
     this.opts = opts;
     this.#pool = pool;
@@ -395,7 +396,7 @@ export class Session {
       numberBound: o.numberBound ?? 2 ** 31,
       maxArrayLength: o.maxArrayLength ?? 6,
       runTimeoutMs: o.runTimeoutMs ?? 2000,
-      solverTimeoutMs: o.solverTimeoutMs ?? 5000,
+      solverTimeoutMs: o.solverTimeoutMs ?? 1000,
       maxDepth: o.maxDepth ?? 2000,
       poolSize: o.poolSize ?? 1,
       resume: o.resume ?? "auto",
@@ -413,7 +414,7 @@ export class Session {
     // the Node shims' symbolic sources (fs reads, process.env)
     schema.mocks = [...BUILTIN_MOCKS];
     const { pool, map, mapDir } = await Session.#start(schema, opts);
-    const s = new Session(schema, opts, pool, new Solver({ timeoutMs: opts.solverTimeoutMs }), map, mapDir);
+    const s = new Session(schema, opts, pool, createSolver({ timeoutMs: opts.solverTimeoutMs }), map, mapDir);
     s.#loadLedger();
     return s;
   }
@@ -868,7 +869,8 @@ export class Session {
     for (const tier of ["small", "large"] as const) {
       const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier));
       const layers = [[...domains, ...bounds, ...assumed, ...extra]];
-      if (resumeExtra) layers.push(resumeExtra);
+      // an empty resume layer would re-check the same constraints
+      if (resumeExtra?.length) layers.push(resumeExtra);
       this.solverCalls++;
       let res;
       try {
@@ -878,6 +880,9 @@ export class Session {
         return { fresh: "error" };
       }
       const [f, r] = res;
+      if (resumeExtra && !resumeExtra.length && f!.status === "sat") {
+        return { fresh: byName(f!.model, freshMentioned), resume: byName(f!.model, resumeMentioned) };
+      }
       if (r?.status === "sat") return { fresh: byName(f!.model, freshMentioned), resume: byName(r.model, resumeMentioned) };
       if (f!.status === "sat") return { fresh: byName(f!.model, freshMentioned) };
       if (f!.status === "unknown") return { fresh: "unknown" };
@@ -942,6 +947,7 @@ export class Session {
 
     // resume layer: the state's pins and input structure stay as they were
     let resumeExtra: string[] | undefined;
+    let resumeTr: SmtTranslator | undefined;
     const before = ssym && st ? ssym.vars.filter((v) => (v.at ?? 0) <= st.depth) : [];
     if (st && stRun && ssym) {
       const trS = this.#translator(stRun, sort);
@@ -959,7 +965,8 @@ export class Session {
         if (isStructuralVar(this.schema, v.name)) extra.push(`(= ${smtVarName(v.name)} ${literalFor(v.kind, v.concrete, sort)})`);
       }
       if (ok) {
-        resumeExtra = extra;
+        resumeExtra = trS === tr ? extra : [...extra, ...trS.auxAssertions()];
+        resumeTr = trS;
         const declared = new Set(vars.map((v) => v.name));
         for (const v of ssym.vars) {
           if (declared.has(v.name)) continue;
@@ -970,7 +977,9 @@ export class Session {
       }
     }
 
-    const q = await this.#query(vars, decls, sort, [...prefix, target], resumeExtra);
+    // auxiliary constants of both translators (all terms are translated by now)
+    decls.push(...new Set([...tr.auxDeclarations(), ...(resumeTr?.auxDeclarations() ?? [])]));
+    const q = await this.#query(vars, decls, sort, [...prefix, target, ...tr.auxAssertions()], resumeExtra);
     if (q.resume && st) {
       const input = applyModel(base.input, this.schema, q.resume);
       const values: Record<string, unknown> = {};
@@ -999,13 +1008,27 @@ export class Session {
         ? [`(bvsge ${name} (_ bv0 64))`, `(bvsle ${name} ${numBV(r.node.maxLength)})`]
         : [`(>= ${name} ${numInt(0, sort)})`, `(<= ${name} ${numInt(r.node.maxLength, sort)})`];
     }
+    if (r.path.role === "alt" && r.node.kind === "alts") {
+      const n = r.node.alts.length - 1;
+      return sort === "BV"
+        ? [`(bvsge ${name} (_ bv0 64))`, `(bvsle ${name} ${numBV(n)})`]
+        : [`(>= ${name} ${numInt(0, sort)})`, `(<= ${name} ${numInt(n, sort)})`];
+    }
     if (r.path.role !== "value") return [];
+    let node = r.node;
+    if (node.kind === "alts") {
+      // the alternative this run's variable belongs to
+      const want = v.kind === SymKind.BOOL ? "boolean" : v.kind === SymKind.STR ? "string" : "number";
+      const alt = node.alts.find((a) => a.kind === want);
+      if (!alt) return [];
+      node = alt;
+    }
     let lits: string[] | undefined;
-    if (r.node.kind === "string") lits = r.node.literals?.map(strLit);
-    if (r.node.kind === "number" && r.node.literals) {
+    if (node.kind === "string") lits = node.literals?.map(strLit);
+    if (node.kind === "number" && node.literals) {
       // fractional literals have no Int/BV encoding; leave such domains open
-      if (sort !== "Real" && !r.node.literals.every(Number.isInteger)) return [];
-      lits = r.node.literals.map((l) => (sort === "BV" ? numBV(l) : numInt(l, sort)));
+      if (sort !== "Real" && !node.literals.every(Number.isInteger)) return [];
+      lits = node.literals.map((l) => (sort === "BV" ? numBV(l) : numInt(l, sort)));
     }
     if (!lits?.length) return [];
     return [`(or ${lits.map((l) => `(= ${name} ${l})`).join(" ")})`];

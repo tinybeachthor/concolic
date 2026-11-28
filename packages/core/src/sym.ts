@@ -1,5 +1,6 @@
 // Symbolic traces produced by the patched engine, and their translation to
 // SMT-LIB for Z3. Mirrors engine/sym/sym.h.
+import { RegexUnsupported, regexTestTerm } from "./regex.ts";
 
 export const SymOp = {
   VAR: 1, NUM: 2, BOOL: 3,
@@ -14,6 +15,7 @@ export const SymOp = {
   TOSTR: 40, STRTOINT: 41,
   FLOOR: 42, CEIL: 43, TRUNC: 44, ABS: 45, MIN: 46, MAX: 47,
   STRIDX: 48, ISDIGITS: 49, PARSEINT: 50,
+  LASTINDEXOF: 51, LOWER: 52, UPPER: 53, RETEST: 54,
 } as const;
 export type SymOp = (typeof SymOp)[keyof typeof SymOp];
 
@@ -146,6 +148,58 @@ export function numLit(d: number, sort: NumberSort): Term {
   return { s: p < 0n ? `(- ${frac})` : frac, sort: "Real" };
 }
 
+// ---- Int term constructors that fold what is decidable syntactically -------
+// String index arithmetic otherwise produces towers of ite with constant
+// conditions, which the string solver handles far worse than the plain term.
+
+/** value of an Int literal term (`5`, `(- 5)`), or undefined */
+function intLitVal(s: string): bigint | undefined {
+  if (/^\d+$/.test(s)) return BigInt(s);
+  const m = /^\(- (\d+)\)$/.exec(s);
+  return m ? -BigInt(m[1]!) : undefined;
+}
+
+/** syntactically known to be >= 0 */
+function intNonNeg(s: string): boolean {
+  const v = intLitVal(s);
+  if (v !== undefined) return v >= 0n;
+  return s.startsWith("(str.len ") || s.startsWith("(abs ");
+}
+
+function intAdd(x: string, y: string): string {
+  const a = intLitVal(x);
+  const b = intLitVal(y);
+  if (a !== undefined && b !== undefined) return bigLit(a + b);
+  if (a === 0n) return y;
+  if (b === 0n) return x;
+  return `(+ ${x} ${y})`;
+}
+
+function intSub(x: string, y: string): string {
+  const a = intLitVal(x);
+  const b = intLitVal(y);
+  if (a !== undefined && b !== undefined) return bigLit(a - b);
+  if (b === 0n) return x;
+  if (x === y) return "0";
+  return `(- ${x} ${y})`;
+}
+
+/** x < y, folded when decidable */
+function intLt(x: string, y: string): string {
+  const a = intLitVal(x);
+  const b = intLitVal(y);
+  if (a !== undefined && b !== undefined) return a < b ? "true" : "false";
+  if (x === y) return "false";
+  if (b === 0n && intNonNeg(x)) return "false";
+  return `(< ${x} ${y})`;
+}
+
+function ite(c: string, a: string, b: string): string {
+  if (c === "true" || a === b) return a;
+  if (c === "false") return b;
+  return `(ite ${c} ${a} ${b})`;
+}
+
 /** true if any node reachable from `roots` is a bitwise operator */
 export function usesBitwise(trace: SymTrace, roots: number[]): boolean {
   const seen = new Set<number>();
@@ -165,14 +219,38 @@ export function usesBitwise(trace: SymTrace, roots: number[]): boolean {
 
 const TWO32 = "4294967296";
 
+let translatorSeq = 0;
+
 export class SmtTranslator {
   readonly trace: SymTrace;
   readonly numberSort: NumberSort;
   #memo = new Map<number, Term | Unsupported>();
+  /** auxiliary constants for terms with no direct SMT-LIB form */
+  #aux: { decl: string; def: string }[] = [];
+  #id = ++translatorSeq;
 
   constructor(trace: SymTrace, numberSort: NumberSort = "Int") {
     this.trace = trace;
     this.numberSort = numberSort;
+  }
+
+  /**
+   * Declarations and defining assertions of the auxiliary constants used by
+   * the terms translated so far. Every definition is satisfiable for any
+   * values of the inputs, so adding them never changes satisfiability.
+   */
+  auxDeclarations(): string[] {
+    return this.#aux.map((x) => x.decl);
+  }
+
+  auxAssertions(): string[] {
+    return this.#aux.map((x) => x.def);
+  }
+
+  #auxConst(node: number, sort: string, def: (name: string) => string): string {
+    const name = `|$aux${this.#id}_${node}|`;
+    this.#aux.push({ decl: `(declare-const ${name} ${sort})`, def: def(name) });
+    return name;
   }
 
   #numSortDecl(): string {
@@ -311,6 +389,32 @@ export class SmtTranslator {
     return { s: `(bv2int ${bv})`, sort: "Int" };
   }
 
+  /**
+   * `x.toLowerCase() === "lit"` (or toUpperCase) as membership of x in the
+   * per-character preimage of the literal, e.g. [hH][tT]...; Z3 solves this
+   * far better than the seq.map term. Null if the operands do not fit.
+   */
+  #caseEq(mapped: number, lit: number): string | null {
+    const m = this.trace.nodes[mapped];
+    const l = this.trace.nodes[lit];
+    if (!m || !l || (m[0] !== SymOp.LOWER && m[0] !== SymOp.UPPER) || l[0] !== SymOp.STR) return null;
+    const text = this.trace.strs?.[toNumber(l[4] as SymNumber)];
+    if (text === undefined) return null;
+    const lower = m[0] === SymOp.LOWER;
+    const parts: string[] = [];
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      const isLower = c >= 97 && c <= 122;
+      const isUpper = c >= 65 && c <= 90;
+      // the mapping never produces the other case
+      if ((lower && isUpper) || (!lower && isLower)) return "false";
+      const one = (x: number) => `(str.to_re ${strLit(String.fromCharCode(x))})`;
+      parts.push(isLower || isUpper ? `(re.union ${one(c)} ${one(lower ? c - 32 : c + 32)})` : one(c));
+    }
+    const re = parts.length === 0 ? '(str.to_re "")' : parts.length === 1 ? parts[0]! : `(re.++ ${parts.join(" ")})`;
+    return `(str.in_re ${this.#str(this.term(m[2]))} ${re})`;
+  }
+
   #build(id: number): Term {
     const n = this.trace.nodes[id];
     if (!n) throw new Unsupported(`missing node ${id}`);
@@ -417,7 +521,9 @@ export class SmtTranslator {
         const neg = op === SymOp.NE || op === SymOp.SNE;
         let eq: string;
         const isStr = (t: Term) => t.sort === "String";
+        const caseEq = isStr(ta) && isStr(tb) ? (this.#caseEq(a, b) ?? this.#caseEq(b, a)) : null;
         if (ta.sort === "Bool" && tb.sort === "Bool") eq = `(= ${ta.s} ${tb.s})`;
+        else if (caseEq) eq = caseEq;
         else if (isStr(ta) && isStr(tb)) eq = `(= ${ta.s} ${tb.s})`;
         else if (strict && (ta.sort === "Bool") !== (tb.sort === "Bool")) eq = "false";
         else if (strict && isStr(ta) !== isStr(tb)) eq = "false";
@@ -447,7 +553,7 @@ export class SmtTranslator {
       case SymOp.AT: {
         const str = this.#str(this.term(a));
         const i = this.#int(this.term(b));
-        return { s: `(str.at ${str} (ite (< ${i} 0) (+ (str.len ${str}) ${i}) ${i}))`, sort: "String" };
+        return { s: `(str.at ${str} ${ite(intLt(i, "0"), intAdd(`(str.len ${str})`, i), i)})`, sort: "String" };
       }
       case SymOp.CHARCODE:
         return {
@@ -458,9 +564,49 @@ export class SmtTranslator {
         const [t, from] = this.#pair(b);
         const f = this.#int(from);
         return {
-          s: `(str.indexof ${this.#str(this.term(a))} ${this.#str(t)} (ite (< ${f} 0) 0 ${f}))`,
+          s: `(str.indexof ${this.#str(this.term(a))} ${this.#str(t)} ${ite(intLt(f, "0"), "0", f)})`,
           sort: "Int",
         };
+      }
+      case SymOp.LASTINDEXOF: {
+        // r = the last match starting at or before `from`, as a constant
+        // defined by: no match in the searched prefix and r = -1, or a match
+        // at r and none after it (standard SMT-LIB, so every solver takes it)
+        const [t, from] = this.#pair(b);
+        const s = this.#str(this.term(a));
+        const ts = this.#str(t);
+        const f = this.#int(from);
+        const len = `(str.len ${s})`;
+        const tl = `(str.len ${ts})`;
+        const p = f === len ? s : `(str.substr ${s} 0 ${intAdd(ite(intLt(f, "0"), "0", f), tl)})`;
+        const clampedFrom = ite(intLt(f, "0"), "0", ite(intLt(len, f), len, f));
+        const r = this.#auxConst(id, "Int", (r) =>
+          `(ite (= ${tl} 0) (= ${r} ${clampedFrom}) (or (and (= ${r} (- 1)) (not (str.contains ${p} ${ts}))) ` +
+          `(and (>= ${r} 0) (= (str.substr ${p} ${r} ${tl}) ${ts}) (not (str.contains (str.substr ${p} (+ ${r} 1) (str.len ${p})) ${ts})))))`,
+        );
+        return { s: r, sort: "Int" };
+      }
+      case SymOp.LOWER:
+      case SymOp.UPPER: {
+        // ASCII case mapping per character (non-ASCII letters are left as is;
+        // a run that differs shows up as a divergence)
+        const [lo, hi, d] = op === SymOp.LOWER ? [65, 90, "bvadd"] : [97, 122, "bvsub"];
+        const f = `(lambda ((c Unicode)) (ite (and (char.<= (_ Char ${lo}) c) (char.<= c (_ Char ${hi}))) (char.from_bv (${d} (char.to_bv c) (_ bv32 18))) c))`;
+        return { s: `(seq.map ${f} ${this.#str(this.term(a))})`, sort: "String" };
+      }
+      case SymOp.RETEST: {
+        const pair = this.trace.nodes[b];
+        const pat = pair && this.trace.nodes[pair[2]];
+        const fl = pair && this.trace.nodes[pair[3]];
+        if (!pat || pat[0] !== SymOp.STR || !fl || fl[0] !== SymOp.NUM) throw new Unsupported("malformed regex test");
+        const src = this.trace.strs?.[toNumber(pat[4] as SymNumber)];
+        if (src === undefined) throw new Unsupported("missing regex source");
+        try {
+          return { s: regexTestTerm(this.#str(this.term(a)), src, toNumber(fl[4] as SymNumber)), sort: "Bool" };
+        } catch (e) {
+          if (e instanceof RegexUnsupported) throw new Unsupported(e.message);
+          throw e;
+        }
       }
       case SymOp.INCLUDES:
         return { s: `(str.contains ${this.#str(this.term(a))} ${this.#str(this.term(b))})`, sort: "Bool" };
@@ -475,22 +621,26 @@ export class SmtTranslator {
         const x = this.#int(ta);
         const y = this.#int(tb);
         const len = `(str.len ${str})`;
-        let st: string;
-        let en: string;
+        // (str.substr s i n) is "" when i >= len or n <= 0 and stops at the
+        // end of s, which is JS's clamping to len for non-negative bounds.
         if (op === SymOp.SLICE) {
-          // negative indexes count from the end; both clamp to [0, len]
-          const norm = (v: string) => `(ite (< ${v} 0) (ite (< (+ ${len} ${v}) 0) 0 (+ ${len} ${v})) (ite (> ${v} ${len}) ${len} ${v}))`;
-          st = norm(x);
-          en = norm(y);
-        } else {
-          // clamp to [0, len], then order the two ends
-          const clamp = (v: string) => `(ite (< ${v} 0) 0 (ite (> ${v} ${len}) ${len} ${v}))`;
-          const cx = clamp(x);
-          const cy = clamp(y);
-          st = `(ite (<= ${cx} ${cy}) ${cx} ${cy})`;
-          en = `(ite (<= ${cx} ${cy}) ${cy} ${cx})`;
+          // negative indexes count from the end (clamped at 0)
+          const norm = (v: string) => {
+            const fromEnd = intAdd(len, v);
+            return ite(intLt(v, "0"), ite(intLt(fromEnd, "0"), "0", fromEnd), v);
+          };
+          const st = norm(x);
+          const en = norm(y);
+          return { s: `(str.substr ${str} ${st} ${intSub(en, st)})`, sort: "String" };
         }
-        return { s: `(str.substr ${str} ${st} (ite (> ${en} ${st}) (- ${en} ${st}) 0))`, sort: "String" };
+        // substring: clamp to [0, len], then order the two ends
+        const clamp = (v: string) => ite(intLt(v, "0"), "0", ite(intLt(len, v), len, v));
+        const cx = clamp(x);
+        const cy = clamp(y);
+        if (cx === "0") return { s: `(str.substr ${str} 0 ${cy})`, sort: "String" };
+        const lo = ite(`(<= ${cx} ${cy})`, cx, cy);
+        const hi = ite(`(<= ${cx} ${cy})`, cy, cx);
+        return { s: `(str.substr ${str} ${lo} ${intSub(hi, lo)})`, sort: "String" };
       }
       case SymOp.TOSTR:
         return { s: this.toStr(this.term(a)), sort: "String" };

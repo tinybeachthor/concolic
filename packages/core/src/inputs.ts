@@ -5,11 +5,13 @@
 //   arg0.items[2]          an array element
 //   arg0.items.length      an array's length
 //   arg0.note$present      whether an optional value is present
+//   arg0.mode$alt          which alternative of a primitive union (index)
 //   mock.loadUser#1.tier   field of the value returned by the 2nd call of
 //                          the mocked function loadUser
 // This module resolves those paths against the schema and applies solver
 // models to the concrete input.
 import {
+  altIndex,
   defaultValue,
   isUndefinedMarker,
   UNDEFINED,
@@ -32,7 +34,7 @@ export type Root = { kind: "arg"; index: number } | { kind: "mock"; name: string
 export interface VarPath {
   root: Root;
   steps: Step[];
-  role: "value" | "length" | "present";
+  role: "value" | "length" | "present" | "alt";
 }
 
 export function parseVarName(name: string): VarPath | undefined {
@@ -41,6 +43,9 @@ export function parseVarName(name: string): VarPath | undefined {
   if (rest.endsWith("$present")) {
     role = "present";
     rest = rest.slice(0, -"$present".length);
+  } else if (rest.endsWith("$alt")) {
+    role = "alt";
+    rest = rest.slice(0, -"$alt".length);
   }
   let root: Root;
   let at: number;
@@ -191,6 +196,8 @@ export function presentValue(node: SchemaNode): unknown {
       return node.literals?.find((l) => l !== 0) ?? node.literals?.[0] ?? 1;
     case "string":
       return node.literals?.find((l) => l !== "") ?? node.literals?.[0] ?? "a";
+    case "alts":
+      return presentValue(node.alts[0]!);
     default:
       return defaultValue(node);
   }
@@ -245,6 +252,17 @@ export function applyModel(input: RunInput, schema: TargetSchema, model: Map<str
       if (e.value === false) loc.holder[loc.key] = loc.node.absent === "null" ? null : UNDEFINED;
       continue;
     }
+    if (path.role === "alt") {
+      // switch the value to another alternative (a truthy value of that type)
+      const loc = locate(out, schema, path, path.steps, true);
+      if (!loc) continue;
+      const u = unwrap(loc.node);
+      const cur = loc.holder[loc.key];
+      if (u.kind !== "alts" || (loc.node.kind === "optional" && isAbsent(cur))) continue;
+      const k = Number(e.value);
+      if (u.alts[k] && altIndex(u, cur) !== k) loc.holder[loc.key] = presentValue(u.alts[k]);
+      continue;
+    }
     if (path.role === "length") {
       const loc = locate(out, schema, path, path.steps, true);
       if (!loc) continue;
@@ -281,15 +299,24 @@ export function applyModel(input: RunInput, schema: TargetSchema, model: Map<str
       }
       const target = obj as Record<string, unknown>;
       if (fnode.kind === "optional" && isAbsent(target[last.field])) continue;
+      if (!sameAlt(fnode, target[last.field], e.value)) continue;
       target[last.field] = e.value;
       continue;
     }
     const loc = locate(out, schema, path, path.steps, false);
     if (!loc) continue;
     if (loc.node.kind === "optional" && isAbsent(loc.holder[loc.key])) continue;
+    if (!sameAlt(loc.node, loc.holder[loc.key], e.value)) continue;
     loc.holder[loc.key] = e.value;
   }
   return out;
+}
+
+/** for a primitive union: a model value only applies to the alternative the value has */
+function sameAlt(node: SchemaNode, cur: unknown, value: ModelValue): boolean {
+  const u = unwrap(node);
+  if (u.kind !== "alts") return true;
+  return u.alts[altIndex(u, cur)]?.kind === typeof value;
 }
 
 /** how the Node shims' symbolic sources read in reports */
@@ -328,6 +355,7 @@ export function valueOfVar(input: RunInput, schema: TargetSchema, name: string):
   const v = loc.holder[loc.key];
   if (r.path.role === "present") return !isAbsent(v);
   if (r.path.role === "length") return Array.isArray(v) ? v.length : 0;
+  if (r.path.role === "alt") return r.node.kind === "alts" && !isAbsent(v) ? altIndex(r.node, v) : undefined;
   return typeof v === "number" || typeof v === "string" || typeof v === "boolean" ? v : undefined;
 }
 

@@ -25,11 +25,26 @@ export type SchemaNode =
   | { kind: "array"; element: SchemaNode; maxLength: number }
   /** object union told apart by a literal-typed field */
   | { kind: "union"; discriminant: string; variants: { tag: Literal; node: ObjectSchema }[] }
+  /** union of primitive types (e.g. boolean | "lax"); variable path$alt picks one */
+  | { kind: "alts"; alts: PrimitiveSchema[] }
   /** T | undefined (absent: "undefined") or T | null (absent: "null") */
   | { kind: "optional"; inner: SchemaNode; absent: "undefined" | "null" }
   | { kind: "unsupported"; tsType: string };
 
+export type PrimitiveSchema = Extract<SchemaNode, { kind: "number" | "boolean" | "string" }>;
+
 export type ParamType = SchemaNode["kind"];
+
+/** index of the alternative a concrete value belongs to, or -1 */
+export function altIndex(node: { alts: PrimitiveSchema[] }, v: unknown): number {
+  return node.alts.findIndex((a) =>
+    a.kind === "boolean"
+      ? typeof v === "boolean"
+      : a.kind === "number"
+        ? typeof v === "number" && (!a.literals || a.literals.includes(v))
+        : typeof v === "string" && (!a.literals || a.literals.includes(v)),
+  );
+}
 
 export interface ParamSchema {
   /** parameter name in the source */
@@ -223,6 +238,25 @@ class SchemaBuilder {
         };
       }
     }
+    // primitives of different types: booleans, numbers, strings (literal or not)
+    if (types.every((u) => u.flags & (ts.TypeFlags.BooleanLike | ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike))) {
+      const alts: PrimitiveSchema[] = [];
+      const bools = types.filter((u) => u.flags & ts.TypeFlags.BooleanLike);
+      if (bools.length) alts.push({ kind: "boolean" });
+      const nums = types.filter((u) => u.flags & ts.TypeFlags.NumberLike);
+      if (nums.length) {
+        alts.push(nums.every((u) => u.isNumberLiteral())
+          ? { kind: "number", literals: nums.map((u) => (u as ts.NumberLiteralType).value) }
+          : { kind: "number" });
+      }
+      const strs = types.filter((u) => u.flags & ts.TypeFlags.StringLike);
+      if (strs.length) {
+        alts.push(strs.every((u) => u.isStringLiteral())
+          ? { kind: "string", literals: strs.map((u) => (u as ts.StringLiteralType).value) }
+          : { kind: "string" });
+      }
+      if (alts.length > 1) return { kind: "alts", alts };
+    }
     return this.unsupported(whole);
   }
 }
@@ -293,6 +327,8 @@ export function defaultValue(node: SchemaNode): unknown {
       return [];
     case "union":
       return defaultValue(node.variants[0]!.node);
+    case "alts":
+      return defaultValue(node.alts[0]!);
     case "optional":
       return node.absent === "null" ? null : UNDEFINED;
     case "unsupported":

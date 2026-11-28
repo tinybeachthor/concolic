@@ -34,6 +34,10 @@ export interface BundleOptions {
 // arg0.note$present. Kept in sync with packages/core/src/inputs.ts.
 const SYMBOLIZER = `
 const __isU = (v) => v !== null && typeof v === "object" && v.$undefined === true;
+const __altOf = (node, v) => node.alts.findIndex((a) =>
+  a.kind === "boolean" ? typeof v === "boolean"
+  : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
+const __dflt = (a) => a.kind === "boolean" ? false : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
 function __sym(node, path, v) {
   switch (node.kind) {
     case "number": return __cc.symNumber(path, typeof v === "number" ? v : 0);
@@ -53,6 +57,15 @@ function __sym(node, path, v) {
       const src = v !== null && typeof v === "object" ? v : {};
       const variant = node.variants.find((x) => x.tag === src[node.discriminant]) ?? node.variants[0];
       return __sym(variant.node, path, { ...src, [node.discriminant]: variant.tag });
+    }
+    case "alts": {
+      // the alternative is an input too: branching on it lets the explorer switch types
+      const k = __altOf(node, v);
+      const t = __cc.symNumber(path + "$alt", k < 0 ? 0 : k);
+      for (let i = 0; i < node.alts.length; i++) {
+        if (t === i) return __sym(node.alts[i], path, i === k ? v : __dflt(node.alts[i]));
+      }
+      return __sym(node.alts[0], path, __dflt(node.alts[0]));
     }
     case "optional":
       if (v === null || v === undefined || __isU(v)) return __cc.symAbsent(path + "$present", node.absent === "null");
@@ -229,6 +242,10 @@ function nodeBuiltinsPlugin(mode: "engine" | "replay"): Plugin {
 // environment (virtual clock, seeded Math.random, virtual timers).
 const REPLAY_RUNTIME = `
 const __isU = (v) => v !== null && typeof v === "object" && v.$undefined === true;
+const __altOf = (node, v) => node.alts.findIndex((a) =>
+  a.kind === "boolean" ? typeof v === "boolean"
+  : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
+const __dflt = (a) => a.kind === "boolean" ? false : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
 function __val(node, v) {
   switch (node.kind) {
     case "number": return typeof v === "number" ? v : 0;
@@ -245,6 +262,10 @@ function __val(node, v) {
       const src = v !== null && typeof v === "object" ? v : {};
       const variant = node.variants.find((x) => x.tag === src[node.discriminant]) ?? node.variants[0];
       return __val(variant.node, { ...src, [node.discriminant]: variant.tag });
+    }
+    case "alts": {
+      const k = __altOf(node, v);
+      return k < 0 ? __dflt(node.alts[0]) : __val(node.alts[k], v);
     }
     case "optional":
       if (v === null || v === undefined || __isU(v)) return node.absent === "null" ? null : undefined;

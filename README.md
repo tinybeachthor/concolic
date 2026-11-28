@@ -4,9 +4,10 @@ Concolic testing for TypeScript on a patched QuickJS-ng engine, with fork-based
 snapshots for speed and an MCP server and library API for guided exploration.
 
 Status: **M5 Node layer and V8 replay** (all planned milestones). Parameters typed as numbers, booleans,
-strings, literal unions, plain objects, arrays, discriminated object unions and
-optionals (`T | undefined`, `T | null`, `x?:`) are symbolic. The explorer
-solves branch conditions with Z3, rebuilds structured inputs from the models,
+strings, literal unions, unions of primitive types (`boolean | "lax"`), plain
+objects, arrays, discriminated object unions and optionals (`T | undefined`,
+`T | null`, `x?:`) are symbolic. The explorer solves branch conditions with Z3
+(raced against cvc5 when installed), rebuilds structured inputs from the models,
 and reports throws, timeouts and crashes. An operator or an agent steers it
 through the library API or the MCP server: mocks for dependencies, assumptions
 on inputs, a focus range, per-branch exploration, triage, path explanations and
@@ -39,15 +40,21 @@ What a shadow means depends on the value's tag: for primitives it is the value,
 for arrays it is the length, and on `undefined`/`null` it marks an absent
 optional (the shadow is its "present" variable).
 
-Modeled builtins: `charAt`, `charCodeAt`, `at`, `indexOf`, `includes`,
-`startsWith`, `endsWith`, `slice`, `substring`, `String()`, `Number()` and
-`parseInt` on digit strings, `Math.floor/ceil/trunc/abs/min/max`. Other native
+Modeled builtins: `charAt`, `charCodeAt`, `at`, `indexOf`, `lastIndexOf`,
+`includes`, `startsWith`, `endsWith`, `slice`, `substring`, `toLowerCase`,
+`toUpperCase` (ASCII), `String()`, `Number()` and `parseInt` on digit strings,
+`Math.floor/ceil/trunc/abs/min/max`, `RegExp.prototype.test` without the `g`/`y`
+flags (compiled to an SMT regex in `packages/core/src/regex.ts`: classes,
+groups, alternation, quantifiers, anchors at the ends; backreferences,
+lookaround and `\b` stay unsupported), and `for...of` over arrays (the loop
+exit is a condition on the length). Other native
 calls with symbolic arguments return concrete results and are reported as
 `unmodeled-call` events; symbolic object keys and array indexes are reported as
 `symbolic-key` / `symbolic-index` events.
 
 Inputs are named by path (`arg0.items[2].qty`, `arg0.items.length`,
-`arg0.coupon$present`); the harness walks the schema at run time, and the
+`arg0.coupon$present`, `arg0.mode$alt` for the alternative of a primitive
+union); the harness walks the schema at run time, and the
 controller applies models to those paths (`packages/core/src/inputs.ts`).
 
 Numbers are encoded per query: Int (with Real for `/`) by default, or 64-bit
@@ -55,6 +62,17 @@ bit-vectors when the constraints involve bitwise operators. Strings use Z3's
 string theory with one SMT character per UTF-16 code unit. Each query is tried
 first with small values (numbers within ±10,000, short printable strings), then
 with wide ones.
+
+Each query runs in a fresh solver context (`(reset)`: Z3's string solver slows
+down a lot on state left by earlier queries) with a budget of about 1 s per
+check (`solverTimeoutMs`). The budget is a resource limit (Z3 `rlimit`, cvc5
+`rlimit-per`), so results do not depend on machine load; a wall-clock
+watchdog restarts a solver that stops counting.
+When `cvc5` is on the PATH, every query goes to both solvers and the first
+decisive answer wins; on string constraints each settles many queries the
+other times out on. Queries using Z3-only syntax (`seq.map` for case mapping,
+`seq.last_indexof`, `bv2int`) go to Z3 alone. `CONCOLIC_SOLVERS=z3` turns the
+race off; `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
 
 ## Node built-ins
 
