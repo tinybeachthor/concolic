@@ -216,6 +216,8 @@ export class SolverUnsupported extends Error {}
 export interface CheckOptions {
   /** budget for this query (default: the solver's timeoutMs) */
   timeoutMs?: number;
+  /** budgets per kind of solver, instead of timeoutMs for the kinds listed */
+  budgets?: Partial<Record<SolverKind, number>>;
   /** name assertions and read an unsat core (default: the solver's unsatCores) */
   cores?: boolean;
   /** SMT-LIB logic, e.g. QF_BV (default: none for Z3, ALL for cvc5) */
@@ -352,7 +354,7 @@ export class Solver implements SmtSolver {
       const t0 = performance.now();
       const results: SolveResult[] = [];
       const log: string[] = [];
-      const t = opts.timeoutMs ?? this.#opts.timeoutMs;
+      const t = opts.budgets?.[this.kind] ?? opts.timeoutMs ?? this.#opts.timeoutMs;
       const spec = SPECS[this.kind];
       const cores = spec.cores && (opts.cores ?? !!this.#opts.unsatCores);
       // A fresh context per query: Z3's string solver keeps state across
@@ -541,11 +543,16 @@ export class SolverPortfolio implements SmtSolver {
               resolve(res);
             } else {
               if (!best || res.length > best.length) best = res;
-              // one gave up: the others get a grace period, not their whole watchdog
-              grace ??= setTimeout(() => {
-                if (settled) return;
-                for (const o of started) if (o !== s) o.abort();
-              }, opts.timeoutMs ?? this.graceMs);
+              // one gave up: the others get a grace period (one more
+              // budget, theirs if larger), not their whole watchdog
+              const others = usable.filter((o) => o !== s).map((o) => opts.budgets?.[o.kind] ?? 0);
+              grace ??= setTimeout(
+                () => {
+                  if (settled) return;
+                  for (const o of started) if (o !== s) o.abort();
+                },
+                Math.max(opts.timeoutMs ?? this.graceMs, ...others),
+              );
             }
           },
           (e: Error) => {

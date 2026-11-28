@@ -91,10 +91,19 @@ export interface SessionOptions {
   solverTimeoutMs?: number;
   /**
    * First-pass budget per check, in ms (default 150). Items whose query
-   * gives up within it are deferred and retried with solverTimeoutMs once no
+   * gives up within it are deferred and retried with larger budgets once no
    * open item is left. 0 solves every item with the full budget at once.
    */
   quickTimeoutMs?: number;
+  /**
+   * Budget of a deferred item's first retry, in ms (default 300):
+   * bit-vector sat answers come well within it, so the full budget, which
+   * mostly buys unknowns and unsat proofs, goes to what is left after every
+   * other item.
+   * 0, or a value not between quickTimeoutMs and solverTimeoutMs, retries
+   * with the full budget at once.
+   */
+  mediumTimeoutMs?: number;
   /** branches deeper than this in a trace are not flipped */
   maxDepth?: number;
   poolSize?: number;
@@ -179,12 +188,16 @@ export interface SolverStats {
   calls: number;
   ms: number;
   byOutcome: Record<SolveOutcome, { n: number; ms: number }>;
-  /** queries answered without a solver */
-  cacheHits: { exact: number; core: number };
+  /** queries answered without a solver (lift: a core already known not to lift) */
+  cacheHits: { exact: number; core: number; lift: number };
+  /** checks of bit-vector cores without size bounds (also counted in calls) */
+  lifts: { n: number; proven: number; ms: number };
   /** queries sent with variables pinned to their current values */
   concretized: number;
   /** items deferred by the first pass (gave up within its budget) */
   deferred: number;
+  /** deferred items deferred again by the medium budget */
+  deferredAgain: number;
   /** runs of a model of the flipped branch alone (the full query failed) */
   optimistic: number;
   /** path constraints per query before slicing, after it, and as sent after refinement (sums) */
@@ -199,9 +212,11 @@ function emptySolverStats(): SolverStats {
     calls: 0,
     ms: 0,
     byOutcome: { sat: { n: 0, ms: 0 }, unsat: { n: 0, ms: 0 }, unknown: { n: 0, ms: 0 }, error: { n: 0, ms: 0 } },
-    cacheHits: { exact: 0, core: 0 },
+    cacheHits: { exact: 0, core: 0, lift: 0 },
+    lifts: { n: 0, proven: 0, ms: 0 },
     concretized: 0,
     deferred: 0,
+    deferredAgain: 0,
     optimistic: 0,
     assertsFull: 0,
     assertsSliced: 0,
@@ -218,9 +233,15 @@ function statsDelta(a: SolverStats, b: SolverStats): SolverStats {
   for (const k of Object.keys(out.byOutcome) as SolveOutcome[]) {
     out.byOutcome[k] = { n: a.byOutcome[k].n - b.byOutcome[k].n, ms: a.byOutcome[k].ms - b.byOutcome[k].ms };
   }
-  out.cacheHits = { exact: a.cacheHits.exact - b.cacheHits.exact, core: a.cacheHits.core - b.cacheHits.core };
+  out.cacheHits = {
+    exact: a.cacheHits.exact - b.cacheHits.exact,
+    core: a.cacheHits.core - b.cacheHits.core,
+    lift: a.cacheHits.lift - b.cacheHits.lift,
+  };
+  out.lifts = { n: a.lifts.n - b.lifts.n, proven: a.lifts.proven - b.lifts.proven, ms: a.lifts.ms - b.lifts.ms };
   out.concretized = a.concretized - b.concretized;
   out.deferred = a.deferred - b.deferred;
+  out.deferredAgain = a.deferredAgain - b.deferredAgain;
   out.optimistic = a.optimistic - b.optimistic;
   out.assertsFull = a.assertsFull - b.assertsFull;
   out.assertsSliced = a.assertsSliced - b.assertsSliced;
@@ -283,8 +304,8 @@ export interface SourceLoc {
 
 /** Status of one side of a branch in the execution tree. */
 /**
- * "deferred": the first pass's short budget did not settle the query; it is
- * retried with the full budget once no open item is left.
+ * "deferred": a short budget did not settle the query; it is retried with a
+ * larger one (see FrontierItem.rung) once no open item is left.
  */
 export type SideStatus = "seen" | "open" | "deferred" | "infeasible" | "unknown" | "diverged" | "unsupported";
 
@@ -319,6 +340,11 @@ export interface FrontierItem {
   dir: boolean;
   depth: number;
   status: SideStatus;
+  /**
+   * while deferred: 2 if the medium budget gave up too, so only the full one
+   * is left; otherwise unset
+   */
+  rung?: 2;
   /** run whose path prefix this item extends */
   fromRun: number;
   /** tree node of the branch (decision `depth`) */
@@ -511,8 +537,19 @@ const AUTO_PROBE_EVERY = 5;
  * are reachable with tiny inputs, and those queries are the cheapest)
  */
 const TINY = { strLen: 4, arrayLen: 3 };
-/** budget for checking a bit-vector unsat core without size bounds */
-const LIFT_MS = 100;
+/**
+ * budgets for checking a bit-vector unsat core without size bounds: Z3
+ * proves one almost at once or not at all, cvc5 often needs longer
+ */
+const LIFT_MS = { z3: 50, cvc5: 100 };
+
+/** the middle budget, or 0 where it would not lie between the other two */
+function mediumBudget(o: SessionOptions): number {
+  const full = o.solverTimeoutMs ?? 1000;
+  const quick = Math.min(o.quickTimeoutMs ?? 150, full);
+  const medium = o.mediumTimeoutMs ?? 300;
+  return quick > 0 && medium > quick && medium < full ? medium : 0;
+}
 
 /** first solver tier: small numbers and short printable strings */
 const SMALL = { number: 10_000, strLen: 12, chars: ["\\u{20}", "\\u{7e}"] };
@@ -525,8 +562,13 @@ const LARGE = { strLen: 256, bvStrLen: 24, chars: ["\\u{0}", "\\u{ffff}"] };
 
 type VarLike = { name: string; kind: number };
 /** "scope": unsat within the first pass's size bounds only (not a proof) */
-/** "quick": first pass (short budget, small tier); "full": every tier, full budget */
-type SolveMode = "quick" | "full";
+/**
+ * "quick": first pass (short budget, small tier); "medium": a deferred item's
+ * first retry (every tier, middle budget); "full": every tier, full budget
+ */
+type SolveMode = "quick" | "medium" | "full";
+/** which retry a deferred item is waiting for (see FrontierItem.rung) */
+type Rung = 1 | 2;
 /** size limits of one solver check: tiny and small as bit-vectors, large as strings */
 type Tier = "tiny" | "small" | "large";
 type Plan = { input: RunInput; resume?: ResumePlan; optimistic?: boolean };
@@ -656,6 +698,7 @@ export class Session {
       runTimeoutMs: o.runTimeoutMs ?? 2000,
       solverTimeoutMs: o.solverTimeoutMs ?? 1000,
       quickTimeoutMs: Math.min(o.quickTimeoutMs ?? 150, o.solverTimeoutMs ?? 1000),
+      mediumTimeoutMs: mediumBudget(o),
       maxDepth: o.maxDepth ?? 2000,
       workers: o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : Math.max(1, o.workers ?? 1),
       poolSize: Math.max(o.poolSize ?? 1, o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : (o.workers ?? 1)),
@@ -1288,7 +1331,7 @@ export class Session {
     narrowed: Hint[] = [],
   ): Promise<QueryResult> {
     const quick = mode === "quick";
-    const budget = quick ? this.opts.quickTimeoutMs : this.opts.solverTimeoutMs;
+    const budget = quick ? this.opts.quickTimeoutMs : mode === "medium" ? this.opts.mediumTimeoutMs : this.opts.solverTimeoutMs;
     const declared = new Set(traceVars.map((v) => v.name));
     const vars = [...traceVars];
     const decls = [...traceDecls];
@@ -1434,8 +1477,16 @@ export class Session {
         // encoding needs them). Without them it is small: the string theory
         // often proves it unsat for every size at once, sparing the
         // remaining tiers.
-        if (f!.solver?.endsWith("-bv") && (await this.#lift(decls, f!.core.filter((c) => !boundSet.has(c)), solver, budget, scoped))) {
-          return { fresh: "unsat" };
+        if (f!.solver?.endsWith("-bv")) {
+          const core = f!.core.filter((c) => !boundSet.has(c));
+          // the core's own declarations: the same core of another query is
+          // the same lift
+          const used = mentions(core);
+          const own = decls.filter((d) => {
+            const name = /^\((?:declare-const|define-fun) (\|[^|]*\|)/.exec(d)?.[1];
+            return !name || used.has(name);
+          });
+          if (await this.#lift(decls, core, queryKey(own, core), solver, budget, scoped)) return { fresh: "unsat" };
         }
       } else this.#cache.set(key, { s: "unsat" });
       if (resumeExtra && !resumeExtra.length && f!.status === "sat") {
@@ -1449,20 +1500,43 @@ export class Session {
     return { fresh: "unsat" };
   }
 
-  /** is `core` unsat without size bounds (string theory, short budget)? */
-  async #lift(decls: string[], core: string[], solver: SmtSolver, budget: number, scoped: (cs: string[]) => string[]): Promise<boolean> {
+  /** is `core` unsat without size bounds (string theory, short budgets)? */
+  async #lift(
+    decls: string[],
+    core: string[],
+    coreKey: string,
+    solver: SmtSolver,
+    budget: number,
+    scoped: (cs: string[]) => string[],
+  ): Promise<boolean> {
     if (!core.length) return false;
+    const budgets = { z3: Math.min(budget, LIFT_MS.z3), cvc5: Math.min(budget, LIFT_MS.cvc5) };
+    // most lifts fail, and a core fails again: remember which
+    const key = `lift:${coreKey}`;
+    const known = this.#cache.get(key);
+    if (known && (known.s !== "unknown" || known.b >= budgets.cvc5)) {
+      this.solverStats.cacheHits.lift++;
+      metrics.cacheHits.inc({ target: this.target, kind: "lift" });
+      return false;
+    }
     this.solverCalls++;
+    this.solverStats.lifts.n++;
     const t = performance.now();
     let r: SolveResult;
     try {
-      r = await solver.check(decls, core, [], { timeoutMs: Math.min(budget, LIFT_MS) });
+      r = await solver.check(decls, core, [], { timeoutMs: budgets.z3, budgets });
     } catch {
+      this.solverStats.lifts.ms += performance.now() - t;
       this.#noteQuery("error", undefined, "lift", performance.now() - t);
       return false;
     }
+    this.solverStats.lifts.ms += performance.now() - t;
     this.#noteQuery(r.status, r.solver, "lift", performance.now() - t);
-    if (r.status !== "unsat") return false;
+    if (r.status !== "unsat") {
+      this.#cache.set(key, r.status === "sat" ? { s: "sat", m: {} } : { s: "unknown", b: budgets.cvc5 });
+      return false;
+    }
+    this.solverStats.lifts.proven++;
     this.#cache.addCore(scoped(r.core?.length ? r.core : core));
     return true;
   }
@@ -1574,6 +1648,8 @@ export class Session {
       item.status = "unsupported";
       return null;
     }
+    // the full budget after the medium one gave up
+    const lastRung = item.status === "deferred" && item.rung === 2;
     // auto mode keeps sampling fresh runs (first few items, then every
     // AUTO_PROBE_EVERY-th) so both run-time averages see the same load
     let probe = false;
@@ -1707,8 +1783,9 @@ export class Session {
         if (proven) break;
       } else q = await ask([...prefix, target], undefined, a.pins.map((p) => p.c));
       if (q.fresh instanceof Map || q.fresh === "error") break;
-      // the full query gave up: retry with only the target's variables free
-      else if (!a.reason && q.fresh === "unknown" && nonTarget.length && mode === "full") {
+      // the query gave up: retry with only the target's variables free (in
+      // the second pass, once per item)
+      else if (!a.reason && q.fresh === "unknown" && nonTarget.length && mode !== "quick" && !lastRung) {
         attempts.push({ pins: nonTarget, reason: "unknown" });
       }
     }
@@ -1734,12 +1811,17 @@ export class Session {
     item.status =
       q.fresh === "error"
         ? "unsupported"
-        : mode === "quick" && q.fresh !== "unsat"
-          ? "deferred"
-          : q.fresh === "unknown" || q.fresh === "scope"
+        : q.fresh === "unsat"
+          ? "infeasible"
+          : mode === "full"
             ? "unknown"
-            : "infeasible";
-    if (item.status === "deferred") this.solverStats.deferred++;
+            : "deferred";
+    if (item.status === "deferred") {
+      item.rung = mode === "medium" ? 2 : undefined;
+      if (mode === "medium") this.solverStats.deferredAgain++;
+      else this.solverStats.deferred++;
+      metrics.deferred.inc({ target: this.target, budget: mode });
+    }
     if (this.assumptions.length && q.fresh !== "error") item.blockedBy = this.assumptions.map((a) => a.id);
     if (q.fresh === "error" || q.fresh === "unsat") return null;
     return this.#optimistic(item, base, tr, sort, targetNode, target, solver);
@@ -2054,7 +2136,13 @@ export class Session {
     return gain;
   }
 
-  #pick(strategy: Strategy, skipCovered = false, exclude?: Set<FrontierItem>, status: SideStatus = "open"): FrontierItem | undefined {
+  #pick(
+    strategy: Strategy,
+    skipCovered = false,
+    exclude?: Set<FrontierItem>,
+    status: SideStatus = "open",
+    rung?: Rung,
+  ): FrontierItem | undefined {
     const uncovered = (it: FrontierItem) => !this.sites.get(it.site)?.covered[it.dir ? 1 : 0];
     const lib = (it: FrontierItem) => (this.#isLibrarySite(it.site) ? 1 : 0);
     const capped = (it: FrontierItem) => ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) >= SIDE_ATTEMPTS ? 1 : 0);
@@ -2087,7 +2175,7 @@ export class Session {
     let best: FrontierItem | undefined;
     let bestScore: number[] = [];
     for (const it of this.items) {
-      if (it.status !== status || exclude?.has(it)) continue;
+      if (it.status !== status || exclude?.has(it) || (rung !== undefined && (it.rung ?? 1) !== rung)) continue;
       if (skipCovered && !uncovered(it)) continue;
       const s = score(it);
       if (!best || lexLess(s, bestScore)) {
@@ -2162,32 +2250,28 @@ export class Session {
       // a batch of the best items, one per worker: solved and run at once,
       // recorded in pick order (so the outcome does not depend on timing)
       const room = Math.min(this.opts.workers, maxRuns - (this.runs.length - runs0));
-      // open items get the first pass's short budget; deferred ones the full
-      // budget, once no open item is left or the first pass stopped paying off
+      // Open items get the first pass's short budget. Deferred ones get the
+      // medium budget once no open item is left or the first pass stopped
+      // paying off, and the full budget once nothing else is left.
       const batch = new Set<FrontierItem>();
       let mode: SolveMode = "quick";
       const stalled = tried - progressAt >= Math.max(5, Math.floor(plateauRuns / 5));
-      if (!(hardPass && stalled)) {
-        for (let k = 0; k < room; k++) {
-          const it = this.#pick(strategy, o.skipCovered, batch);
+      const fill = (status: SideStatus, rung?: Rung) => {
+        for (let k = batch.size; k < room; k++) {
+          const it = this.#pick(strategy, o.skipCovered, batch, status, rung);
           if (!it) break;
           batch.add(it);
         }
+      };
+      if (!(hardPass && stalled)) fill("open");
+      if (!batch.size && hardPass) {
+        mode = this.opts.mediumTimeoutMs ? "medium" : "full";
+        fill("deferred", 1);
       }
+      if (!batch.size && stalled) fill("open");
       if (!batch.size && hardPass) {
         mode = "full";
-        for (let k = 0; k < room; k++) {
-          const it = this.#pick(strategy, o.skipCovered, batch, "deferred");
-          if (!it) break;
-          batch.add(it);
-        }
-      }
-      if (!batch.size && stalled) {
-        for (let k = 0; k < room; k++) {
-          const it = this.#pick(strategy, o.skipCovered, batch);
-          if (!it) break;
-          batch.add(it);
-        }
+        fill("deferred", 2);
       }
       if (!batch.size) {
         const fr = this.focusReport();
