@@ -36,11 +36,27 @@ import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAs
 import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
 import { openQueryCache, queryKey, type QueryCache } from "./qcache.ts";
+import {
+  emptyRefineStats,
+  opName,
+  refineSolve,
+  refineStatsDelta,
+  RoundBudget,
+  type Domain,
+  type PathAtom,
+  type Pin,
+  type QueryResult,
+  type RefineOutcome,
+  type RefineQuery,
+  type RefineStats,
+  type RefineVar,
+  type Selection,
+} from "./refine.ts";
 import { prettyBranch } from "./pretty.ts";
 import { replayOnNode, type ReplayOutcome } from "./replay.ts";
 import { BvUnsupported, checkBv } from "./bvenc.ts";
 import { createSolver, Solver, type ModelValue, type SmtSolver, type SolveResult } from "./solver.ts";
-import { numLit, SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace } from "./sym.ts";
+import { numLit, SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace, type SymVar } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
 
 export type Strategy = "coverage" | "directed" | "dfs" | "bfs";
@@ -113,6 +129,18 @@ export interface SessionOptions {
    * CONCOLIC_BV=0 turns it off.
    */
   bv?: boolean;
+  /**
+   * answer what refinement domains can before the solver, and give it only
+   * the rest (see refine.ts; default true)
+   */
+  refine?: boolean;
+  /**
+   * lazy solver rounds before the full query (default 0: none). A round can
+   * answer a query and still cost more than the full query would have.
+   */
+  refineRounds?: number;
+  /** recent solver models tried as candidate answers (default 8) */
+  refineCandidates?: number;
   /** cache solver answers and unsat cores (default true) */
   cache?: boolean;
   /**
@@ -142,9 +170,11 @@ export interface SolverStats {
   deferred: number;
   /** runs of a model of the flipped branch alone (the full query failed) */
   optimistic: number;
-  /** path constraints per query before and after slicing (sums) */
+  /** path constraints per query before slicing, after it, and as sent after refinement (sums) */
   assertsFull: number;
   assertsSliced: number;
+  assertsRefined: number;
+  refine: RefineStats;
 }
 
 function emptySolverStats(): SolverStats {
@@ -158,6 +188,8 @@ function emptySolverStats(): SolverStats {
     optimistic: 0,
     assertsFull: 0,
     assertsSliced: 0,
+    assertsRefined: 0,
+    refine: emptyRefineStats(),
   };
 }
 
@@ -175,6 +207,8 @@ function statsDelta(a: SolverStats, b: SolverStats): SolverStats {
   out.optimistic = a.optimistic - b.optimistic;
   out.assertsFull = a.assertsFull - b.assertsFull;
   out.assertsSliced = a.assertsSliced - b.assertsSliced;
+  out.assertsRefined = a.assertsRefined - b.assertsRefined;
+  out.refine = refineStatsDelta(a.refine, b.refine);
   return out;
 }
 
@@ -474,7 +508,6 @@ const LARGE = { strLen: 256, bvStrLen: 24, chars: ["\\u{0}", "\\u{ffff}"] };
 
 type VarLike = { name: string; kind: number };
 /** "scope": unsat within the first pass's size bounds only (not a proof) */
-type QueryResult = { fresh: Map<string, ModelValue> | "unsat" | "scope" | "unknown" | "error"; resume?: Map<string, ModelValue> };
 /** "quick": first pass (short budget, small tier); "full": every tier, full budget */
 type SolveMode = "quick" | "full";
 /** size limits of one solver check: tiny and small as bit-vectors, large as strings */
@@ -555,6 +588,9 @@ export class Session {
   readonly sideAttempts = new Map<string, number>();
   /** sides an optimistic model was tried for */
   #optimisticTried = new Set<string>();
+  /** recent solver models, candidate answers for later queries (newest last) */
+  #models: Map<string, ModelValue>[] = [];
+  #rounds: RoundBudget;
   #gainMemo = new Map<string, number>();
   #gainVersion = -1;
   #staticByFile = new Map<string, StaticBranch[]>();
@@ -563,6 +599,7 @@ export class Session {
   #nextAssumption = 0;
 
   private constructor(schema: TargetSchema, opts: Opts, pool: ZygotePool, solver: SmtSolver, map: TraceMap, mapDir: string) {
+    this.#rounds = new RoundBudget(opts.refineRounds);
     this.schema = schema;
     this.opts = opts;
     this.#pool = pool;
@@ -615,6 +652,9 @@ export class Session {
       unsatCores: o.unsatCores ?? true,
       optimistic: o.optimistic ?? true,
       bv: o.bv ?? process.env.CONCOLIC_BV !== "0",
+      refine: o.refine ?? true,
+      refineRounds: o.refineRounds ?? 0,
+      refineCandidates: o.refineCandidates ?? 8,
       cache: o.cache ?? true,
       cacheDir: path.resolve(
         o.cacheDir ?? (o.ledgerDir ? path.join(o.ledgerDir, "cache") : path.join(process.cwd(), ".concolic", "cache")),
@@ -1388,13 +1428,13 @@ export class Session {
    */
   #slice(
     targetVars: ReadonlySet<string>,
-    all: { c: string; vars: ReadonlySet<string>; node: number }[],
+    all: PathAtom[],
     keepAll = false,
-  ): { constraints: string[]; nodes: number[]; assumptions: Assumption[]; vars: Set<string> } {
+  ): { atoms: PathAtom[]; assumptions: Assumption[]; vars: Set<string> } {
     const assumptionVars = this.assumptions.map((a) => new Set(a.compiled.vars.map((v) => v.name)));
     if (!this.opts.slice || keepAll) {
       const vars = new Set([...targetVars, ...all.flatMap((x) => [...x.vars]), ...assumptionVars.flatMap((x) => [...x])]);
-      return { constraints: all.map((x) => x.c), nodes: all.map((x) => x.node), assumptions: this.assumptions, vars };
+      return { atoms: all, assumptions: this.assumptions, vars };
     }
     // union-find over variable names
     const parent = new Map<string, string>();
@@ -1429,10 +1469,8 @@ export class Session {
     };
     const vars = new Set<string>();
     if (root !== undefined) for (const v of parent.keys()) if (find(v) === root) vars.add(v);
-    const kept = all.filter((x) => connected(x.vars));
     return {
-      constraints: kept.map((x) => x.c),
-      nodes: kept.map((x) => x.node),
+      atoms: all.filter((x) => connected(x.vars)),
       assumptions: this.assumptions.filter((_, i) => connected(assumptionVars[i]!)),
       vars,
     };
@@ -1484,24 +1522,23 @@ export class Session {
       item.status = "unsupported";
       return null;
     }
-    const all: { c: string; vars: ReadonlySet<string>; node: number }[] = [];
+    const all: PathAtom[] = [];
     for (let i = 0; i < item.depth; i++) {
       const [, , , node, taken] = sym.trace[i]!;
       const c = tr.branch(node, taken === 1);
-      if (c) all.push({ c, vars: tr.varsOf(node), node });
+      if (c) all.push({ c, vars: tr.varsOf(node), node, taken: taken === 1 });
     }
     const targetNode = sym.trace[item.depth]![3];
     const targetVars = tr.varsOf(targetNode);
     // A resume layer pins the state's values, which may involve variables
     // whose prefix constraints slicing would drop: resume queries keep them.
     const sliced = this.#slice(targetVars, all, !!st);
-    const prefix = sliced.constraints;
+    const prefix = sliced.atoms.map((a) => a.c);
     this.solverStats.assertsFull += all.length + 1;
     this.solverStats.assertsSliced += prefix.length + 1;
     metrics.queryAssertions.observe({ target: this.target, stage: "full" }, all.length + 1);
     metrics.queryAssertions.observe({ target: this.target, stage: "sliced" }, prefix.length + 1);
-    const vars: VarLike[] = sym.vars.filter((v) => sliced.vars.has(v.name));
-    const decls = vars.map((v) => this.#declare(v, sort));
+    const vars: SymVar[] = sym.vars.filter((v) => sliced.vars.has(v.name));
 
     // resume layer: the state's pins and input structure stay as they were
     let resumeExtra: string[] | undefined;
@@ -1530,16 +1567,12 @@ export class Session {
           if (declared.has(v.name)) continue;
           declared.add(v.name);
           vars.push(v);
-          decls.push(this.#declare(v, sort));
         }
       }
     }
 
-    // auxiliary constants the kept constraints use (all terms are translated by now)
-    const fresh = [...prefix, target];
-    const auxF = tr.auxFor(fresh);
+    // auxiliary constants the pins of the resume layer use
     const auxR = resumeTr && resumeExtra ? resumeTr.auxFor(resumeExtra) : { decls: [], defs: [] };
-    decls.push(...new Set([...auxF.decls, ...auxR.decls]));
     if (resumeExtra) resumeExtra.push(...auxR.defs);
     // Taint-guided concretization: variables under number-to-string
     // conversions are pinned to their current values first; if that fails
@@ -1547,35 +1580,61 @@ export class Session {
     // variables stay free. A pinned unsat proves nothing.
     const byVar = new Map(sym.vars.map((v) => [v.name, v]));
     const pin = (names: Iterable<string>) => {
-      const eqs: string[] = [];
+      const pins: Pin[] = [];
       for (const n of names) {
         const v = byVar.get(n);
         if (!v || !sliced.vars.has(n)) continue;
         const lit = pinLiteral(v.kind, v.concrete, sort);
-        if (lit) eqs.push(`(= ${smtVarName(n)} ${lit})`);
+        const value = runValue(v.kind, v.concrete);
+        if (lit && value !== undefined) pins.push({ c: `(= ${smtVarName(n)} ${lit})`, name: n, value });
       }
-      return eqs;
+      return pins;
     };
-    const hard = this.opts.concretize ? pin(tr.hardVarsOf([targetNode, ...sliced.nodes])) : [];
+    const targetAtom: PathAtom = { c: target, vars: targetVars, node: targetNode, taken: item.dir };
+    const hard = this.opts.concretize ? pin(tr.hardVarsOf([targetNode, ...sliced.atoms.map((a) => a.node)])) : [];
     const nonTarget = this.opts.concretize ? pin([...sliced.vars].filter((n) => !targetVars.has(n))) : [];
-    const attempts: { pins: string[]; reason?: string }[] = [];
+    const attempts: { pins: Pin[]; reason?: string }[] = [];
     if (hard.length) attempts.push({ pins: hard, reason: "hard" });
     attempts.push({ pins: [] });
+    // bit-vector queries have no refinements
+    const refining = this.opts.refine && sort !== "BV";
+    const opaque = new Set(sliced.assumptions.flatMap((a) => a.compiled.vars.map((v) => v.name)));
+    /** the solver on these constraints: all variables when resuming, else the ones they use */
+    const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = []) => {
+      const aux = tr.auxFor(constraints);
+      const qvars = used && !resumeExtra ? vars.filter((v) => used.has(v.name) || opaque.has(v.name)) : vars;
+      const decls = [...qvars.map((v) => this.#declare(v, sort)), ...new Set([...aux.decls, ...auxR.decls])];
+      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode);
+    };
     let q!: QueryResult;
+    /** unsat without relying on pins */
+    let proven = false;
+    let sent = prefix.length + 1;
     for (let i = 0; i < attempts.length; i++) {
       const a = attempts[i]!;
       if (a.reason) {
         this.solverStats.concretized++;
         metrics.concretized.inc({ target: this.target, reason: a.reason });
       }
-      q = await this.#query(vars, decls, sort, [...fresh, ...auxF.defs, ...a.pins], resumeExtra, sliced.assumptions, solver, mode);
+      if (refining) {
+        const o = await this.#refine(
+          { tr, atoms: [...sliced.atoms, targetAtom], pins: a.pins, opaque, vars: this.#refineVars(vars, sort), minimizeOnly: !!st },
+          (s) => ask(s.constraints, s.vars),
+        );
+        q = o.result;
+        sent = o.sent;
+        proven = o.proof && q.fresh === "unsat";
+        if (proven) break;
+      } else q = await ask([...prefix, target], undefined, a.pins.map((p) => p.c));
       if (q.fresh instanceof Map || q.fresh === "error") break;
       // the full query gave up: retry with only the target's variables free
       else if (!a.reason && q.fresh === "unknown" && nonTarget.length && mode === "full") {
         attempts.push({ pins: nonTarget, reason: "unknown" });
       }
     }
-    if ((q.fresh === "unsat" || q.fresh === "scope") && attempts[attempts.length - 1]!.reason) q = { fresh: "unknown" };
+    this.solverStats.assertsRefined += sent;
+    metrics.queryAssertions.observe({ target: this.target, stage: "refined" }, sent);
+    if (!proven && (q.fresh === "unsat" || q.fresh === "scope") && attempts[attempts.length - 1]!.reason) q = { fresh: "unknown" };
     if (q.resume && st) {
       const input = applyModel(base.input, this.schema, q.resume);
       const values: Record<string, unknown> = {};
@@ -1627,10 +1686,18 @@ export class Session {
     this.#optimisticTried.add(side);
     const targetVars = tr.varsOf(targetNode);
     const sliced = this.#slice(targetVars, []);
-    const vars: VarLike[] = base.sym!.vars.filter((v) => sliced.vars.has(v.name));
-    const aux = tr.auxFor([target]);
-    const decls = [...vars.map((v) => this.#declare(v, sort)), ...aux.decls];
-    const q = await this.#query(vars, decls, sort, [target, ...aux.defs], undefined, sliced.assumptions, solver, "quick");
+    const vars: SymVar[] = base.sym!.vars.filter((v) => sliced.vars.has(v.name));
+    const ask = () => {
+      const aux = tr.auxFor([target]);
+      const decls = [...vars.map((v) => this.#declare(v, sort)), ...aux.decls];
+      return this.#query(vars, decls, sort, [target, ...aux.defs], undefined, sliced.assumptions, solver, "quick");
+    };
+    const atom: PathAtom = { c: target, vars: targetVars, node: targetNode, taken: item.dir };
+    const opaque = new Set(sliced.assumptions.flatMap((a) => a.compiled.vars.map((v) => v.name)));
+    const q =
+      this.opts.refine && sort !== "BV"
+        ? (await this.#refine({ tr, atoms: [atom], pins: [], opaque, vars: this.#refineVars(vars, sort), minimizeOnly: false }, ask)).result
+        : await ask();
     metrics.optimistic.inc({ target: this.target, result: q.fresh instanceof Map ? "sat" : q.fresh });
     if (q.fresh === "unsat") {
       item.status = "infeasible";
@@ -1641,40 +1708,124 @@ export class Session {
     return { input: applyModel(base.input, this.schema, q.fresh), optimistic: true };
   }
 
-  /** constraints every model must satisfy: literal unions, array lengths */
-  #domain(v: VarLike, sort: NumberSort): string[] {
+  /** what the refinement pass knows about each variable */
+  #refineVars(vars: SymVar[], sort: NumberSort): Map<string, RefineVar> {
+    return new Map(
+      vars.map((v) => {
+        const length = nodeForVar(this.schema, v.name)?.path.role === "length";
+        const domain = this.#domainOf(v, sort);
+        return [
+          v.name,
+          {
+            name: v.name,
+            kind: v.kind,
+            concrete: runValue(v.kind, v.concrete),
+            ...(domain ? { domain } : {}),
+            // a length's domain is its bound
+            bound: length ? Infinity : this.opts.numberBound,
+          },
+        ];
+      }),
+    );
+  }
+
+  /** refineSolve with this session's candidate models and round budget, counted */
+  async #refine(q: RefineQuery, ask: (s: Selection) => Promise<QueryResult>): Promise<RefineOutcome> {
+    const o = await refineSolve(
+      q,
+      async (s) => {
+        const r = await ask(s);
+        if (r.fresh instanceof Map && r.fresh.size && this.opts.refineCandidates > 0) {
+          this.#models.push(r.fresh);
+          if (this.#models.length > this.opts.refineCandidates) this.#models.shift();
+        }
+        return r;
+      },
+      { rounds: this.#rounds.rounds, models: this.#models },
+    );
+    if (o.rounds) this.#rounds.note(o.stage !== "fallback");
+    this.#noteRefine(o);
+    return o;
+  }
+
+  #noteRefine(o: RefineOutcome): void {
+    const st = this.solverStats.refine;
+    const t = { target: this.target };
+    const fresh = o.result.fresh;
+    const outcome = fresh instanceof Map ? "sat" : fresh;
+    st.queries++;
+    st.ms += o.ms;
+    metrics.refineSeconds.observe(t, o.ms / 1000);
+    st.byStage[o.stage]++;
+    metrics.refineResolved.inc({ ...t, stage: o.stage, outcome });
+    const solverFree = o.stage === "refine" || o.stage === "relate" || o.stage === "guess";
+    if (solverFree && (outcome === "sat" || outcome === "unsat")) {
+      st.decided[outcome]++;
+      const calls = this.solverStats.byOutcome[outcome];
+      if (calls.n) st.solverMsAvoided += calls.ms / calls.n;
+      metrics.refineDecided.inc({ ...t, outcome });
+    }
+    if (o.rounds) {
+      for (let i = st.lazyRounds.length; i <= o.rounds; i++) st.lazyRounds.push(0);
+      st.lazyRounds[o.rounds]!++;
+      metrics.refineLazyRounds.observe(t, o.rounds);
+      if (o.stage === "lazy" && outcome === "unsat") st.lazyUnsat++;
+    }
+    if (o.candidate) st.candidateHits[o.candidate]++;
+    st.roundsK = this.#rounds.rounds;
+    st.atoms.precise += o.precise;
+    st.atoms.unknown += o.unknownOps.length;
+    metrics.refineAtoms.inc({ ...t, class: "precise" }, o.precise);
+    metrics.refineAtoms.inc({ ...t, class: "unknown" }, o.unknownOps.length);
+    for (const op of o.unknownOps) {
+      const name = opName(op);
+      st.unknownByOp[name] = (st.unknownByOp[name] ?? 0) + 1;
+      metrics.refineUnknownAtoms.inc({ ...t, op: name });
+    }
+    st.evalInconclusive += o.inconclusive.length;
+    for (const op of o.inconclusive) metrics.refineEvalInconclusive.inc({ ...t, op: opName(op) });
+    st.staticVars += o.staticVars;
+    metrics.refineStaticVars.inc(t, o.staticVars);
+    st.witnessFailed += o.witnessFailed;
+    metrics.refineWitnessFailures.inc(t, o.witnessFailed);
+    st.atomsDropped += o.dropped;
+    metrics.refineAtomsDropped.inc(t, o.dropped);
+    st.withheld += o.withheld;
+    metrics.refineAtomsWithheld.inc(t, o.withheld);
+  }
+
+  /** what every model must satisfy: literal unions, array lengths */
+  #domainOf(v: VarLike, sort: NumberSort): Domain | undefined {
     const r = nodeForVar(this.schema, v.name);
-    if (!r) return [];
-    const name = smtVarName(v.name);
-    if (r.path.role === "length" && r.node.kind === "array") {
-      return sort === "BV"
-        ? [`(bvsge ${name} (_ bv0 64))`, `(bvsle ${name} ${numBV(r.node.maxLength)})`]
-        : [`(>= ${name} ${numInt(0, sort)})`, `(<= ${name} ${numInt(r.node.maxLength, sort)})`];
-    }
-    if (r.path.role === "alt" && r.node.kind === "alts") {
-      const n = r.node.alts.length - 1;
-      return sort === "BV"
-        ? [`(bvsge ${name} (_ bv0 64))`, `(bvsle ${name} ${numBV(n)})`]
-        : [`(>= ${name} ${numInt(0, sort)})`, `(<= ${name} ${numInt(n, sort)})`];
-    }
-    if (r.path.role !== "value") return [];
+    if (!r) return undefined;
+    if (r.path.role === "length" && r.node.kind === "array") return { lo: 0, hi: r.node.maxLength };
+    if (r.path.role === "alt" && r.node.kind === "alts") return { lo: 0, hi: r.node.alts.length - 1 };
+    if (r.path.role !== "value") return undefined;
     let node = r.node;
     if (node.kind === "alts") {
       // the alternative this run's variable belongs to
       const want = v.kind === SymKind.BOOL ? "boolean" : v.kind === SymKind.STR ? "string" : "number";
       const alt = node.alts.find((a) => a.kind === want);
-      if (!alt) return [];
+      if (!alt) return undefined;
       node = alt;
     }
-    let lits: string[] | undefined;
-    if (node.kind === "string") lits = node.literals?.map(strLit);
-    if (node.kind === "number" && node.literals) {
-      // fractional literals have no Int/BV encoding; leave such domains open
-      if (sort !== "Real" && !node.literals.every(Number.isInteger)) return [];
-      lits = node.literals.map((l) => (sort === "BV" ? numBV(l) : numInt(l, sort)));
-    }
-    if (!lits?.length) return [];
-    return [`(or ${lits.map((l) => `(= ${name} ${l})`).join(" ")})`];
+    if (node.kind === "string") return node.literals?.length ? { oneOf: node.literals } : undefined;
+    if (node.kind !== "number" || !node.literals?.length) return undefined;
+    // fractional literals have no Int/BV encoding; leave such domains open
+    if (sort !== "Real" && !node.literals.every(Number.isInteger)) return undefined;
+    return { oneOf: node.literals };
+  }
+
+  /** #domainOf as assertions */
+  #domain(v: VarLike, sort: NumberSort): string[] {
+    const d = this.#domainOf(v, sort);
+    if (!d) return [];
+    const name = smtVarName(v.name);
+    const lit = (x: ModelValue) =>
+      typeof x === "string" ? strLit(x) : sort === "BV" ? numBV(x as number) : numInt(x as number, sort);
+    if (d.oneOf) return [`(or ${d.oneOf.map((x) => `(= ${name} ${lit(x)})`).join(" ")})`];
+    const [ge, le] = sort === "BV" ? ["bvsge", "bvsle"] : [">=", "<="];
+    return [`(${ge} ${name} ${lit(d.lo!)})`, `(${le} ${name} ${lit(d.hi!)})`];
   }
 
   /** size limits per solver tier */
@@ -2275,6 +2426,14 @@ function pinLiteral(kind: number, concrete: unknown, sort: NumberSort): string |
   } catch {
     return undefined;
   }
+}
+
+/** a variable's run value as a model would give it; undefined if not a finite number */
+function runValue(kind: number, concrete: unknown): ModelValue | undefined {
+  if (kind === SymKind.BOOL) return !!concrete;
+  if (kind === SymKind.STR) return String(concrete);
+  const n = Number(concrete);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 function literalFor(kind: number, concrete: unknown, sort: NumberSort): string {

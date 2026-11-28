@@ -3,7 +3,7 @@
 // the inputs that added coverage, and report findings.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { pushMetrics, Session, writeMetricsFile, type Finding, type V8Verdict } from "../../core/src/index.ts";
+import { pushMetrics, refineSummary, Session, writeMetricsFile, type Finding, type V8Verdict } from "../../core/src/index.ts";
 import { corpusFile, loadCorpus, minimizeCorpus, saveCorpus } from "./corpus.ts";
 import { changedLines, mergeRanges, type ChangedLines } from "./diff.ts";
 
@@ -47,6 +47,8 @@ export interface TargetReport {
   /** other findings hit (triaged expected/ignored, or not confirmed on V8) */
   other: Finding[];
   error?: string;
+  /** how much solving the refinement pass spared (see core's refine.ts) */
+  refinement?: string;
 }
 
 export interface CiReport {
@@ -163,6 +165,10 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
       w.report.corpusOut = kept.length;
       w.report.runs = s.runs.length;
       w.report.coverage = s.coverageSummary();
+      if (s.solverStats.refine.queries) {
+        w.report.refinement = refineSummary(s.solverStats.refine);
+        log(`${w.report.target}: ${w.report.refinement}`);
+      }
     } catch (e) {
       w.report.error = (e as Error).message;
     } finally {

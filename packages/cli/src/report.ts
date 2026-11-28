@@ -18,6 +18,8 @@ export function markdown(r: CiReport): string {
       `| \`${t.target}\` | ${mode} | ${t.runs} | ${t.coverage.sidesCovered}/${t.coverage.sidesTotal} | ${t.corpusIn} → ${t.corpusOut} | ${t.failing.length} | ${(t.elapsedMs / 1000).toFixed(1)} s |`,
     );
   }
+  const refined = r.targets.filter((t) => t.refinement);
+  if (refined.length) lines.push("", ...refined.map((t) => `- \`${t.target}\`: ${t.refinement}`));
   for (const t of r.targets) {
     if (t.error) lines.push("", `### \`${t.target}\`: error`, "", "```", t.error, "```");
     if (!t.failing.length) continue;

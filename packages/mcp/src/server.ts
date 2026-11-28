@@ -113,6 +113,19 @@ function reportView(rep: ExploreReport, s: Session): Json {
       ms: Math.round(rep.solver.ms),
       ...Object.fromEntries(Object.entries(rep.solver.byOutcome).map(([k, v]) => [k, { n: v.n, ms: Math.round(v.ms) }])),
       cache_hits: rep.solver.cacheHits,
+      ...(rep.solver.refine.queries
+        ? {
+            refine: {
+              queries: rep.solver.refine.queries,
+              decided: rep.solver.refine.decided,
+              by_stage: rep.solver.refine.byStage,
+              atoms: rep.solver.refine.atoms,
+              unknown_by_op: rep.solver.refine.unknownByOp,
+              ms: Math.round(rep.solver.refine.ms),
+              solver_ms_avoided: Math.round(rep.solver.refine.solverMsAvoided),
+            },
+          }
+        : {}),
     },
     ...(rep.resume
       ? {

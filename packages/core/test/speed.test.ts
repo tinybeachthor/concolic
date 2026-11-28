@@ -45,8 +45,9 @@ async function outcome(file: string, exportName: string, extra: Partial<SessionO
 describe("query cache", () => {
   it("answers a repeated exploration from the cache file", async () => {
     const cacheDir = tmp();
-    const first = await outcome("orders.ts", "orderTotal", { cacheDir });
-    const second = await outcome("orders.ts", "orderTotal", { cacheDir });
+    // without refinement, which answers most of these before the cache
+    const first = await outcome("orders.ts", "orderTotal", { cacheDir, refine: false });
+    const second = await outcome("orders.ts", "orderTotal", { cacheDir, refine: false });
     expect(first.rep.solver.calls).toBeGreaterThan(20);
     expect(second.rep.solver.calls).toBe(0);
     expect(second.rep.solver.cacheHits.exact + second.rep.solver.cacheHits.core).toBeGreaterThan(20);
@@ -139,6 +140,23 @@ describe("slicing", () => {
       expect(on.findings).toEqual(off.findings);
       expect(on.rep.frontier.diverged).toBeLessThanOrEqual(off.rep.frontier.diverged);
       expect(on.rep.solver.assertsSliced).toBeLessThanOrEqual(on.rep.solver.assertsFull);
+    });
+  }
+});
+
+describe("refinement", () => {
+  for (const [file, exp] of TARGETS) {
+    it(`finds the same with and without it on ${exp}`, async () => {
+      const off = await outcome(file, exp, { refine: false });
+      // by default and with the lazy stage
+      for (const extra of [{}, { refineRounds: 3 }]) {
+        const on = await outcome(file, exp, extra);
+        expect(on.covered).toBe(off.covered);
+        expect(on.findings).toEqual(off.findings);
+        expect(on.rep.solver.assertsRefined).toBeLessThanOrEqual(on.rep.solver.assertsSliced);
+        expect(on.rep.solver.refine.queries).toBeGreaterThan(0);
+      }
+      expect(off.rep.solver.refine.queries).toBe(0);
     });
   }
 });

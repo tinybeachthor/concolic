@@ -247,8 +247,41 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   may leave the item's path but often reaches the side from elsewhere; if
   even the branch alone is unsat, the item is infeasible.
 
+- **Gradual refinements** (`packages/core/src/refine.ts`, after the
+  refinement types of [Flux](https://flux-rs.github.io/flux/)): each input
+  variable gets a refinement in a small domain (number bounds with
+  exclusions, a boolean's value, a string's length, prefix, suffix, parts
+  and excluded values). A path constraint the domain captures exactly is
+  precise; any other is "?" and stays the solver's. A query then goes
+  through a loop, each step only if the cheaper ones could not answer:
+  1. *refine*: contradicting precise constraints are unsat (a proof, whatever
+     the size bounds); variables no "?" constraint mentions get a witness
+     value and leave the query; entailed constraints are dropped.
+  2. *relate* (`relate.ts`): the compound terms of "?" constraints (an
+     `indexOf` position, a character code, a slice's length) are taken as
+     unknowns, and what the path says about them is checked as differences
+     of integers, string equalities and truth of whole conditions. A
+     contradiction there is a proof; on the benchmarks this settles about
+     half the unsat queries that would otherwise reach a solver.
+  3. *guess*: a witness near the run's values, or a recent solver model, is
+     checked against the "?" constraints by evaluating them
+     (`evaluate.ts`, with SMT-LIB semantics).
+  4. *lazy* (off by default; `refineRounds: 3` turns it on): the solver
+     gets the "?" constraints without the string facts; its model is checked
+     against them, moved into the refinements if that keeps the "?"
+     constraints true (*repair*), and only violated facts are added (one
+     round at most while rounds rarely settle queries). On the benchmarks it
+     slowed jshttp/cookie's parser (a round that answers can cost more than
+     the full query) and gained one branch side on the config loader.
+  5. *fallback*: the whole minimized query.
+
+  Unsat is only taken from a subset of the constraints and sat only from a
+  model checked against all of them. Bit-vector (bitwise) queries skip the
+  pass, and resume queries only drop entailed constraints.
+
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
-`concretize`, `bv`, `optimistic`, `quickTimeoutMs: 0`) for comparison;
+`concretize`, `bv`, `optimistic`, `refine`, `quickTimeoutMs: 0`) for
+comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
 on the examples and jshttp/cookie, and `--compare` prints the difference to
 an earlier run. `scripts/bench-queries.ts` replays logged queries
@@ -263,7 +296,10 @@ a model); `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
 labeled by target (`file#export`): runs and run durations, solver queries by
 solver/outcome/tier and their durations, cache hits, watchdog restarts,
 portfolio wins, findings, V8 replay verdicts, resume results, unmodeled
-operations, query sizes before and after slicing, explore durations, and
+operations, query sizes before slicing, after it and after refinement, the
+refinement loop (`concolic_refine_*`: queries by resolving stage, queries
+decided without a solver, time in the pass, atoms by class, "?" atoms and
+undecided checks by op, lazy rounds), explore durations, and
 gauges for covered branch sides, frontier items, live states and
 concretized inputs of open sessions. `metricsFile` (or
 `CONCOLIC_METRICS_FILE`) writes them after each `explore`; the MCP server

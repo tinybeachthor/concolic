@@ -2,7 +2,7 @@
 // solver time goes, on a fixed set of targets.
 //
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
-//                                 [--out file.json] [--compare base.json]
+//                                 [--out file.json] [--compare base.json] [--no-refine]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -65,6 +65,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     exportName: t.exportName,
     ledgerDir: mkdtempSync(path.join(os.tmpdir(), "concolic-bench-")),
     replayOnV8: false,
+    refine: !process.argv.includes("--no-refine"),
   });
   try {
     const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until });
@@ -115,6 +116,44 @@ function summary(r: TargetResult): string {
   ].join(" ");
 }
 
+/** the refinement pass: queries it settled, sizes, its own time (absent in older results) */
+function refinement(r: TargetResult): string {
+  const f = r.solver.refine;
+  if (!f?.queries) return "";
+  const decided = f.decided.sat + f.decided.unsat;
+  const stages = Object.entries(f.byStage).map(([k, v]) => `${k} ${v}`).join(", ");
+  return [
+    " ".repeat(4) + `refined ${Math.round((100 * decided) / f.queries)}% (${decided}/${f.queries}: ${stages})`,
+    `assertions ${r.solver.assertsFull}/${r.solver.assertsSliced}/${r.solver.assertsRefined}`,
+    `refine ${fmtMs(Math.round(f.ms))}`,
+    `lazy rounds [${f.lazyRounds.slice(1).join(" ")}]`,
+  ].join("  ");
+}
+
+/** totals over targets, and the "?" ops that would pay most to model */
+function totals(results: TargetResult[]): string {
+  const sum = (f: (r: TargetResult) => number) => results.reduce((n, r) => n + f(r), 0);
+  const o = (k: "sat" | "unsat" | "unknown") => sum((r) => r.solver.byOutcome[k].n);
+  const lines = [
+    `total: ${sum((r) => r.sidesCovered)} sides, solver calls ${sum((r) => r.solver.calls)}, solver ${fmtMs(Math.round(sum((r) => r.solver.ms)))}, ` +
+      `unsat share ${Math.round((100 * o("unsat")) / Math.max(1, o("sat") + o("unsat") + o("unknown")))}%, ` +
+      `time to plateau ${fmtMs(sum((r) => r.plateauMs))}`,
+  ];
+  const queries = sum((r) => r.solver.refine?.queries ?? 0);
+  if (queries) {
+    const ops = new Map<string, number>();
+    for (const r of results) for (const [k, n] of Object.entries(r.solver.refine.unknownByOp)) ops.set(k, (ops.get(k) ?? 0) + n);
+    const stages = ["refine", "relate", "guess", "lazy", "repair", "fallback"] as const;
+    const stage = (k: (typeof stages)[number]) => `${k} ${sum((r) => r.solver.refine.byStage[k] ?? 0)}`;
+    lines.push(
+      `refinement: ${queries} queries (${stages.map(stage).join(", ")}), ` +
+        `${fmtMs(Math.round(sum((r) => r.solver.refine.ms)))} in the pass`,
+      `"?" atoms by op: ${[...ops].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(", ")}`,
+    );
+  }
+  return lines.join("\n");
+}
+
 function compare(base: TargetResult[], cur: TargetResult[]): void {
   const byName = new Map(base.map((r) => [r.target, r]));
   console.log("\ntarget                                           coverage    plateau          stop              solver calls      findings (first seen)");
@@ -148,6 +187,12 @@ for (const t of TARGETS) {
   const r = await benchTarget(t, timeMs, until);
   results.push(r);
   console.log(summary(r));
+  if (refinement(r)) console.log(refinement(r));
 }
+console.log(totals(results));
 if (out) writeFileSync(out, JSON.stringify(results, null, 1));
-if (base) compare(JSON.parse(readFileSync(base, "utf8")) as TargetResult[], results);
+if (base) {
+  const before = JSON.parse(readFileSync(base, "utf8")) as TargetResult[];
+  console.log(`\nbefore ${totals(before.filter((b) => results.some((r) => r.target === b.target)))}`);
+  compare(before, results);
+}

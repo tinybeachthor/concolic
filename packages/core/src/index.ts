@@ -10,3 +10,6 @@ export * from "./regex.ts";
 export * from "./metrics.ts";
 export * from "./qcache.ts";
 export * from "./bvenc.ts";
+export * from "./evaluate.ts";
+export * from "./refine.ts";
+export * from "./relate.ts";

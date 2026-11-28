@@ -45,6 +45,32 @@ describe("metrics", () => {
       expect(sample(text, "concolic_solver_query_duration_seconds_count")).toBeGreaterThan(0);
       expect(sample(text, "concolic_explore_duration_seconds_count", t)).toBe(1);
 
+      // the refinement pass: every query is resolved by exactly one stage
+      const f = rep.solver.refine;
+      const since = (name: string, match: Record<string, string> = {}) =>
+        sample(text, name, { ...t, ...match }) - sample(before, name, { ...t, ...match });
+      expect(f.queries).toBeGreaterThan(0);
+      expect(Object.values(f.byStage).reduce((a, b) => a + b, 0)).toBe(f.queries);
+      expect(f.decided.sat + f.decided.unsat).toBe(f.byStage.refine + f.byStage.relate + f.byStage.guess);
+      expect(since("concolic_refine_resolved_total")).toBe(f.queries);
+      for (const stage of Object.keys(f.byStage) as (keyof typeof f.byStage)[]) {
+        expect(since("concolic_refine_resolved_total", { stage })).toBe(f.byStage[stage]);
+      }
+      for (const outcome of ["sat", "unsat"] as const) {
+        expect(since("concolic_refine_decided_total", { outcome })).toBe(f.decided[outcome]);
+      }
+      expect(since("concolic_refine_duration_seconds_count")).toBe(f.queries);
+      expect(since("concolic_refine_atoms_total", { class: "precise" })).toBe(f.atoms.precise);
+      expect(since("concolic_refine_atoms_total", { class: "unknown" })).toBe(f.atoms.unknown);
+      expect(since("concolic_refine_unknown_atoms_total")).toBe(Object.values(f.unknownByOp).reduce((a, b) => a + b, 0));
+      expect(since("concolic_refine_static_vars_total")).toBe(f.staticVars);
+      expect(since("concolic_refine_atoms_dropped_total")).toBe(f.atomsDropped);
+      expect(since("concolic_refine_atoms_withheld_total")).toBe(f.withheld);
+      expect(since("concolic_refine_lazy_rounds_count")).toBe(f.lazyRounds.reduce((a, b) => a + b, 0));
+      expect(sample(text, "concolic_query_assertions_count", { ...t, stage: "refined" })).toBe(
+        sample(text, "concolic_query_assertions_count", { ...t, stage: "sliced" }),
+      );
+
       const server = await serveMetrics(0);
       try {
         const port = (server.address() as { port: number }).port;
@@ -52,6 +78,7 @@ describe("metrics", () => {
         expect(res.status).toBe(200);
         const served = await res.text();
         expect(sample(served, "concolic_runs_total", t)).toBe(sample(text, "concolic_runs_total", t));
+        expect(sample(served, "concolic_refine_resolved_total", t)).toBe(sample(text, "concolic_refine_resolved_total", t));
         expect(sample(served, "concolic_frontier_items", t)).toBe(Object.values(rep.frontier).reduce((a, b) => a + b, 0));
       } finally {
         server.close();
