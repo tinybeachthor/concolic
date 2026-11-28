@@ -5,9 +5,10 @@
 //   - bit-vector unsat where the string theory finds a model
 //
 //   node scripts/bench-queries.ts <log>... [--timeout MS] [--limit N] [--json out.json]
+//     [--bv-solver z3|yices|stp|portfolio]   who solves the encoding (default z3)
 import { readFileSync, writeFileSync } from "node:fs";
 import { BvUnsupported, checkBv, encodeBv } from "../packages/core/src/bvenc.ts";
-import { Solver, type SolveResult } from "../packages/core/src/solver.ts";
+import { createBvSolver, Solver, type SmtSolver, type SolveResult, type SolverKind } from "../packages/core/src/solver.ts";
 import { strLit } from "../packages/core/src/sym.ts";
 
 export interface LoggedQuery {
@@ -67,7 +68,7 @@ export interface Comparison {
 export async function compare(
   q: LoggedQuery,
   z3: Solver,
-  bvz3: Solver,
+  bvSolver: SmtSolver,
   timeoutMs: number,
   bvTimeoutMs = timeoutMs,
 ): Promise<Comparison> {
@@ -86,7 +87,7 @@ export async function compare(
   let res: SolveResult | undefined;
   try {
     encodeBv(q.decls, [layer], q.vars);
-    res = (await checkBv(bvz3, q.decls, [layer], q.vars, { timeoutMs: bvTimeoutMs, cores: false }))[0]!;
+    res = (await checkBv(bvSolver, q.decls, [layer], q.vars, { timeoutMs: bvTimeoutMs, cores: false }))[0]!;
     bv = res.status;
   } catch (e) {
     if (e instanceof BvUnsupported) {
@@ -119,16 +120,17 @@ async function main() {
   const timeoutMs = Number(opt("--timeout") ?? 1000);
   const limit = Number(opt("--limit") ?? Infinity);
   const jsonOut = opt("--json");
+  const bvKind = (opt("--bv-solver") ?? "z3") as SolverKind | "portfolio";
   const rows: (Comparison & { i: number; size: number })[] = [];
   const queries = args.flatMap((f) => parseLog(readFileSync(f, "utf8"))).slice(0, limit);
   const z3 = new Solver({ kind: "z3", timeoutMs });
-  const bvz3 = new Solver({ kind: "z3", timeoutMs });
+  const bvSolver = bvKind === "portfolio" ? createBvSolver({ timeoutMs }) : new Solver({ kind: bvKind, timeoutMs });
   const tally = new Map<string, { n: number; stringsMs: number; bvMs: number }>();
   const reasons = new Map<string, number>();
   const problems: string[] = [];
   let i = 0;
   for (const q of queries) {
-    const c = await compare(q, z3, bvz3, timeoutMs);
+    const c = await compare(q, z3, bvSolver, timeoutMs);
     const k = `${c.strings} → ${c.bv}`;
     const e = tally.get(k) ?? { n: 0, stringsMs: 0, bvMs: 0 };
     e.n++;
@@ -144,8 +146,8 @@ async function main() {
     i++;
   }
   z3.close();
-  bvz3.close();
-  console.log(`${queries.length} queries, timeout ${timeoutMs} ms\n`);
+  bvSolver.close();
+  console.log(`${queries.length} queries, timeout ${timeoutMs} ms, bit-vectors on ${bvKind}\n`);
   console.log("strings → bv".padEnd(28), "n".padStart(6), "strings ms".padStart(12), "bv ms".padStart(10));
   for (const [k, e] of [...tally].sort((a, b) => b[1].n - a[1].n)) {
     console.log(k.padEnd(28), String(e.n).padStart(6), e.stringsMs.toFixed(0).padStart(12), e.bvMs.toFixed(0).padStart(10));

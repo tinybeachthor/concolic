@@ -42,7 +42,7 @@ export const metrics = {
     "Frontier items put off for a larger budget, by the budget that gave up (quick, medium).",
     ["target", "budget"],
   ),
-  watchdogRestarts: counter("concolic_solver_watchdog_restarts_total", "Solver processes restarted after ignoring their limit.", ["solver"]),
+  watchdogRestarts: counter("concolic_solver_watchdog_restarts_total", "Solver processes restarted at their wall-clock bound (past their resource limit, or without one).", ["solver"]),
   portfolioWins: counter("concolic_portfolio_wins_total", "Decisive answers per solver in a portfolio race.", ["solver"]),
   findings: counter("concolic_findings_total", "Distinct findings first seen in this process.", ["target", "kind"]),
   v8Replays: counter("concolic_v8_replays_total", "Findings replayed on Node (V8), by verdict.", ["target", "verdict"]),
