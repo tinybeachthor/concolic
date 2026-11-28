@@ -62,7 +62,7 @@ import {
 import { prettyBranch } from "./pretty.ts";
 import { replayOnNode, type ReplayOutcome } from "./replay.ts";
 import { BvUnsupported, checkBv } from "./bvenc.ts";
-import { createSolver, Solver, type ModelValue, type SmtSolver, type SolveResult } from "./solver.ts";
+import { createBvSolver, createSolver, type ModelValue, type SmtSolver, type SolverKind, type SolveResult } from "./solver.ts";
 import { numLit, SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace, type SymVar } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
 
@@ -584,8 +584,8 @@ export class Session {
   #solver: SmtSolver;
   /** one solver per worker (the first is #solver) */
   #solvers: SmtSolver[] = [];
-  /** a Z3 process per worker for bit-vector queries */
-  #bvSolvers = new Map<SmtSolver, Solver>();
+  /** per worker, the solver for bit-vector queries */
+  #bvSolvers = new Map<SmtSolver, SmtSolver>();
   #map: TraceMap;
   #mapDir: string;
   #siteKeys = new Map<string, string>();
@@ -1394,8 +1394,10 @@ export class Session {
           const from = new Map(narrowed.filter((h) => !inLayers.has(h.text)).map((h) => [h.text, [...h.from, ...assumed]]));
           const hinted = [[...layers[0]!, ...from.keys()], ...layers.slice(1)];
           res = await checkBv(this.#bvFor(solver), decls, hinted, names, { timeoutMs: budget });
+          // not every solver reports cores (STP): all it was given is one
+          if (res[0]!.status === "unsat" && this.opts.unsatCores) res[0]!.core ??= hinted[0]!;
           for (const x of res) {
-            x.solver = "z3-bv";
+            x.solver = `${x.solver as SolverKind}-bv`;
             if (x.core) x.core = [...new Set(x.core.flatMap((c) => from.get(c) ?? [c]))];
           }
         } catch (e) {
@@ -1406,7 +1408,7 @@ export class Session {
         if (!res && tier === "tiny") continue;
         // gave up at tiny scope: the small tier decides
         if (res && tier === "tiny" && res[res.length - 1]!.status === "unknown") {
-          this.#noteQuery("unknown", "z3-bv", tier, performance.now() - tq);
+          this.#noteQuery("unknown", res[res.length - 1]!.solver, tier, performance.now() - tq);
           continue;
         }
         // A bit-vector unknown stays unknown: on the logged corpus, the string
@@ -1421,6 +1423,8 @@ export class Session {
       }
       const [f, r] = res;
       this.#noteQuery(f!.status, f!.solver, tier, performance.now() - tq);
+      // not every solver reports cores (STP): all of the layer is one
+      if (f!.status === "unsat" && this.opts.unsatCores) f!.core ??= layer;
       if (f!.status === "sat") this.#cache.set(key, { s: "sat", m: Object.fromEntries(f!.model) });
       else if (f!.status === "unknown") this.#cache.set(key, { s: "unknown", b: budget });
       else if (f!.core?.length) {
@@ -1430,7 +1434,7 @@ export class Session {
         // encoding needs them). Without them it is small: the string theory
         // often proves it unsat for every size at once, sparing the
         // remaining tiers.
-        if (f!.solver === "z3-bv" && (await this.#lift(decls, f!.core.filter((c) => !boundSet.has(c)), solver, budget, scoped))) {
+        if (f!.solver?.endsWith("-bv") && (await this.#lift(decls, f!.core.filter((c) => !boundSet.has(c)), solver, budget, scoped))) {
           return { fresh: "unsat" };
         }
       } else this.#cache.set(key, { s: "unsat" });
@@ -1546,10 +1550,10 @@ export class Session {
     };
   }
 
-  #bvFor(solver: SmtSolver): Solver {
+  #bvFor(solver: SmtSolver): SmtSolver {
     let s = this.#bvSolvers.get(solver);
     if (!s) {
-      s = new Solver({ kind: "z3", timeoutMs: this.opts.solverTimeoutMs, unsatCores: this.opts.unsatCores });
+      s = createBvSolver({ timeoutMs: this.opts.solverTimeoutMs, unsatCores: this.opts.unsatCores });
       this.#bvSolvers.set(solver, s);
     }
     return s;

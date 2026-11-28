@@ -2,7 +2,7 @@
 // each string input's length (and each number input's range), so it is a
 // finite problem: a string becomes a length and one 16-bit code unit per
 // position, and concatenation, indexOf, substr, charAt, regex membership and
-// friends become finite circuits over those (QF_BV, which Z3 bit-blasts).
+// friends become finite circuits over those (QF_BV, which solvers bit-blast).
 // That decides queries the string theories give up on, and answers the
 // common char-level ones several times faster.
 //
@@ -1060,7 +1060,7 @@ export function encodeBv(declarations: string[], layers: string[][], vars: strin
 }
 
 /**
- * Checks a query through its bit-vector encoding on `solver` (Z3); results
+ * Checks a query through its bit-vector encoding on `solver`; results
  * as checkLayers would give them for the original query.
  */
 export async function checkBv(

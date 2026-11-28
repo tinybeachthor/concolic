@@ -6,8 +6,9 @@ snapshots for speed and an MCP server and library API for guided exploration.
 Status: **M5 Node layer and V8 replay**, plus solver speedups and a CI mode (see "Making solving cheap" and "CI"). Parameters typed as numbers, booleans,
 strings, literal unions, unions of primitive types (`boolean | "lax"`), plain
 objects, arrays, discriminated object unions and optionals (`T | undefined`,
-`T | null`, `x?:`) are symbolic. The explorer solves branch conditions with Z3
-(raced against cvc5 when installed), rebuilds structured inputs from the models,
+`T | null`, `x?:`) are symbolic. The explorer solves branch conditions with Z3,
+racing cvc5, Yices2 and STP against it when installed (see "Solvers"),
+rebuilds structured inputs from the models,
 and reports throws, timeouts and crashes. An operator or an agent steers it
 through the library API or the MCP server: mocks for dependencies, assumptions
 on inputs, a focus range, per-branch exploration, triage, path explanations and
@@ -28,7 +29,7 @@ holds for every input (see "Declared refinements").
 | `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
-| `packages/core` | ccrun client, SMT translation, Z3 driver, input paths/models, assumptions, `Session` |
+| `packages/core` | ccrun client, SMT translation, solver drivers, input paths/models, assumptions, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
 | `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, for CI |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles |
@@ -70,14 +71,41 @@ problem, so it is solved as bit-vectors first (see "Making solving cheap").
 
 Each query runs in a fresh solver context (`(reset)`: Z3's string solver slows
 down a lot on state left by earlier queries) with a budget of about 1 s per
-check (`solverTimeoutMs`). The budget is a resource limit (Z3 `rlimit`, cvc5
-`rlimit-per`), so results do not depend on machine load; a wall-clock
-watchdog (10× the budget plus 2 s) restarts a solver that stops counting; in the race, once one solver gives up the others get one more budget of time.
-When `cvc5` is on the PATH, every query goes to both solvers and the first
-decisive answer wins; on string constraints each settles many queries the
-other times out on. Queries using Z3-only syntax (`seq.map` for case mapping,
-`seq.last_indexof`, `bv2int`) go to Z3 alone. `CONCOLIC_SOLVERS=z3` turns the
-race off; `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
+check (`solverTimeoutMs`).
+
+## Solvers
+
+Z3 is required; the others are used when their binary is on the PATH. Each is a
+process reading SMT-LIB on stdin (`packages/core/src/solver.ts`).
+
+| Solver | Binary | Bit-vector queries (the encoded tiers) | Other queries |
+| --- | --- | --- | --- |
+| Z3 | `z3` | yes | all |
+| cvc5 | `cvc5` | no | all but Z3-only syntax (`seq.map` for case mapping, `seq.last_indexof`, `bv2int`) |
+| [Yices2](https://yices.csl.sri.com) | `yices-smt2` | yes, first | booleans, linear integer and real arithmetic, bit-vectors; no strings, and non-linear arithmetic only in builds with MCSAT |
+| [STP](https://stp.github.io) | `stp` | yes | booleans and bit-vectors only |
+
+A query goes to the first solver that covers it; if that has not answered after
+50 ms, the others that cover it start too, and the first decisive answer wins.
+Once one gives up, the others get one more budget of time. Bit-vector queries
+start on Yices (then Z3, STP), the rest on Z3 (then cvc5, Yices, STP): cvc5 is
+there for string constraints, where it and Z3 each settle many queries the other
+times out on, while Yices is several times faster than Z3 on the logged
+bit-vector corpus. A solver that finds it cannot do a query after all (Yices on
+non-linear arithmetic) hands it on at once.
+
+STP reports no unsat cores; its unsat queries count as their own core.
+
+The budget of Z3 and cvc5 is a resource limit (Z3 `rlimit`, cvc5 `rlimit-per`),
+so their results do not depend on machine load; a wall-clock watchdog (10× the
+budget plus 2 s) restarts a solver that stops counting. Yices and STP have no
+per-query limit, so wall-clock time is their budget (3× plus 200 ms). Which
+solver wins a race, and so which model a query gets, can vary between runs.
+
+`CONCOLIC_SOLVERS` picks the solvers and their order, for both kinds of query:
+`z3` turns racing off, `z3,cvc5` leaves out Yices and STP, `z3,yices` starts
+bit-vector queries on Z3. Z3 is added back for a kind of query nothing listed
+covers in full. `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
 
 ## Declared refinements
 
@@ -246,8 +274,8 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   finite problem. A string becomes a length plus one 16-bit code unit per
   position; concatenation, `indexOf`, `substr`, `charAt`, comparison,
   `str.from_int`/`str.to_int` and regex membership (an NFA unrolled over the
-  positions) become circuits Z3 bit-blasts. Integer widths follow the value
-  ranges, so arithmetic never wraps and the encoding is exact within the
+  positions) become circuits the solvers bit-blast. Integer widths follow the
+  value ranges, so arithmetic never wraps and the encoding is exact within the
   bounds. On logged queries the median sat answer drops from 24 ms to 5 ms,
   and most queries the string theories give up on (parsers re-reading what a
   serializer wrote) are decided. The large tier caps strings at 24 units;
@@ -328,9 +356,10 @@ comparison;
 on the examples and jshttp/cookie, and `--compare` prints the difference to
 an earlier run. `scripts/bench-queries.ts` replays logged queries
 (`CONCOLIC_SMT_LOG`) through the string theory and the bit-vector encoding
-and reports time per outcome and any disagreement (a bit-vector model that
-fails the original query, or bit-vector unsat where the string theory finds
-a model); `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
+(`--bv-solver` picks who solves the latter) and reports time per outcome and
+any disagreement (a bit-vector model that fails the original query, or
+bit-vector unsat where the string theory finds a model);
+`packages/core/test/fixtures/queries/corpus.smt2` is such a log.
 
 ## Metrics
 
