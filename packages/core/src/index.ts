@@ -3,6 +3,7 @@ export * from "./sym.ts";
 export * from "./solver.ts";
 export * from "./inputs.ts";
 export * from "./assume.ts";
+export * from "./declared.ts";
 export * from "./pretty.ts";
 export * from "./session.ts";
 export * from "./replay.ts";

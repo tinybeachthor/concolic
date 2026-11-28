@@ -218,11 +218,20 @@ function linear(tr: SmtTranslator, id: number): Linear | undefined {
 
 // ---- domains ---------------------------------------------------------------
 
-/** what the schema says about a variable (see Session #domain) */
+/**
+ * what holds for a variable in every query: its type, and assumptions about it
+ * (see Session #domain)
+ */
 export interface Domain {
   lo?: number;
   hi?: number;
   oneOf?: ModelValue[];
+  /** facts every value satisfies */
+  atoms?: Atom[];
+  /** SMT assertions of the declared type, for the solver */
+  smt?: string[];
+  /** the type says more than lo, hi, oneOf and atoms: values cannot be picked here */
+  opaque?: boolean;
 }
 
 export interface NumRef {
@@ -264,6 +273,15 @@ function numRef(int: boolean, lo = -Infinity, hi = Infinity): NumRef {
 }
 
 export function createRef(kind: number, int: boolean, domain: Domain = {}): Ref {
+  const r = baseRef(kind, int, domain);
+  for (const a of domain.atoms ?? []) {
+    // facts that contradict each other are the solver's to report
+    if (!meet(r, a)) return baseRef(kind, int, domain);
+  }
+  return r;
+}
+
+function baseRef(kind: number, int: boolean, domain: Domain): Ref {
   if (kind === SymKind.BOOL) return { kind: "bool" };
   if (kind === SymKind.STR) {
     const oneOf = domain.oneOf as string[] | undefined;
@@ -891,6 +909,9 @@ export async function refineSolve(
   };
   const int = q.tr.numberSort === "Int";
 
+  /** variables with constraints no check here covers: only the solver picks their values */
+  const unchecked = new Set([...q.vars.values()].flatMap((v) => (v.domain?.opaque ? [v.name] : [])));
+
   // ---- 0. refine
   const precise = new Map<string, Precise[]>();
   const unknown: PathAtom[] = [];
@@ -986,6 +1007,10 @@ export async function refineSolve(
   for (const [name] of precise) {
     if (residual.has(name)) continue;
     const v = q.vars.get(name)!;
+    if (unchecked.has(name)) {
+      residual.add(name);
+      continue;
+    }
     const w = witness(refs.get(name)!, v.concrete, v.bound);
     if (w === undefined) {
       out.witnessFailed++;
@@ -1050,9 +1075,14 @@ export async function refineSolve(
     }
     return true;
   };
+  /** the refinement of a variable no precise atom mentions, if its domain has facts */
+  const domainRef = (name: string): Ref | undefined => {
+    const v = q.vars.get(name);
+    return v?.domain?.atoms ? createRef(v.kind, int, v.domain) : undefined;
+  };
   const fits = (name: string, value: ModelValue | undefined): value is ModelValue => {
     if (value === undefined) return false;
-    const r = refs.get(name);
+    const r = refs.get(name) ?? domainRef(name);
     return !r || satisfies(r, value);
   };
   /** a value for `name` inside its refinement, near `prefer` */
@@ -1066,7 +1096,7 @@ export async function refineSolve(
   const guided = !q.minimizeOnly && open.length > 0;
 
   // ---- 1. guess (assumptions cannot be checked here)
-  if (guided && !q.opaque.size) {
+  if (guided && !q.opaque.size && ![...residual].some((n) => unchecked.has(n))) {
     const names = [...residual];
     const attempt = (from: (name: string) => ModelValue | undefined): Map<string, ModelValue> | undefined => {
       const values = new Map<string, ModelValue>();

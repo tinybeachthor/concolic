@@ -193,9 +193,9 @@ export function presentValue(node: SchemaNode): unknown {
     case "boolean":
       return true;
     case "number":
-      return node.literals?.find((l) => l !== 0) ?? node.literals?.[0] ?? 1;
+      return node.example ?? node.literals?.find((l) => l !== 0) ?? node.literals?.[0] ?? 1;
     case "string":
-      return node.literals?.find((l) => l !== "") ?? node.literals?.[0] ?? "a";
+      return node.example ?? node.literals?.find((l) => l !== "") ?? node.literals?.[0] ?? "a";
     case "alts":
       return presentValue(node.alts[0]!);
     default:
