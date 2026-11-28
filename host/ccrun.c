@@ -7,25 +7,39 @@
  * reports the outcome. Module loading and harness setup are paid once.
  *
  * stdin  (text lines):
- *   run <id> <timeoutMs> <input-json>
+ *   run <id> <timeoutMs> <checkpoints> <input-json>
+ *   resume <id> <stateId> <timeoutMs> <checkpoints> <payload-json>
+ *   drop <stateId>
  *   ping
  *   exit
  * stdout (JSON lines):
  *   {"event":"ready","pid":N,"setupMs":X}
  *   {"event":"fatal","error":"..."}
  *   {"event":"pong"}
+ *   {"event":"checkpoint","state":S,"run":ID,"depth":D}
  *   {"event":"result","id":ID,"ms":X,"exit":{...},"body":{...},"sym":{...}}
  *
- * The child writes its body JSON, a newline, then the symbolic trace JSON
- * (see engine/sym/sym.h) to a pipe; the parent forwards both.
+ * <checkpoints> is "-" or comma-separated trace depths: when the run reaches
+ * that many symbolic branches, it forks a suspended state there (see
+ * engine/sym/sym.h, SymHostHooks). States connect to the zygote's listening
+ * Unix socket (in $TMPDIR) and register with one line. `resume`
+ * sends the state new input values; the state forks a resumed run that
+ * re-concretizes its heap and continues, and relays the result back.
+ * Checkpoint events for a run are printed before its result.
+ *
+ * A run writes its body JSON, a newline, then the symbolic trace JSON to a
+ * pipe; the parent forwards both.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -61,8 +75,12 @@ static void put_json_string(FILE *f, const char *s)
     fputc('"', f);
 }
 
+static char g_sock_path[104];       /* states connect here; sizeof(sun_path) on macOS */
+static pid_t g_zygote_pid;
+
 static void fatal(const char *msg)
 {
+    if (g_sock_path[0] && getpid() == g_zygote_pid) unlink(g_sock_path);
     fputs("{\"event\":\"fatal\",\"error\":", stdout);
     put_json_string(stdout, msg);
     fputs("}\n", stdout);
@@ -239,6 +257,10 @@ static void write_sym(int out_fd)
 
 /* ---- child: execute one run -------------------------------------------- */
 
+static int g_out_fd = -1;           /* where the current run writes its result */
+static int g_listen = -1;           /* zygote: states connect here */
+static char g_run_id[32];
+
 static void write_all(int fd, const char *buf, size_t len)
 {
     while (len > 0) {
@@ -252,15 +274,44 @@ static void write_all(int fd, const char *buf, size_t len)
     }
 }
 
-static void child_run(JSContext *ctx, int out_fd, const char *input,
-                      size_t input_len, long timeout_ms)
+static char *read_all(int fd, size_t *plen)
 {
-    JSRuntime *rt = JS_GetRuntime(ctx);
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    for (;;) {
+        if (len + 4096 > cap) {
+            cap *= 2;
+            buf = realloc(buf, cap);
+        }
+        ssize_t n = read(fd, buf + len, cap - len - 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        len += n;
+    }
+    buf[len] = '\0';
+    *plen = len;
+    return buf;
+}
+
+static void set_deadline(long timeout_ms)
+{
+    g_timed_out = false;
+    g_deadline = 0;
+    alarm(0);
     if (timeout_ms > 0) {
         g_deadline = now_ms() + timeout_ms;
         /* hard backstop in case the interpreter never polls the handler */
         alarm((unsigned)(timeout_ms * 2 / 1000 + 2));
     }
+}
+
+/* Runs the target. A resumed run returns into this function from the
+   checkpoint inside JS_Call and finishes the same way, writing to the
+   g_out_fd it was given. */
+static void child_run(JSContext *ctx, const char *input, size_t input_len, long timeout_ms)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    set_deadline(timeout_ms);
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue cc = JS_GetPropertyStr(ctx, global, "__cc");
@@ -285,8 +336,8 @@ static void child_run(JSContext *ctx, int out_fd, const char *input,
 
     if (g_timed_out) {
         static const char body[] = "{\"status\":\"timeout\"}";
-        write_all(out_fd, body, sizeof(body) - 1);
-        write_sym(out_fd);
+        write_all(g_out_fd, body, sizeof(body) - 1);
+        write_sym(g_out_fd);
         _exit(0);
     }
     if (JS_IsException(st)) {
@@ -298,8 +349,8 @@ static void child_run(JSContext *ctx, int out_fd, const char *input,
         put_json_string(mf, err ? err : "");
         fputs("}}", mf);
         fclose(mf);
-        write_all(out_fd, body, len);
-        write_sym(out_fd);
+        write_all(g_out_fd, body, len);
+        write_sym(g_out_fd);
         _exit(0);
     }
 
@@ -310,23 +361,236 @@ static void child_run(JSContext *ctx, int out_fd, const char *input,
     if (!s) {
         static const char body[] =
             "{\"status\":\"error\",\"error\":{\"name\":\"HostError\",\"message\":\"finish failed\"}}";
-        write_all(out_fd, body, sizeof(body) - 1);
+        write_all(g_out_fd, body, sizeof(body) - 1);
     } else {
-        write_all(out_fd, s, len);
+        write_all(g_out_fd, s, len);
     }
-    write_sym(out_fd);
+    write_sym(g_out_fd);
     _exit(0);
 }
 
-/* ---- parent: fork per run ---------------------------------------------- */
+/* ---- checkpoints: suspended states ---------------------------------------- */
+
+/* in a state: serve resume requests until told to exit. Returns the payload
+   in a resumed run (a fresh fork of the state). */
+static char *state_loop(int sock)
+{
+    FILE *in = fdopen(sock, "r");
+    char *line = NULL;
+    size_t cap = 0;
+    for (;;) {
+        ssize_t n = getline(&line, &cap, in);
+        if (n <= 0) _exit(0); /* zygote gone */
+        if (line[n - 1] == '\n') line[--n] = '\0';
+        if (!strcmp(line, "exit")) _exit(0);
+        if (strncmp(line, "resume ", 7)) continue;
+        char *save = NULL;
+        char *id = strtok_r(line + 7, " ", &save);
+        char *timeout = strtok_r(NULL, " ", &save);
+        char *cp = strtok_r(NULL, " ", &save);
+        char *payload = strtok_r(NULL, "", &save);
+        if (!id || !timeout || !cp || !payload) continue;
+
+        int rp[2];
+        if (pipe(rp) < 0) _exit(1);
+        double t0 = now_ms();
+        pid_t pid = fork();
+        if (pid < 0) _exit(1);
+        if (pid == 0) {
+            /* resumed run */
+            close(rp[0]);
+            close(sock);
+            g_out_fd = rp[1];
+            snprintf(g_run_id, sizeof(g_run_id), "%s", id);
+            sym_cp_set(cp);
+            set_deadline(strtol(timeout, NULL, 10));
+            return strdup(payload);
+        }
+        close(rp[1]);
+        size_t len;
+        char *body = read_all(rp[0], &len);
+        close(rp[0]);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        char hdr[160];
+        int hl = snprintf(hdr, sizeof(hdr), "result %.3f %c %d %zu\n", now_ms() - t0,
+                          WIFSIGNALED(status) ? 's' : 'c',
+                          WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), len);
+        write_all(sock, hdr, hl);
+        write_all(sock, body, len);
+        free(body);
+    }
+}
+
+static char *host_checkpoint(JSContext *ctx, uint32_t depth)
+{
+    int ready[2];
+    if (pipe(ready) < 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(ready[0]);
+        close(ready[1]);
+        return NULL;
+    }
+    if (pid > 0) {
+        /* the original run continues once the state has registered, so the
+           zygote sees the registration before this run's result */
+        char c;
+        close(ready[1]);
+        while (read(ready[0], &c, 1) < 0 && errno == EINTR) {}
+        close(ready[0]);
+        return NULL;
+    }
+    /* the state */
+    close(ready[0]);
+    alarm(0);
+    g_deadline = 0;
+    g_timed_out = false;
+    if (g_out_fd >= 0) close(g_out_fd); /* or the run's reader never sees EOF */
+    g_out_fd = -1;
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, 0);
+        dup2(devnull, 1);
+        close(devnull);
+    }
+    /* Register by connecting to the zygote (no descriptor passing: macOS's
+       in-flight socket GC can flush passed sockets under load). The line is
+       buffered in the socket before the run continues, so the zygote reads
+       it when it drains registrations after the run. */
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_sock_path);
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    char msg[128];
+    int ml = snprintf(msg, sizeof(msg), "state %s %u %d\n", g_run_id, depth, (int)getpid());
+    bool ok = sock >= 0 && connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+              write(sock, msg, ml) == ml;
+    write_all(ready[1], "k", 1);
+    close(ready[1]);
+    if (!ok) _exit(1);
+    return state_loop(sock);
+}
+
+static void host_resume_failed(JSContext *ctx, const char *why)
+{
+    char *body = NULL;
+    size_t len = 0;
+    FILE *mf = open_memstream(&body, &len);
+    fputs("{\"status\":\"error\",\"error\":{\"name\":\"ResumeError\",\"message\":", mf);
+    put_json_string(mf, why);
+    fputs("}}", mf);
+    fclose(mf);
+    write_all(g_out_fd, body, len);
+    write_sym(g_out_fd);
+    _exit(0);
+}
+
+/* ---- zygote: states table ------------------------------------------------- */
+
+typedef struct State {
+    int id;
+    int fd;
+} State;
+
+static State *g_states;
+static int g_n_states, g_cap_states, g_next_state = 1;
+
+static State *find_state(int id)
+{
+    for (int i = 0; i < g_n_states; i++)
+        if (g_states[i].id == id) return &g_states[i];
+    return NULL;
+}
+
+static void remove_state(int id)
+{
+    for (int i = 0; i < g_n_states; i++) {
+        if (g_states[i].id == id) {
+            close(g_states[i].fd);
+            g_states[i] = g_states[--g_n_states];
+            return;
+        }
+    }
+}
+
+/* a forked child must not hold the zygote's ends of state sockets */
+static void close_inherited(void)
+{
+    for (int i = 0; i < g_n_states; i++) close(g_states[i].fd);
+    close(g_listen);
+}
+
+static int read_line_fd(int fd, char *buf, size_t cap);
+
+/* accepts connections from new states and prints checkpoint events */
+static void drain_registrations(void)
+{
+    for (;;) {
+        int fd = accept(g_listen, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            return; /* EAGAIN: none pending */
+        }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+        char buf[128];
+        char run[32];
+        unsigned depth;
+        int pid;
+        if (read_line_fd(fd, buf, sizeof(buf)) < 0 || sscanf(buf, "state %31s %u %d", run, &depth, &pid) != 3) {
+            close(fd);
+            continue;
+        }
+        if (g_n_states == g_cap_states) {
+            g_cap_states = g_cap_states ? g_cap_states * 2 : 16;
+            g_states = realloc(g_states, g_cap_states * sizeof(State));
+        }
+        State *st = &g_states[g_n_states++];
+        st->id = g_next_state++;
+        st->fd = fd;
+        printf("{\"event\":\"checkpoint\",\"state\":%d,\"run\":%s,\"depth\":%u}\n", st->id, run, depth);
+    }
+}
+
+/* ---- zygote: commands ----------------------------------------------------- */
+
+static void print_result(const char *id, double ms, bool signaled, int code, const char *body,
+                         size_t len, int resumed)
+{
+    printf("{\"event\":\"result\",\"id\":%s,\"ms\":%.3f,", id, ms);
+    if (resumed) printf("\"resumed\":%d,", resumed);
+    printf("\"exit\":");
+    if (signaled)
+        printf("{\"signal\":%d}", code);
+    else
+        printf("{\"code\":%d}", code);
+    const char *nl = memchr(body, '\n', len);
+    size_t body_len = nl ? (size_t)(nl - body) : len;
+    fputs(",\"body\":", stdout);
+    if (body_len > 0) {
+        fwrite(body, 1, body_len, stdout);
+    } else if (signaled && code == SIGALRM) {
+        fputs("{\"status\":\"timeout\"}", stdout);
+    } else {
+        fputs("{\"status\":\"crash\"}", stdout);
+    }
+    fputs(",\"sym\":", stdout);
+    if (nl && len - body_len > 1)
+        fwrite(nl + 1, 1, len - body_len - 1, stdout);
+    else
+        fputs("null", stdout);
+    fputs("}\n", stdout);
+    fflush(stdout);
+}
 
 static void serve_run(JSContext *ctx, char *args)
 {
     char *id = strtok(args, " ");
     char *timeout = strtok(NULL, " ");
+    char *cp = strtok(NULL, " ");
     char *input = strtok(NULL, ""); /* rest of line */
-    if (!id || !timeout || !input) {
+    if (!id || !timeout || !cp || !input) {
         fputs("{\"event\":\"error\",\"error\":\"malformed run command\"}\n", stdout);
+        fflush(stdout);
         return;
     }
     long timeout_ms = strtol(timeout, NULL, 10);
@@ -339,54 +603,99 @@ static void serve_run(JSContext *ctx, char *args)
     if (pid < 0) fatal("fork failed");
     if (pid == 0) {
         close(fds[0]);
-        child_run(ctx, fds[1], input, strlen(input), timeout_ms);
+        close_inherited();
+        g_out_fd = fds[1];
+        snprintf(g_run_id, sizeof(g_run_id), "%s", id);
+        sym_cp_set(cp);
+        child_run(ctx, input, strlen(input), timeout_ms);
         _exit(0); /* not reached */
     }
     close(fds[1]);
-
-    /* read the child's result body */
-    size_t cap = 4096, len = 0;
-    char *body = malloc(cap);
-    for (;;) {
-        if (len + 4096 > cap) {
-            cap *= 2;
-            body = realloc(body, cap);
-        }
-        ssize_t n = read(fds[0], body + len, cap - len - 1);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        len += n;
-    }
-    body[len] = '\0';
+    size_t len;
+    char *body = read_all(fds[0], &len);
     close(fds[0]);
-
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     double ms = now_ms() - t0;
-
-    printf("{\"event\":\"result\",\"id\":%s,\"ms\":%.3f,\"exit\":", id, ms);
-    if (WIFSIGNALED(status))
-        printf("{\"signal\":%d}", WTERMSIG(status));
-    else
-        printf("{\"code\":%d}", WEXITSTATUS(status));
-    char *nl = memchr(body, '\n', len);
-    size_t body_len = nl ? (size_t)(nl - body) : len;
-    fputs(",\"body\":", stdout);
-    if (body_len > 0) {
-        fwrite(body, 1, body_len, stdout);
-    } else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) {
-        fputs("{\"status\":\"timeout\"}", stdout);
-    } else {
-        fputs("{\"status\":\"crash\"}", stdout);
-    }
-    fputs(",\"sym\":", stdout);
-    if (nl && len - body_len > 1)
-        fwrite(nl + 1, 1, len - body_len - 1, stdout);
-    else
-        fputs("null", stdout);
-    fputs("}\n", stdout);
-    fflush(stdout);
+    drain_registrations();
+    print_result(id, ms, WIFSIGNALED(status), WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
+                 body, len, 0);
     free(body);
+}
+
+static int read_line_fd(int fd, char *buf, size_t cap)
+{
+    size_t n = 0;
+    while (n + 1 < cap) {
+        ssize_t r = read(fd, buf + n, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        if (buf[n] == '\n') break;
+        n++;
+    }
+    buf[n] = '\0';
+    return (int)n;
+}
+
+static void serve_resume(char *args)
+{
+    char *id = strtok(args, " ");
+    char *state = strtok(NULL, " ");
+    char *timeout = strtok(NULL, " ");
+    char *cp = strtok(NULL, " ");
+    char *payload = strtok(NULL, "");
+    static const char gone[] = "{\"status\":\"error\",\"error\":{\"name\":\"ResumeError\",\"message\":\"state gone\"}}";
+    if (!id || !state || !timeout || !cp || !payload) {
+        fputs("{\"event\":\"error\",\"error\":\"malformed resume command\"}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+    int sid = atoi(state);
+    State *st = find_state(sid);
+    if (!st) {
+        print_result(id, 0, false, 0, gone, sizeof(gone) - 1, sid);
+        return;
+    }
+    char *cmd = NULL;
+    int cl = asprintf(&cmd, "resume %s %s %s %s\n", id, timeout, cp, payload);
+    double t0 = now_ms();
+    bool ok = cl > 0 && write(st->fd, cmd, cl) == cl;
+    free(cmd);
+    char hdr[160];
+    double ms;
+    char kind;
+    int code;
+    size_t len;
+    if (!ok || read_line_fd(st->fd, hdr, sizeof(hdr)) < 0 ||
+        sscanf(hdr, "result %lf %c %d %zu", &ms, &kind, &code, &len) != 4) {
+        remove_state(sid);
+        drain_registrations();
+        print_result(id, now_ms() - t0, false, 0, gone, sizeof(gone) - 1, sid);
+        return;
+    }
+    char *body = malloc(len + 1);
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(st->fd, body + got, len - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += r;
+    }
+    body[got] = '\0';
+    drain_registrations();
+    print_result(id, now_ms() - t0, kind == 's', code, body, got, sid);
+    free(body);
+}
+
+static void serve_drop(char *args)
+{
+    int sid = atoi(args);
+    State *st = find_state(sid);
+    if (st) {
+        static const char bye[] = "exit\n";
+        if (write(st->fd, bye, sizeof(bye) - 1) < 0) {}
+        remove_state(sid);
+    }
 }
 
 /* ---- main --------------------------------------------------------------- */
@@ -435,12 +744,29 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     double t0 = now_ms();
 
+    /* listening socket for state registration */
+    g_zygote_pid = getpid();
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    snprintf(g_sock_path, sizeof(g_sock_path), "%s%sccrun-%d.sock", tmp,
+             tmp[strlen(tmp) - 1] == '/' ? "" : "/", (int)getpid());
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    if (strlen(g_sock_path) >= sizeof(addr.sun_path)) fatal("socket path too long; set TMPDIR");
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_sock_path);
+    unlink(g_sock_path);
+    g_listen = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (g_listen < 0 || bind(g_listen, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(g_listen, 256) < 0)
+        fatal("cannot listen for states");
+    fcntl(g_listen, F_SETFL, fcntl(g_listen, F_GETFL) | O_NONBLOCK);
+
     JSRuntime *rt = JS_NewRuntime();
     JS_SetMemoryLimit(rt, mem_mb * 1024 * 1024);
     JS_SetMaxStackSize(rt, 8 * 1024 * 1024);
     JS_SetInterruptHandler(rt, interrupt_handler, NULL);
     JSContext *ctx = JS_NewContext(rt);
     if (!ctx) fatal("cannot create context");
+    SymHostHooks hooks = { .checkpoint = host_checkpoint, .resume_failed = host_resume_failed };
+    JS_SymSetHostHooks(&hooks);
 
     eval_or_die(ctx, (const char *)prelude_js, prelude_js_len, "<prelude>");
     install_natives(ctx);
@@ -474,6 +800,10 @@ int main(int argc, char **argv)
         if (line[n - 1] == '\n') line[--n] = '\0';
         if (!strncmp(line, "run ", 4)) {
             serve_run(ctx, line + 4);
+        } else if (!strncmp(line, "resume ", 7)) {
+            serve_resume(line + 7);
+        } else if (!strncmp(line, "drop ", 5)) {
+            serve_drop(line + 5);
         } else if (!strcmp(line, "ping")) {
             fputs("{\"event\":\"pong\"}\n", stdout);
             fflush(stdout);
@@ -484,6 +814,14 @@ int main(int argc, char **argv)
             fflush(stdout);
         }
     }
+    /* states exit when told to, or on EOF when the zygote goes away */
+    while (g_n_states > 0) {
+        static const char bye[] = "exit\n";
+        if (write(g_states[0].fd, bye, sizeof(bye) - 1) < 0) {}
+        remove_state(g_states[0].id);
+    }
+    close(g_listen);
+    unlink(g_sock_path);
     free(line);
     return 0;
 }

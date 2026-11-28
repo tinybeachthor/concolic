@@ -30,6 +30,7 @@ typedef struct SymVarInfo {
     int32_t str;   /* string table index of a string var's value, or -1 */
     uint32_t node;
     uint32_t presence; /* node of the linked "present" variable, or 0 */
+    uint32_t at;       /* trace length when created */
 } SymVarInfo;
 
 typedef struct SymString {
@@ -57,6 +58,14 @@ static SymEvent events[MAX_EVENTS];
 static uint32_t n_events;
 static SymString *strs;
 static uint32_t n_strs, cap_strs;
+typedef struct SymPin {
+    uint32_t at;   /* trace length when recorded */
+    uint32_t node;
+} SymPin;
+static SymPin *pins;
+static uint32_t n_pins, cap_pins;
+static uint32_t *cps;   /* requested checkpoint depths, ascending */
+static uint32_t n_cps, cp_next;
 static bool truncated;
 
 static uint32_t push_node(SymOp op, SymKind kind, uint32_t a, uint32_t b, double c)
@@ -138,6 +147,7 @@ uint32_t sym_var(const char *name, SymKind kind, double concrete)
     v->concrete = concrete;
     v->str = -1;
     v->presence = 0;
+    v->at = n_trace;
     v->node = id;
     sym_active = true;
     return id;
@@ -222,6 +232,90 @@ void sym_event(const char *kind, const char *detail, int line, int col)
     ev->count = 1;
 }
 
+void sym_pin(uint32_t node)
+{
+    if (!node) return;
+    if (n_pins >= cap_pins) {
+        uint32_t nc = cap_pins ? cap_pins * 2 : 64;
+        SymPin *np = realloc(pins, nc * sizeof(SymPin));
+        if (!np) {
+            truncated = true;
+            return;
+        }
+        pins = np;
+        cap_pins = nc;
+    }
+    pins[n_pins].at = n_trace;
+    pins[n_pins].node = node;
+    n_pins++;
+}
+
+uint32_t sym_trace_len(void) { return n_trace; }
+uint32_t sym_node_count(void) { return n_nodes; }
+
+void sym_node_info(uint32_t id, int *op, int *kind, uint32_t *a, uint32_t *b, double *c)
+{
+    SymNode *n = &nodes[id];
+    *op = n->op;
+    *kind = n->kind;
+    *a = n->a;
+    *b = n->b;
+    *c = n->c;
+}
+
+const char *sym_str_get(uint32_t idx, size_t *len)
+{
+    if (idx >= n_strs) return NULL;
+    *len = strs[idx].len;
+    return strs[idx].s;
+}
+
+uint32_t sym_var_count(void) { return n_vars; }
+const char *sym_var_name(uint32_t i) { return vars[i].name; }
+int sym_var_kind(uint32_t i) { return vars[i].kind; }
+
+int sym_var_concrete(uint32_t i, double *d, const char **s, size_t *len)
+{
+    if (vars[i].str >= 0) {
+        *s = strs[vars[i].str].s;
+        *len = strs[vars[i].str].len;
+        return 1;
+    }
+    *d = vars[i].concrete;
+    return 0;
+}
+
+void sym_cp_set(const char *spec)
+{
+    free(cps);
+    cps = NULL;
+    n_cps = cp_next = 0;
+    if (!spec || !strcmp(spec, "-")) return;
+    uint32_t cap = 8;
+    cps = malloc(cap * sizeof(uint32_t));
+    for (const char *p = spec; *p;) {
+        char *end;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end == p) break;
+        if (n_cps == cap) {
+            cap *= 2;
+            cps = realloc(cps, cap * sizeof(uint32_t));
+        }
+        cps[n_cps++] = (uint32_t)v;
+        p = *end == ',' ? end + 1 : end;
+    }
+}
+
+bool sym_cp_take(void)
+{
+    while (cp_next < n_cps && cps[cp_next] < n_trace) cp_next++;
+    if (cp_next < n_cps && cps[cp_next] == n_trace) {
+        cp_next++;
+        return true;
+    }
+    return false;
+}
+
 /* ---- JSON output -------------------------------------------------------- */
 
 static void put_str(FILE *f, const char *s)
@@ -272,7 +366,7 @@ void sym_dump_json(FILE *f)
         if (i) fputc(',', f);
         fputs("{\"name\":", f);
         put_str(f, vars[i].name);
-        fprintf(f, ",\"kind\":%d,\"node\":%u,\"concrete\":", vars[i].kind, vars[i].node);
+        fprintf(f, ",\"kind\":%d,\"node\":%u,\"at\":%u,\"concrete\":", vars[i].kind, vars[i].node, vars[i].at);
         if (vars[i].str >= 0)
             put_strn(f, strs[vars[i].str].s, strs[vars[i].str].len);
         else
@@ -298,6 +392,9 @@ void sym_dump_json(FILE *f)
         SymBranch *t = &trace[i];
         fprintf(f, "%s[%d,%d,%u,%u,%d]", i ? "," : "", t->line, t->col, t->pc, t->e, t->taken);
     }
+    fputs("],\"pins\":[", f);
+    for (uint32_t i = 0; i < n_pins; i++)
+        fprintf(f, "%s[%u,%u]", i ? "," : "", pins[i].at, pins[i].node);
     fputs("],\"events\":[", f);
     for (uint32_t i = 0; i < n_events; i++) {
         SymEvent *ev = &events[i];

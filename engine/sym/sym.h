@@ -56,6 +56,9 @@ typedef enum SymOp {
     S_STRTOINT, /* Number(a) / parseInt(a) for digit strings */
     S_FLOOR, S_CEIL, S_TRUNC, S_ABS,
     S_MIN, S_MAX,
+    /* M4 */
+    S_STRIDX,   /* a[b] on a string (undefined when out of range) */
+    S_ISDIGITS, /* a is a non-empty string of ASCII digits (resume guard) */
     S_OP_COUNT
 } SymOp;
 
@@ -65,6 +68,7 @@ extern bool sym_active;
 extern bool sym_keep_ret;
 
 uint32_t sym_var(const char *name, SymKind kind, double concrete);
+/* vars carry the trace length at creation ("at") for resume pins */
 uint32_t sym_var_str(const char *name, const char *s, size_t len);
 uint32_t sym_num(double v);
 uint32_t sym_str(const char *s, size_t len);
@@ -80,6 +84,40 @@ uint32_t sym_presence(uint32_t id);
 void sym_branch(int line, int col, uint32_t pc, uint32_t e, int taken);
 /* informational: symbolic data was lost or not modeled at line:col */
 void sym_event(const char *kind, const char *detail, int line, int col);
+
+/* Pins: boolean nodes that held when symbolic data was concretized (the
+   value stayed the same afterwards). A resumed run is only sound for
+   inputs that satisfy every pin recorded before its checkpoint. */
+void sym_pin(uint32_t bool_node);
+
+/* ---- accessors for the resume evaluator ---- */
+uint32_t sym_trace_len(void);
+uint32_t sym_node_count(void);
+void sym_node_info(uint32_t id, int *op, int *kind, uint32_t *a, uint32_t *b, double *c);
+const char *sym_str_get(uint32_t idx, size_t *len);
+uint32_t sym_var_count(void);
+const char *sym_var_name(uint32_t i);
+int sym_var_kind(uint32_t i);
+/* concrete value at creation: number/bool in *d, or string (returns 1) */
+int sym_var_concrete(uint32_t i, double *d, const char **s, size_t *len);
+
+/* ---- checkpoints ---- */
+/* comma-separated trace depths at which to checkpoint ("-" for none) */
+void sym_cp_set(const char *spec);
+/* true if the next symbolic branch (trace index sym_trace_len()) is a
+   requested checkpoint; consumes the request */
+bool sym_cp_take(void);
+
+struct JSContext;
+typedef struct SymHostHooks {
+    /* Fork a suspended state at trace depth `depth`. Returns NULL in the
+       original process (which continues its run), or a malloc'd resume
+       payload (JSON) in a resumed run forked from the state. */
+    char *(*checkpoint)(struct JSContext *ctx, uint32_t depth);
+    /* the resumed run could not be set up: report and exit */
+    void (*resume_failed)(struct JSContext *ctx, const char *why);
+} SymHostHooks;
+void JS_SymSetHostHooks(const SymHostHooks *hooks);
 
 /* {"vars":[..],"nodes":[..],"strs":[..],"trace":[..],"events":[..],
     "truncated":b} */

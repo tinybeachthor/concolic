@@ -300,3 +300,24 @@ export function displayName(schema: TargetSchema, name: string): string {
   const param = schema.params[p.root.index];
   return param ? name.replace(/^arg\d+/, param.name) : name;
 }
+
+/**
+ * The value variable `name` has in `input` (what the harness would give it),
+ * or undefined if the input has no such slot.
+ */
+export function valueOfVar(input: RunInput, schema: TargetSchema, name: string): ModelValue | undefined {
+  const r = nodeForVar(schema, name);
+  if (!r) return undefined;
+  const probe = structuredClone(input);
+  const loc = locate(probe, schema, r.path, r.path.steps, false);
+  if (!loc) return undefined;
+  const v = loc.holder[loc.key];
+  if (r.path.role === "present") return !isAbsent(v);
+  if (r.path.role === "length") return Array.isArray(v) ? v.length : 0;
+  return typeof v === "number" || typeof v === "string" || typeof v === "boolean" ? v : undefined;
+}
+
+/** Variables that shape the input (array lengths, presence, union tags). */
+export function isStructuralVar(schema: TargetSchema, name: string): boolean {
+  return applyOrder(schema, name) === 0;
+}

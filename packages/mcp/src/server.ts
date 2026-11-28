@@ -93,6 +93,16 @@ function reportView(rep: ExploreReport, s: Session): Json {
       ? { focus: { ...rep.focus, focus: { ...rep.focus.focus, file: rel(rep.focus.focus.file) } } }
       : {}),
     unmodeled: s.unmodeled().map((e) => `${e.kind} ${e.detail} at ${loc(e.source) ?? "?"} (x${e.count})`),
+    ...(rep.resume
+      ? {
+          resume: {
+            active: rep.resume.active,
+            resumed: rep.resume.resumed,
+            mean_ms: { fresh: +rep.resume.freshMs.toFixed(2), resumed: +rep.resume.resumedMs.toFixed(2) },
+            live_states: rep.resume.liveStates,
+          },
+        }
+      : {}),
   };
 }
 
@@ -108,7 +118,7 @@ export interface ServerOptions {
 }
 
 export function createServer(opts: ServerOptions = {}): { server: McpServer; close: () => Promise<void> } {
-  const server = new McpServer({ name: "concolic", version: "0.3.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "concolic", version: "0.4.0" }, { instructions: INSTRUCTIONS });
   let session: Session | undefined;
 
   const need = (): Session => {
@@ -139,6 +149,10 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         number_sort: z.enum(["Int", "Real"]).optional().describe("model numbers as integers (default) or reals"),
         max_array_length: z.number().int().positive().optional(),
         run_timeout_ms: z.number().int().positive().optional(),
+        resume: z
+          .enum(["auto", "on", "off"])
+          .optional()
+          .describe("resume solved inputs from suspended states instead of re-running (default auto: on while it is faster)"),
       },
     },
     handle(async (a) => {
@@ -152,6 +166,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         numberSort: a.number_sort,
         maxArrayLength: a.max_array_length,
         runTimeoutMs: a.run_timeout_ms,
+        resume: a.resume === "on" ? true : a.resume === "off" ? false : "auto",
       });
       const s = session;
       return {

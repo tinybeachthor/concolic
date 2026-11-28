@@ -143,39 +143,59 @@ export class Solver {
    * trip ending in an echo marker, so error output cannot desynchronize
    * later calls. Solver errors reject the promise.
    */
-  check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult> {
-    const run = async (): Promise<SolveResult> => {
+  async check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult> {
+    return (await this.checkLayers(declarations, [assertions], vars))[0]!;
+  }
+
+  /**
+   * Incremental check in one round trip: each layer's assertions are added
+   * on top of the previous ones and checked, so later layers reuse what Z3
+   * learned for earlier ones. Returns one result per layer.
+   */
+  checkLayers(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]> {
+    const run = async (): Promise<SolveResult[]> => {
       const t0 = performance.now();
       const marker = `@@done${++this.#seq}`;
-      const cmds = ["(push 1)", ...declarations, ...assertions.map((a) => `(assert ${a})`), "(check-sat)"];
-      if (vars.length) cmds.push(`(get-value (${vars.join(" ")}))`);
-      cmds.push("(pop 1)", `(echo "${marker}")`);
+      const cmds = ["(push 1)", ...declarations];
+      for (const layer of layers) {
+        cmds.push("(push 1)", ...layer.map((a) => `(assert ${a})`), "(check-sat)");
+        if (vars.length) cmds.push(`(get-value (${vars.join(" ")}))`);
+      }
+      for (let i = 0; i <= layers.length; i++) cmds.push("(pop 1)");
+      cmds.push(`(echo "${marker}")`);
       this.#send(cmds.join("\n"));
       const out = parseSExprs(await this.#readUntil(marker));
 
-      let status: SatResult | undefined;
+      const results: SolveResult[] = [];
+      let cur: SolveResult | undefined;
       const errors: string[] = [];
-      const model = new Map<string, ModelValue>();
       for (const e of out) {
         if (typeof e === "string") {
-          if (!status && (e === "sat" || e === "unsat" || e === "unknown")) status = e;
+          if (e === "sat" || e === "unsat" || e === "unknown") {
+            cur = { status: e, model: new Map(), ms: 0 };
+            results.push(cur);
+          }
           continue;
         }
         if (e[0] === "error") {
-          errors.push(String(e[1] ?? ""));
+          const msg = String(e[1] ?? "");
+          // get-value after unsat/unknown always errors; only other errors matter
+          if (!(cur && cur.status !== "sat" && /model is not available/.test(msg))) errors.push(msg);
           continue;
         }
-        if (status === "sat") {
+        if (cur?.status === "sat") {
           for (const pair of e) {
             if (!Array.isArray(pair) || pair.length !== 2) continue;
-            model.set(String(pair[0]), evalValue(pair[1]!));
+            cur.model.set(String(pair[0]), evalValue(pair[1]!));
           }
         }
       }
-      // get-value after unsat/unknown always errors; only other errors matter
-      const real = status === "sat" || !status ? errors : errors.filter((m) => !/model is not available/.test(m));
-      if (!status || real.length) throw new Error(`z3: ${real.join("; ") || "no check-sat result"}`);
-      return { status, model, ms: performance.now() - t0 };
+      if (errors.length || results.length !== layers.length) {
+        throw new Error(`z3: ${errors.join("; ") || "missing check-sat results"}`);
+      }
+      const ms = performance.now() - t0;
+      for (const r of results) r.ms = ms;
+      return results;
     };
     const p = this.#queue.then(run, run);
     this.#queue = p.catch(() => undefined);

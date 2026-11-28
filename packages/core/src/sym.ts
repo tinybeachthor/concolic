@@ -13,6 +13,7 @@ export const SymOp = {
   INDEXOF: 34, INCLUDES: 35, STARTS: 36, ENDS: 37, SLICE: 38, SUBSTRING: 39,
   TOSTR: 40, STRTOINT: 41,
   FLOOR: 42, CEIL: 43, TRUNC: 44, ABS: 45, MIN: 46, MAX: 47,
+  STRIDX: 48, ISDIGITS: 49,
 } as const;
 export type SymOp = (typeof SymOp)[keyof typeof SymOp];
 
@@ -32,6 +33,8 @@ export interface SymVar {
   node: number;
   /** a string for string variables */
   concrete: SymNumber | string;
+  /** trace length when the variable was created */
+  at?: number;
 }
 
 /** [op, kind, a, b, c] */
@@ -54,6 +57,8 @@ export interface SymTrace {
   /** string table for STR constants */
   strs: string[];
   trace: SymBranch[];
+  /** [trace length when recorded, boolean node]: concretizations to keep */
+  pins?: [number, number][];
   events: SymEvent[];
   truncated: boolean;
 }
@@ -435,7 +440,10 @@ export class SmtTranslator {
         if (this.numberSort === "BV") throw new Unsupported("string length in bit-vector mode");
         return { s: `(str.len ${this.#str(this.term(a))})`, sort: "Int" };
       case SymOp.STRAT:
+      case SymOp.STRIDX:
         return { s: `(str.at ${this.#str(this.term(a))} ${this.#int(this.term(b))})`, sort: "String" };
+      case SymOp.ISDIGITS:
+        return { s: `(str.in_re ${this.#str(this.term(a))} (re.+ (re.range "0" "9")))`, sort: "Bool" };
       case SymOp.AT: {
         const str = this.#str(this.term(a));
         const i = this.#int(this.term(b));

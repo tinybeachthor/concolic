@@ -3,15 +3,16 @@
 Concolic testing for TypeScript on a patched QuickJS-ng engine, with fork-based
 snapshots for speed and an MCP server and library API for guided exploration.
 
-Status: **M3 steering and MCP**. Parameters typed as numbers, booleans,
+Status: **M4 fork and resume**. Parameters typed as numbers, booleans,
 strings, literal unions, plain objects, arrays, discriminated object unions and
 optionals (`T | undefined`, `T | null`, `x?:`) are symbolic. The explorer
 solves branch conditions with Z3, rebuilds structured inputs from the models,
 and reports throws, timeouts and crashes. An operator or an agent steers it
 through the library API or the MCP server: mocks for dependencies, assumptions
 on inputs, a focus range, per-branch exploration, triage, path explanations and
-vitest export. Types with methods (`Map`, `Date`, class instances) and other
-unions stay concrete.
+vitest export. Solved inputs can resume from suspended processes left at
+symbolic branches instead of re-running from the start. Types with methods
+(`Map`, `Date`, class instances) and other unions stay concrete.
 
 ## Layout
 
@@ -53,6 +54,36 @@ string theory with one SMT character per UTF-16 code unit. Each query is tried
 first with small values (numbers within ±10,000, short printable strings), then
 with wide ones.
 
+## Fork and resume
+
+A run can leave suspended copies of itself ("states") at symbolic branches:
+the process forks there and the copy waits. To explore a branch side whose
+path passes a state, the controller solves for an input, sends the state the
+new values of the variables that existed at that point, and the state forks
+a resumed run. Before continuing, the resumed run recomputes every live value
+that carries a symbolic shadow (frames, objects, arrays, closures, promise
+results, suspended async frames, pending jobs) from its expression, using the
+same engine operations, then takes the new branch side.
+
+Values that lost their shadow (unmodeled calls, symbolic keys, ...) are
+recorded as pins; a resume is only planned when the input also satisfies the
+state's pins and keeps its structure (array lengths, optional values, union
+variants). That is checked in the same solver call as the plain query, one
+layer deeper; otherwise the input runs from the start. Checkpoints are
+refused inside native callbacks (e.g. `Array.prototype.map`).
+
+`resume: "auto"` (default) samples fresh and resumed run times and stops
+resuming when it is not faster. `verifyResumes` re-runs a fraction of resumed
+inputs from the start and compares the traces (tests use 1.0).
+
+```bash
+node scripts/bench-resume.ts
+```
+
+On `examples/deep.ts` (expensive work before and between branches) exploration
+takes about a third of the time; on targets with cheap prefixes auto mode
+turns resuming off after a few samples.
+
 ## Steering loop
 
 Explore, read the report (new findings, coverage, unmodeled operations), steer,
@@ -91,7 +122,7 @@ The repo's `.mcp.json` registers it as `concolic` for Claude Code. Tools:
 the server's working directory. Exported tests run with:
 
 ```bash
-npx vitest run --dir .concolic/tests
+npx vitest run --root .concolic/tests
 ```
 
 ## Build and test
@@ -118,6 +149,10 @@ npm run bench
 
 ## ccrun protocol
 
-stdin text lines: `run <id> <timeoutMs> <input-json>`, `ping`, `exit`.
-stdout JSON lines: `ready`, `fatal`, `pong`, and
-`{"event":"result","id":…,"ms":…,"exit":{…},"body":{"status":"return|throw|timeout|hang|crash|error",…}}`.
+stdin text lines: `run <id> <timeoutMs> <checkpoints> <input-json>`,
+`resume <id> <state> <timeoutMs> <checkpoints> <payload-json>`, `drop <state>`,
+`ping`, `exit` (`<checkpoints>` is `-` or comma-separated branch depths).
+stdout JSON lines: `ready`, `fatal`, `pong`,
+`{"event":"checkpoint","state":…,"run":…,"depth":…}` (before the run's result) and
+`{"event":"result","id":…,"ms":…,"exit":{…},"body":{"status":"return|throw|timeout|hang|crash|error",…},"sym":{…}}`.
+States register by connecting to the zygote's Unix socket in `$TMPDIR`.

@@ -57,7 +57,11 @@ export function prettyExpr(trace: SymTrace, id: number, schema: TargetSchema): s
       case SymOp.STRLEN:
         return `${p(a)}.length`;
       case SymOp.STRAT:
+        return `${p(a)}.charAt(${p(b, true)})`;
+      case SymOp.STRIDX:
         return `${p(a)}[${p(b, true)}]`;
+      case SymOp.ISDIGITS:
+        return `/^\\d+$/.test(${p(a, true)})`;
       case SymOp.AT:
         return `${p(a)}.at(${p(b, true)})`;
       case SymOp.CHARCODE:

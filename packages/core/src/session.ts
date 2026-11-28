@@ -26,11 +26,11 @@ import {
   type TargetSchema,
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
-import { applyModel, nodeForVar, type RunInput } from "./inputs.ts";
+import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
 import { prettyBranch } from "./pretty.ts";
 import { Solver, type ModelValue } from "./solver.ts";
 import { SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace } from "./sym.ts";
-import { ZygotePool, type RunResult, type RunStatus } from "./zygote.ts";
+import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
 
 export type Strategy = "coverage" | "directed" | "dfs" | "bfs";
 
@@ -52,6 +52,47 @@ export interface SessionOptions {
   /** branches deeper than this in a trace are not flipped */
   maxDepth?: number;
   poolSize?: number;
+  /**
+   * Leave suspended states at symbolic branches and resume solved inputs
+   * from the nearest one instead of re-running from the start. "auto"
+   * (default) stops doing so once resumed runs are not faster than fresh ones.
+   */
+  resume?: boolean | "auto";
+  /** symbolic branches between checkpoints of one run */
+  checkpointInterval?: number;
+  checkpointsPerRun?: number;
+  /** live suspended states kept; least recently used are dropped */
+  maxStates?: number;
+  /** fraction of resumed runs re-run from the start and compared (0..1) */
+  verifyResumes?: number;
+}
+
+export interface ResumeStats {
+  /** false once auto mode found resuming not worth it */
+  active: boolean;
+  /** mean run time of fresh and resumed runs (ms) */
+  freshMs: number;
+  resumedMs: number;
+  checkpoints: number;
+  liveStates: number;
+  resumed: number;
+  /** resume query unsat with pins: re-run from the start instead */
+  fallbacks: number;
+  /** state gone or re-concretization failed */
+  errors: number;
+  verified: number;
+  /** resumed run differed from a re-run of the same input */
+  mismatches: number;
+}
+
+interface StateRef {
+  id: number;
+  zygote: Zygote;
+  /** run that left the state */
+  run: number;
+  depth: number;
+  node: TreeNode;
+  lastUsed: number;
 }
 
 export interface SourceLoc {
@@ -68,6 +109,11 @@ interface TreeNode {
   site?: string;
   children: [TreeNode | undefined, TreeNode | undefined];
   status: [SideStatus | undefined, SideStatus | undefined];
+  parent?: TreeNode;
+  /** number of decisions before this node */
+  depth: number;
+  /** suspended state taken just before this node's branch */
+  state?: StateRef;
 }
 
 export interface FrontierItem {
@@ -79,6 +125,7 @@ export interface FrontierItem {
   status: SideStatus;
   /** run whose path prefix this item extends */
   fromRun: number;
+  /** tree node of the branch (decision `depth`) */
   node: TreeNode;
   /** assumptions that were active when the item was found infeasible/unknown */
   blockedBy?: number[];
@@ -96,6 +143,8 @@ export interface RunRecord {
   decisions: [site: string, taken: boolean][];
   /** frontier item this run was solved for */
   forItem?: number;
+  /** state it was resumed from */
+  resumedFrom?: number;
   ms: number;
   /** SMT translators by number encoding, created on demand */
   translators: Map<NumberSort, SmtTranslator>;
@@ -159,6 +208,9 @@ export interface ExploreReport {
   totalRuns: number;
   solverCalls: number;
   elapsedMs: number;
+  /** time spent executing runs (host fork to exit) */
+  runMs: number;
+  resume?: ResumeStats;
   stopped: "exhausted" | "maxRuns" | "time";
   /** findings first hit during this call, minus ones triaged expected/ignored */
   newFindings: Finding[];
@@ -216,12 +268,18 @@ interface LedgerEntry {
   input: RunInput;
 }
 
+/** fresh runs auto mode measures before it starts resuming */
+const AUTO_FRESH_SAMPLES = 3;
+/** after that, every n-th resumable item still runs fresh, as a sample */
+const AUTO_PROBE_EVERY = 5;
+
 /** first solver tier: small numbers and short printable strings */
 const SMALL = { number: 10_000, strLen: 12, chars: ["\\u{20}", "\\u{7e}"] };
 /** second tier (character bounds are SMT-LIB escapes) */
 const LARGE = { strLen: 256, chars: ["\\u{0}", "\\u{ffff}"] };
 
 type VarLike = { name: string; kind: number };
+type ResumePlan = { state: StateRef; vars: Record<string, unknown> };
 type Opts = Required<Omit<SessionOptions, "tsconfig" | "outDir" | "ledgerDir">> & {
   tsconfig?: string;
   outDir?: string;
@@ -242,8 +300,29 @@ export class Session {
   /** solver errors (malformed queries), most recent last */
   readonly solverErrors: string[] = [];
   nondeterministic = 0;
+  readonly resumeStats: ResumeStats = {
+    active: true,
+    freshMs: 0,
+    resumedMs: 0,
+    checkpoints: 0,
+    liveStates: 0,
+    resumed: 0,
+    fallbacks: 0,
+    errors: 0,
+    verified: 0,
+    mismatches: 0,
+  };
+  #freshRuns = 0;
+  #autoTick = 0;
+  /** inputs whose resumed run differed from a re-run (see verifyResumes) */
+  readonly resumeMismatches: { input: RunInput; state: number; resumed: string; rerun: string }[] = [];
+  /** messages of failed resumes (the runs were redone from the start) */
+  readonly resumeErrors: string[] = [];
+  runMs = 0;
 
-  #root: TreeNode = { children: [undefined, undefined], status: [undefined, undefined] };
+  #root: TreeNode = { children: [undefined, undefined], status: [undefined, undefined], depth: 0 };
+  #states: StateRef[] = [];
+  #clock = 0;
   #pool: ZygotePool;
   #solver: Solver;
   #map: TraceMap;
@@ -274,6 +353,11 @@ export class Session {
       solverTimeoutMs: o.solverTimeoutMs ?? 5000,
       maxDepth: o.maxDepth ?? 2000,
       poolSize: o.poolSize ?? 1,
+      resume: o.resume ?? "auto",
+      checkpointInterval: o.checkpointInterval ?? 8,
+      checkpointsPerRun: o.checkpointsPerRun ?? 4,
+      maxStates: o.maxStates ?? 64,
+      verifyResumes: o.verifyResumes ?? 0,
     };
     const schema = extractSchema(
       { file: opts.file, exportName: opts.exportName },
@@ -330,6 +414,10 @@ export class Session {
 
   async #rebuild(schema: TargetSchema): Promise<void> {
     const { pool, map, mapDir } = await Session.#start(schema, this.opts);
+    // states belong to the old bundle's zygotes, which exit with the pool
+    for (const st of this.#states) st.node.state = undefined;
+    this.#states = [];
+    this.resumeStats.liveStates = 0;
     await this.#pool.close();
     this.#pool = pool;
     this.#map = map;
@@ -391,9 +479,12 @@ export class Session {
   // ---- running -----------------------------------------------------------
 
   /** Runs one concrete input and adds its path to the tree. */
-  async runInput(input: RunInput | unknown[], forItem?: FrontierItem): Promise<RunRecord> {
+  async runInput(input: RunInput | unknown[], forItem?: FrontierItem, resume?: ResumePlan): Promise<RunRecord> {
     const inp: RunInput = Array.isArray(input) ? { args: input, mocks: {} } : input;
-    const r = await this.#pool.run(inp, { timeoutMs: this.opts.runTimeoutMs });
+    const checkpoints = this.#resumeActive() ? this.#checkpointDepths(forItem) : [];
+    const r = resume ? await this.#resumeRun(inp, resume, checkpoints) : await this.#pool.run(inp, { timeoutMs: this.opts.runTimeoutMs, checkpoints });
+    this.runMs += r.ms;
+    if (forItem) this.#noteRunTime(r); // the seed run is not typical
     const sym = r.sym;
     const rec: RunRecord = {
       id: this.runs.length,
@@ -404,6 +495,7 @@ export class Session {
       error: r.error,
       decisions: (sym?.trace ?? []).map(([line, col, pc, , taken]) => [this.#siteKey(line, col, pc), taken === 1]),
       forItem: forItem?.id,
+      resumedFrom: r.resumed,
       ms: r.ms,
       sym,
       translators: new Map(),
@@ -417,9 +509,109 @@ export class Session {
       }
     }
     this.#addToTree(rec);
+    this.#keepStates(rec, r);
     if (forItem) forItem.status = this.#reached(rec, forItem) ? "seen" : "diverged";
     this.#noteFinding(rec);
     return rec;
+  }
+
+  // ---- suspended states ------------------------------------------------------
+
+  #resumeActive(): boolean {
+    return this.opts.resume !== false && this.resumeStats.active;
+  }
+
+  /** auto mode: compares mean run times and stops resuming when it does not pay */
+  #noteRunTime(r: RunResult): void {
+    const st = this.resumeStats;
+    if (r.resumed !== undefined) st.resumedMs += (r.ms - st.resumedMs) / Math.max(1, st.resumed);
+    else {
+      this.#freshRuns++;
+      st.freshMs += (r.ms - st.freshMs) / this.#freshRuns;
+    }
+    if (this.opts.resume === "auto" && st.active && st.resumed >= 8 && st.resumedMs > st.freshMs * 0.8) {
+      st.active = false;
+      for (const s of this.#states) s.zygote.drop(s.id);
+      for (const s of [...this.#states]) this.#forgetState(s);
+    }
+  }
+
+  /** where a run should leave states: from the item's branch on, spaced out */
+  #checkpointDepths(forItem?: FrontierItem): number[] {
+    const start = forItem ? forItem.depth : 0;
+    const out: number[] = [];
+    for (let k = 0; k < this.opts.checkpointsPerRun; k++) out.push(start + k * this.opts.checkpointInterval);
+    if (forItem?.node.state) out.shift();
+    return out;
+  }
+
+  async #resumeRun(inp: RunInput, plan: ResumePlan, checkpoints: number[]): Promise<RunResult> {
+    const st = plan.state;
+    st.lastUsed = ++this.#clock;
+    const timeoutMs = this.opts.runTimeoutMs;
+    const r = await st.zygote.resume(st.id, plan.vars, inp, { timeoutMs, checkpoints });
+    if (r.status === "error" && r.error?.name === "ResumeError") {
+      this.resumeStats.errors++;
+      this.resumeErrors.push(r.error.message);
+      this.#forgetState(st);
+      return this.#pool.run(inp, { timeoutMs, checkpoints });
+    }
+    this.resumeStats.resumed++;
+    if (this.opts.verifyResumes > 0 && Math.random() < this.opts.verifyResumes) {
+      const fresh = await this.#pool.run(inp, { timeoutMs });
+      this.resumeStats.verified++;
+      const a = runSignature(r);
+      const b = runSignature(fresh);
+      if (a !== b) {
+        this.resumeStats.mismatches++;
+        this.resumeMismatches.push({ input: inp, state: st.id, resumed: a, rerun: b });
+        for (const c of r.checkpoints) r.zygote?.drop(c.state); // states from a bad resume
+        return { ...fresh, checkpoints: [] };
+      }
+    }
+    return r;
+  }
+
+  /** attaches the states a run left to its tree nodes */
+  #keepStates(rec: RunRecord, r: RunResult): void {
+    if (!this.#resumeActive()) {
+      for (const c of r.checkpoints) r.zygote?.drop(c.state);
+      return;
+    }
+    for (const c of r.checkpoints) {
+      this.resumeStats.checkpoints++;
+      let node: TreeNode | undefined = this.#root;
+      for (let i = 0; i < c.depth && node; i++) {
+        const d = rec.decisions[i];
+        node = d ? node.children[d[1] ? 1 : 0] : undefined;
+      }
+      if (!node || node.state || !r.zygote) {
+        r.zygote?.drop(c.state);
+        continue;
+      }
+      const ref: StateRef = { id: c.state, zygote: r.zygote, run: rec.id, depth: c.depth, node, lastUsed: ++this.#clock };
+      node.state = ref;
+      this.#states.push(ref);
+    }
+    while (this.#states.length > this.opts.maxStates) {
+      let lru = this.#states[0]!;
+      for (const s of this.#states) if (s.lastUsed < lru.lastUsed) lru = s;
+      this.#forgetState(lru);
+      lru.zygote.drop(lru.id);
+    }
+    this.resumeStats.liveStates = this.#states.length;
+  }
+
+  #forgetState(st: StateRef): void {
+    st.node.state = undefined;
+    this.#states = this.#states.filter((s) => s !== st);
+    this.resumeStats.liveStates = this.#states.length;
+  }
+
+  /** nearest suspended state on the path to `node` (inclusive) */
+  #nearestState(node: TreeNode): StateRef | undefined {
+    for (let n: TreeNode | undefined = node; n; n = n.parent) if (n.state) return n.state;
+    return undefined;
   }
 
   /** site key from the TypeScript position (stable across rebuilds) */
@@ -469,7 +661,7 @@ export class Session {
         node.status[o] = "open";
         this.items.push({ id: this.items.length, site, dir: !taken, depth, status: "open", fromRun: rec.id, node });
       }
-      node.children[d] ??= { children: [undefined, undefined], status: [undefined, undefined] };
+      node.children[d] ??= { children: [undefined, undefined], status: [undefined, undefined], parent: node, depth: depth + 1 };
       node = node.children[d]!;
     });
   }
@@ -557,15 +749,17 @@ export class Session {
 
   /**
    * One query: trace and assumption variables declared; domains, bounds,
-   * assumptions and `extra` asserted; small values tried first. Returns the
-   * model by variable name, or why there is none.
+   * assumptions and `extra` asserted; small values tried first. With
+   * `resumeExtra`, a second, incremental layer adds those constraints (a
+   * state's pins and structure). Returns models by variable name.
    */
   async #query(
     traceVars: VarLike[],
     traceDecls: string[],
     sort: NumberSort,
     extra: string[],
-  ): Promise<Map<string, ModelValue> | "unsat" | "unknown" | "error"> {
+    resumeExtra?: string[],
+  ): Promise<{ fresh: Map<string, ModelValue> | "unsat" | "unknown" | "error"; resume?: Map<string, ModelValue> }> {
     const declared = new Set(traceVars.map((v) => v.name));
     const vars = [...traceVars];
     const decls = [...traceDecls];
@@ -580,47 +774,86 @@ export class Session {
     }
     const domains = vars.flatMap((v) => this.#domain(v, sort));
     const assumed = this.assumptions.map((a) => a.compiled.smt(sort));
+    const names = vars.map((v) => smtVarName(v.name));
+    // Only variables the constraints mention take model values; the rest
+    // keep their current values. (Z3 picks arbitrary values for the others,
+    // e.g. an unmentioned "present" flag of a value the path relies on.)
+    const mentions = (cs: string[]) => {
+      const out = new Set<string>();
+      for (const c of cs) for (const m of c.matchAll(/\|[^|]*\|/g)) out.add(m[0]);
+      return out;
+    };
+    const freshMentioned = mentions([...extra, ...assumed]);
+    const resumeMentioned = mentions([...extra, ...assumed, ...(resumeExtra ?? [])]);
+    const byName = (model: Map<string, ModelValue>, mentioned: Set<string>) => {
+      const out = new Map<string, ModelValue>();
+      for (const v of vars) {
+        const key = smtVarName(v.name);
+        if (!mentioned.has(key)) continue;
+        const val = model.get(key);
+        if (val !== undefined) out.set(v.name, val);
+      }
+      return out;
+    };
     for (const tier of ["small", "large"] as const) {
       const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier));
+      const layers = [[...domains, ...bounds, ...assumed, ...extra]];
+      if (resumeExtra) layers.push(resumeExtra);
       this.solverCalls++;
       let res;
       try {
-        res = await this.#solver.check(decls, [...domains, ...bounds, ...assumed, ...extra], vars.map((v) => smtVarName(v.name)));
+        res = await this.#solver.checkLayers(decls, layers, names);
       } catch (e) {
         this.solverErrors.push(String((e as Error).message));
-        return "error";
+        return { fresh: "error" };
       }
-      if (res.status === "sat") {
-        const byName = new Map<string, ModelValue>();
-        for (const v of vars) {
-          const val = res.model.get(smtVarName(v.name));
-          if (val !== undefined) byName.set(v.name, val);
-        }
-        return byName;
-      }
-      if (res.status === "unknown") return "unknown";
+      const [f, r] = res;
+      if (r?.status === "sat") return { fresh: byName(f!.model, freshMentioned), resume: byName(r.model, resumeMentioned) };
+      if (f!.status === "sat") return { fresh: byName(f!.model, freshMentioned) };
+      if (f!.status === "unknown") return { fresh: "unknown" };
     }
-    return "unsat";
+    return { fresh: "unsat" };
   }
 
   /** an input satisfying the assumptions alone */
   async #solveSeed(): Promise<RunInput | null> {
     if (!this.assumptions.length) return this.defaultInput();
-    const r = await this.#query([], [], this.opts.numberSort, []);
+    const r = (await this.#query([], [], this.opts.numberSort, [])).fresh;
     return r instanceof Map ? applyModel(this.defaultInput(), this.schema, r) : null;
   }
 
   /** Asks Z3 for an input reaching `item`; returns the new input or null. */
   async solve(item: FrontierItem): Promise<RunInput | null> {
+    return (await this.#plan(item))?.input ?? null;
+  }
+
+  /**
+   * Solves for `item`. When a suspended state lies on the item's path, the
+   * same query also tries (incrementally) to keep that state's pins and
+   * input structure; if that holds, the run resumes from the state.
+   */
+  async #plan(item: FrontierItem): Promise<{ input: RunInput; resume?: ResumePlan } | null> {
     const base = this.runs[item.fromRun]!;
     const sym = base.sym;
     if (!sym) {
       item.status = "unsupported";
       return null;
     }
+    // auto mode keeps sampling fresh runs (first few items, then every
+    // AUTO_PROBE_EVERY-th) so both run-time averages see the same load
+    let probe = false;
+    if (this.opts.resume === "auto" && this.#resumeActive()) {
+      probe = this.#freshRuns < AUTO_FRESH_SAMPLES || ++this.#autoTick % AUTO_PROBE_EVERY === 0;
+    }
+    const st = this.#resumeActive() && !probe ? this.#nearestState(item.node) : undefined;
+    const stRun = st ? this.runs[st.run] : undefined;
+    const ssym = stRun?.sym;
+    const pins = ssym && st ? (ssym.pins ?? []).filter(([at]) => at <= st.depth).map(([, n]) => n) : [];
+
     // bitwise constraints are only tractable as bit-vectors
     const roots = sym.trace.slice(0, item.depth + 1).map((t) => t[3]);
-    const sort: NumberSort = this.opts.numberSort === "Int" && usesBitwise(sym, roots) ? "BV" : this.opts.numberSort;
+    const bitwise = usesBitwise(sym, roots) || (ssym ? usesBitwise(ssym, pins) : false);
+    const sort: NumberSort = this.opts.numberSort === "Int" && bitwise ? "BV" : this.opts.numberSort;
     const tr = this.#translator(base, sort);
 
     const target = tr.branch(sym.trace[item.depth]![3], item.dir);
@@ -634,10 +867,55 @@ export class Session {
       const c = tr.branch(node, taken === 1);
       if (c) prefix.push(c);
     }
-    const r = await this.#query(sym.vars, tr.declarations(), sort, [...prefix, target]);
-    if (r instanceof Map) return applyModel(base.input, this.schema, r);
-    item.status = r === "error" ? "unsupported" : r === "unknown" ? "unknown" : "infeasible";
-    if (this.assumptions.length && r !== "error") item.blockedBy = this.assumptions.map((a) => a.id);
+    const vars: VarLike[] = [...sym.vars];
+    const decls = tr.declarations();
+
+    // resume layer: the state's pins and input structure stay as they were
+    let resumeExtra: string[] | undefined;
+    const before = ssym && st ? ssym.vars.filter((v) => (v.at ?? 0) <= st.depth) : [];
+    if (st && stRun && ssym) {
+      const trS = this.#translator(stRun, sort);
+      const extra: string[] = [];
+      let ok = true;
+      for (const n of pins) {
+        const c = trS.branch(n, true);
+        if (!c) {
+          ok = false; // a pin we cannot express: resuming would be unsound
+          break;
+        }
+        extra.push(c);
+      }
+      for (const v of before) {
+        if (isStructuralVar(this.schema, v.name)) extra.push(`(= ${smtVarName(v.name)} ${literalFor(v.kind, v.concrete, sort)})`);
+      }
+      if (ok) {
+        resumeExtra = extra;
+        const declared = new Set(vars.map((v) => v.name));
+        for (const v of ssym.vars) {
+          if (declared.has(v.name)) continue;
+          declared.add(v.name);
+          vars.push(v);
+          decls.push(this.#declare(v, sort));
+        }
+      }
+    }
+
+    const q = await this.#query(vars, decls, sort, [...prefix, target], resumeExtra);
+    if (q.resume && st) {
+      const input = applyModel(base.input, this.schema, q.resume);
+      const values: Record<string, unknown> = {};
+      for (const v of before) {
+        const val = valueOfVar(input, this.schema, v.name);
+        if (val !== undefined) values[v.name] = val;
+      }
+      return { input, resume: { state: st, vars: values } };
+    }
+    if (q.fresh instanceof Map) {
+      if (st) this.resumeStats.fallbacks++;
+      return { input: applyModel(base.input, this.schema, q.fresh) };
+    }
+    item.status = q.fresh === "error" ? "unsupported" : q.fresh === "unknown" ? "unknown" : "infeasible";
+    if (this.assumptions.length && q.fresh !== "error") item.blockedBy = this.assumptions.map((a) => a.id);
     return null;
   }
 
@@ -734,6 +1012,7 @@ export class Session {
     const t0 = performance.now();
     const runs0 = this.runs.length;
     const solver0 = this.solverCalls;
+    const runMs0 = this.runMs;
     const known = new Set([...this.findingsByKey.values()].filter((f) => f.firstRun >= 0).map((f) => f.key));
     let stopped: ExploreReport["stopped"] = "exhausted";
 
@@ -749,8 +1028,8 @@ export class Session {
       }
       const item = this.#pick(strategy);
       if (!item) break;
-      const input = await this.solve(item);
-      if (input) await this.runInput(input, item);
+      const plan = await this.#plan(item);
+      if (plan) await this.runInput(plan.input, item, plan.resume);
     }
 
     return {
@@ -758,6 +1037,8 @@ export class Session {
       totalRuns: this.runs.length,
       solverCalls: this.solverCalls - solver0,
       elapsedMs: performance.now() - t0,
+      runMs: this.runMs - runMs0,
+      ...(this.opts.resume !== false ? { resume: { ...this.resumeStats } } : {}),
       stopped,
       newFindings: [...this.findingsByKey.values()].filter(
         (f) => f.firstRun >= runs0 && !known.has(f.key) && f.triage !== "expected" && f.triage !== "ignored",
@@ -773,8 +1054,8 @@ export class Session {
     const item = this.items[id];
     if (!item) throw new Error(`no frontier item ${id}`);
     if (item.status !== "open") return { item };
-    const input = await this.solve(item);
-    return { item, run: input ? await this.runInput(input, item) : undefined };
+    const plan = await this.#plan(item);
+    return { item, run: plan ? await this.runInput(plan.input, item, plan.resume) : undefined };
   }
 
   // ---- findings ledger -------------------------------------------------------
@@ -944,7 +1225,7 @@ export class Session {
   /**
    * Writes a vitest test that replays a finding's input. The test fails
    * while the bug is present. Default location: .concolic/tests (run with
-   * `npx vitest run --dir .concolic/tests`).
+   * `npx vitest run --root .concolic/tests`).
    */
   async exportTest(findingId: number, outFile?: string): Promise<{ path: string; code: string }> {
     const f = this.findings().find((x) => x.id === findingId);
@@ -1014,4 +1295,17 @@ function numInt(n: number, sort: NumberSort): string {
 
 function numBV(n: number): string {
   return n < 0 ? `(bvneg (_ bv${-n} 64))` : `(_ bv${n} 64)`;
+}
+
+/** what must match between a resumed run and a re-run of the same input */
+function runSignature(r: RunResult): string {
+  const trace = (r.sym?.trace ?? []).map((t) => `${t[0]}:${t[1]}:${t[2]}:${t[4]}`).join(" ");
+  return JSON.stringify([r.status, r.value ?? null, r.error?.name ?? null, r.error?.message ?? null, trace]);
+}
+
+function literalFor(kind: number, concrete: unknown, sort: NumberSort): string {
+  if (kind === SymKind.BOOL) return concrete ? "true" : "false";
+  if (kind === SymKind.STR) return strLit(String(concrete));
+  const n = Number(concrete);
+  return sort === "BV" ? numBV(n) : numInt(n, sort);
 }

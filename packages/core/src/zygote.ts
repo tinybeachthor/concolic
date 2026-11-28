@@ -24,6 +24,12 @@ export interface RunResult {
   logs: string[];
   /** symbolic trace; absent if the run produced none */
   sym?: SymTrace;
+  /** suspended states this run left at symbolic branch depths */
+  checkpoints: { state: number; depth: number }[];
+  /** state this run was resumed from */
+  resumed?: number;
+  /** the zygote that ran it (owns its checkpoints) */
+  zygote?: Zygote;
 }
 
 export interface ZygoteOptions {
@@ -35,6 +41,8 @@ export interface ZygoteOptions {
 
 export interface RunOptions {
   timeoutMs?: number;
+  /** symbolic branch depths at which to leave suspended states */
+  checkpoints?: number[];
 }
 
 export const DEFAULT_CCRUN = fileURLToPath(new URL("../../../build/ccrun", import.meta.url));
@@ -49,6 +57,7 @@ export class Zygote {
   readonly setupMs: number;
   #proc: ChildProcessWithoutNullStreams;
   #pending = new Map<number, Pending>();
+  #checkpoints = new Map<number, { state: number; depth: number }[]>();
   #nextId = 1;
   #closed: Error | undefined;
 
@@ -102,13 +111,30 @@ export class Zygote {
 
   /** Runs the target once with `input` (passed to the harness entry as JSON). */
   run(input: unknown, opts: RunOptions = {}): Promise<RunResult> {
+    return this.#send("run", "", JSON.stringify(input), opts);
+  }
+
+  /**
+   * Continues suspended state `state` with new values for the variables that
+   * existed at its checkpoint (`vars`, by name) and the new full `input`.
+   */
+  resume(state: number, vars: Record<string, unknown>, input: unknown, opts: RunOptions = {}): Promise<RunResult> {
+    return this.#send("resume", `${state} `, JSON.stringify({ vars, input }), opts);
+  }
+
+  /** Ends a suspended state. */
+  drop(state: number): void {
+    if (!this.#closed) this.#proc.stdin.write(`drop ${state}\n`);
+  }
+
+  #send(cmd: string, extra: string, json: string, opts: RunOptions): Promise<RunResult> {
     if (this.#closed) return Promise.reject(this.#closed);
     const id = this.#nextId++;
-    const json = JSON.stringify(input);
     if (json.includes("\n")) throw new Error("input JSON must be single-line");
+    const cp = opts.checkpoints?.length ? opts.checkpoints.join(",") : "-";
     return new Promise((resolve, reject) => {
       this.#pending.set(id, { resolve, reject });
-      this.#proc.stdin.write(`run ${id} ${opts.timeoutMs ?? 2000} ${json}\n`);
+      this.#proc.stdin.write(`${cmd} ${id} ${extra}${opts.timeoutMs ?? 2000} ${cp} ${json}\n`);
     });
   }
 
@@ -120,10 +146,18 @@ export class Zygote {
   }
 
   #onMessage(msg: any): void {
+    if (msg.event === "checkpoint") {
+      const list = this.#checkpoints.get(msg.run) ?? [];
+      list.push({ state: msg.state, depth: msg.depth });
+      this.#checkpoints.set(msg.run, list);
+      return;
+    }
     if (msg.event !== "result") return;
     const p = this.#pending.get(msg.id);
     if (!p) return;
     this.#pending.delete(msg.id);
+    const checkpoints = this.#checkpoints.get(msg.id) ?? [];
+    this.#checkpoints.delete(msg.id);
     const body = msg.body ?? { status: "crash" };
     p.resolve({
       id: msg.id,
@@ -134,6 +168,9 @@ export class Zygote {
       error: body.error,
       logs: body.logs ?? [],
       sym: msg.sym ?? undefined,
+      checkpoints,
+      resumed: msg.resumed,
+      zygote: this,
     });
   }
 

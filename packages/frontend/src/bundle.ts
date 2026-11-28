@@ -4,7 +4,7 @@
 // and calls the target.
 import { build, type Plugin } from "esbuild";
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { MockSchema, TargetSchema } from "./schema.ts";
 
@@ -81,7 +81,9 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     lines.push(`globalThis.__ccMock = (name) => {
   const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
   const m = __mocks[name];
-  const v = __sym(m.node, "mock." + name + "#" + (k - 1), (__mockInput[name] ?? [])[k - 1]);
+  // a resumed run gets the new input here (see sym_resume in the engine)
+  const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
+  const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
   return m.async ? Promise.resolve(v) : v;
 };`);
     lines.push(`__cc.entry = (input) => {
@@ -102,7 +104,7 @@ export async function bundleTarget(target: Target, opts: BundleOptions = {}): Pr
   const key = createHash("sha256").update(absFile + "#" + target.exportName + "#" + harness).digest("hex").slice(0, 12);
   const bundlePath = path.join(outDir, `${path.basename(absFile).replace(/\.[^.]+$/, "")}.${key}.js`);
 
-  await build({
+  const result = await build({
     plugins: opts.schema?.mocks?.length ? [mockPlugin(opts.schema.mocks)] : [],
     stdin: {
       contents: harness,
@@ -117,8 +119,16 @@ export async function bundleTarget(target: Target, opts: BundleOptions = {}): Pr
     target: "es2023",
     sourcemap: true,
     outfile: bundlePath,
+    write: false,
     logLevel: "silent",
   });
+  // write-then-rename: concurrent sessions on the same target share these
+  // paths and must never see a half-written file
+  for (const f of result.outputFiles) {
+    const tmp = `${f.path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    await writeFile(tmp, f.contents);
+    await rename(tmp, f.path);
+  }
   return { bundlePath, mapPath: bundlePath + ".map" };
 }
 

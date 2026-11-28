@@ -448,6 +448,10 @@ typedef struct JSStackFrame {
        the coroutine's locals keep the (suspended) coroutine reachable by
        the cycle collector. */
     struct JSGCObjectHeader *cur_gc_obj;
+    /* CONCOLIC: top of this frame's operand stack while it is calling out
+       through an explicit call opcode (NULL otherwise). Checkpoints need
+       it to find live values on callers' stacks. */
+    JSValue *sym_sp;
 } JSStackFrame;
 
 typedef enum {
@@ -6625,6 +6629,7 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
     }
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
+    sf->sym_sp = NULL; /* CONCOLIC */
     rt->current_stack_frame = sf;
     // TODO(bnoordhuis) switch realms like js_call_c_function does
     sf->is_strict_mode = false;
@@ -6751,6 +6756,7 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
 
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
+    sf->sym_sp = NULL; /* CONCOLIC */
     rt->current_stack_frame = sf;
     // TODO(bnoordhuis) switch realms like js_call_c_function does
     sf->is_strict_mode = false;
@@ -17883,6 +17889,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
+    sf->sym_sp = NULL; /* CONCOLIC */
     rt->current_stack_frame = sf;
     ctx = p->u.cfunc.realm; /* change the current realm */
 
@@ -18147,6 +18154,12 @@ static uint32_t sym_operand(JSContext *ctx, JSValueConst v)
 
 static JSAtom sym_skip_atom = JS_ATOM_NULL;
 
+static void sym_checkpoint(JSContext *ctx, JSFunctionBytecode *b,
+                           JSStackFrame *sf, JSValue *sp);
+
+/* records that v's symbolic value was used concretely (see sym_pin) */
+static void sym_pin_value(JSContext *ctx, JSValueConst v);
+
 void JS_SymSetSkipFilename(JSContext *ctx, const char *name)
 {
     sym_skip_atom = JS_NewAtom(ctx, name);
@@ -18241,6 +18254,12 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
                 bool modeled = false;
                 uint32_t node = sym_model_native(ctx, p, this_obj, argc, argv,
                                                  ret, &modeled);
+                if (!modeled || !node) {
+                    /* the result depends on symbolic inputs we did not model */
+                    sym_pin_value(ctx, this_obj);
+                    for (int i = 0; i < argc; i++)
+                        sym_pin_value(ctx, argv[i]);
+                }
                 if (modeled) {
                     ret.sym = node;
                 } else {
@@ -18318,6 +18337,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             sf->cur_sp = NULL; /* cur_sp is NULL if the function is running */
             pc = sf->cur_pc;
             sf->prev_frame = rt->current_stack_frame;
+            sf->sym_sp = NULL; /* CONCOLIC */
             rt->current_stack_frame = sf;
             if (s->throw_flag)
                 goto exception;
@@ -18391,6 +18411,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     /* sf->cur_pc must we set to pc before any recursive calls to JS_CallInternal. */
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
+    sf->sym_sp = NULL; /* CONCOLIC */
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
@@ -18763,9 +18784,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                sf->sym_sp = sp; /* CONCOLIC */
                 ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
                                           JS_UNDEFINED, call_argc,
                                           vc(call_argv), 0);
+                sf->sym_sp = NULL;
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call)
@@ -18782,9 +18805,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                sf->sym_sp = sp; /* CONCOLIC */
                 ret_val = JS_CallConstructorInternal(ctx, call_argv[-2],
                                                      call_argv[-1], call_argc,
                                                      vc(call_argv), 0);
+                sf->sym_sp = NULL;
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 for(i = -2; i < call_argc; i++)
@@ -18800,9 +18825,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                sf->sym_sp = sp; /* CONCOLIC */
                 ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           JS_UNDEFINED, call_argc,
                                           vc(call_argv), 0);
+                sf->sym_sp = NULL;
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call_method)
@@ -18833,7 +18860,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 sf->cur_pc = pc;
 
+                sf->sym_sp = sp; /* CONCOLIC */
                 ret_val = js_function_apply(ctx, sp[-3], 2, vc(&sp[-2]), magic);
+                sf->sym_sp = NULL;
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 JS_FreeValue(ctx, sp[-3]);
@@ -19402,6 +19431,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 op1 = sp[-1];
                 pc += 4;
+                if (unlikely(op1.sym) && unlikely(sym_cp_take())) { /* CONCOLIC */
+                    sf->cur_pc = pc;
+                    sym_checkpoint(ctx, b, sf, sp);
+                    op1 = sp[-1]; /* rewritten when this is a resumed run */
+                }
                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
                     res = JS_VALUE_GET_INT(op1);
                 } else {
@@ -19424,6 +19458,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 op1 = sp[-1];
                 pc += 4;
+                if (unlikely(op1.sym) && unlikely(sym_cp_take())) { /* CONCOLIC */
+                    sf->cur_pc = pc;
+                    sym_checkpoint(ctx, b, sf, sp);
+                    op1 = sp[-1]; /* rewritten when this is a resumed run */
+                }
                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
                     res = JS_VALUE_GET_INT(op1);
                 } else {
@@ -19446,6 +19485,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 op1 = sp[-1];
                 pc += 1;
+                if (unlikely(op1.sym) && unlikely(sym_cp_take())) { /* CONCOLIC */
+                    sf->cur_pc = pc;
+                    sym_checkpoint(ctx, b, sf, sp);
+                    op1 = sp[-1]; /* rewritten when this is a resumed run */
+                }
                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
                     res = JS_VALUE_GET_INT(op1);
                 } else {
@@ -19468,6 +19512,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 op1 = sp[-1];
                 pc += 1;
+                if (unlikely(op1.sym) && unlikely(sym_cp_take())) { /* CONCOLIC */
+                    sf->cur_pc = pc;
+                    sym_checkpoint(ctx, b, sf, sp);
+                    op1 = sp[-1]; /* rewritten when this is a resumed run */
+                }
                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
                     res = JS_VALUE_GET_INT(op1);
                 } else {
@@ -20398,6 +20447,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     JSValue ops[2];
                     uint32_t sa = sym_operand(ctx, *pv), sb = sym_operand(ctx, sp[-1]);
                     sf->cur_pc = pc;
+                    if (!(sa && sb)) {
+                        /* pin while both operands are still alive */
+                        sym_pin_value(ctx, *pv);
+                        sym_pin_value(ctx, sp[-1]);
+                    }
                     ops[0] = js_dup(*pv);
                     ops[0].sym = 0;
                     ops[1] = sp[-1];
@@ -21020,9 +21074,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     is_eq = opcode == OP_eq || opcode == OP_neq ||
                             opcode == OP_strict_eq || opcode == OP_strict_neq;
                     if (!(is_eq && (sym_eq_is_constant(sp[-2]) ||
-                                    sym_eq_is_constant(sp[-1]))))
+                                    sym_eq_is_constant(sp[-1])))) {
                         sym_record_event(ctx, "unsupported-operand",
                                          sym_opname(opcode));
+                        sym_pin_value(ctx, sp[-2]);
+                        sym_pin_value(ctx, sp[-1]);
+                    }
                 }
                 sp[-2].sym = 0;
                 sp[-1].sym = 0;
@@ -21062,8 +21119,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         sym_unary:
             {
                 uint32_t sa = sym_is_num_or_bool(sp[-1]) ? sp[-1].sym : 0;
-                if (!sa && sym_is_prim(sp[-1]))
+                if (!sa && sym_is_prim(sp[-1])) {
                     sym_record_event(ctx, "unsupported-operand", "unary on string");
+                    sym_pin_value(ctx, sp[-1]);
+                }
                 int r;
                 sp[-1].sym = 0;
                 sf->cur_pc = pc;
@@ -21119,10 +21178,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     uint32_t ss = sym_operand(ctx, sp[-2]);
                     uint32_t si = sym_operand(ctx, sp[-1]);
                     if (ss && si)
-                        node = sym_node(S_STRAT, SK_STR, ss, si);
+                        node = sym_node(S_STRIDX, SK_STR, ss, si);
                 } else if (sym_value(sp[-1])) {
                     sym_record_event(ctx, otag == JS_TAG_OBJECT ? "symbolic-index" : "symbolic-key",
                                      sym_tag_is_string(JS_VALUE_GET_TAG(sp[-1])) ? "string key" : "number index");
+                    sym_pin_value(ctx, sp[-1]);
                 }
                 val = JS_GetPropertyValue(ctx, sp[-2], sp[-1]);
                 if (two) {
@@ -65682,6 +65742,8 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
         if (sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) && argv[0].sym &&
             radix_ok && ret_int && sym_is_digit_string(ctx, argv[0])) {
             *modeled = true;
+            /* Number()/parseInt() agree only on digit strings */
+            sym_pin(sym_node(S_ISDIGITS, SK_BOOL, argv[0].sym, 0));
             return sym_node(S_STRTOINT, SK_NUM, argv[0].sym, 0);
         }
         if ((void *)f.constructor_or_func == (void *)js_number_constructor &&
@@ -65714,4 +65776,472 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
         return sym_node(magic ? S_MAX : S_MIN, SK_NUM, a, b);
     }
     return 0;
+}
+
+/* ---- CONCOLIC: checkpoints and resume -------------------------------------
+ *
+ * A checkpoint forks the process at a symbolic branch; the copy (a
+ * "state") stays suspended in the host's hook. A resumed run is forked from
+ * the state with new values for the input variables. Before it continues,
+ * every live value that carries a shadow is recomputed from its expression
+ * under the new values (re-concretization), using the same engine helpers
+ * that computed it originally. Values that lost their shadow were pinned,
+ * and the controller only resumes with inputs that satisfy those pins, so
+ * they need no update.
+ *
+ * Live values are found in: the active call chain (arguments, locals and
+ * operand stacks; callers record their stack top in sym_sp while calling
+ * out), object properties, fast array elements, promise results, Map/Set
+ * values, suspended generator/async frames, detached closure variables and
+ * the job queue. A checkpoint is refused when the call chain contains a
+ * native frame or a caller whose stack top is unknown.
+ */
+
+static SymHostHooks sym_hooks;
+
+void JS_SymSetHostHooks(const SymHostHooks *hooks)
+{
+    sym_hooks = *hooks;
+}
+
+static void sym_pin_value(JSContext *ctx, JSValueConst v)
+{
+    JSValue copy = v;
+    uint32_t c;
+    if (!v.sym || !sym_is_prim(v))
+        return;
+    copy.sym = 0;
+    c = sym_operand(ctx, copy); /* constant with the concrete value */
+    if (c)
+        sym_pin(sym_node(S_SEQ, SK_BOOL, v.sym, c));
+}
+
+static bool sym_frame_is_bytecode(JSStackFrame *f)
+{
+    JSObject *p;
+    if (JS_VALUE_GET_TAG(f->cur_func) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(f->cur_func);
+    return js_class_has_bytecode(p->class_id);
+}
+
+static JSFunctionBytecode *sym_frame_bytecode(JSStackFrame *f)
+{
+    return JS_VALUE_GET_OBJ(f->cur_func)->u.func.function_bytecode;
+}
+
+/* every frame below the current one must be bytecode with a known stack top */
+static bool sym_chain_ok(JSStackFrame *sf)
+{
+    for (JSStackFrame *f = sf->prev_frame; f; f = f->prev_frame) {
+        if (!sym_frame_is_bytecode(f) || !f->sym_sp)
+            return false;
+    }
+    return true;
+}
+
+typedef struct SymSlots {
+    JSValue **v;
+    size_t n, cap;
+} SymSlots;
+
+static void sym_slot(SymSlots *ss, JSValue *slot)
+{
+    if (!slot->sym || !sym_is_prim(*slot))
+        return;
+    if (ss->n == ss->cap) {
+        ss->cap = ss->cap ? ss->cap * 2 : 256;
+        ss->v = realloc(ss->v, ss->cap * sizeof(JSValue *));
+    }
+    ss->v[ss->n++] = slot;
+}
+
+static void sym_slots_range(SymSlots *ss, JSValue *from, JSValue *to)
+{
+    for (JSValue *p = from; p < to; p++)
+        sym_slot(ss, p);
+}
+
+/* a suspended coroutine frame: values live from arg_buf to cur_sp */
+static void sym_slots_coroutine(SymSlots *ss, JSStackFrame *f)
+{
+    if (f->arg_buf && f->cur_sp)
+        sym_slots_range(ss, f->arg_buf, f->cur_sp);
+}
+
+static void sym_collect_slots(JSContext *ctx, SymSlots *ss)
+{
+    JSRuntime *rt = ctx->rt;
+    struct list_head *el;
+
+    /* active call chain */
+    for (JSStackFrame *f = rt->current_stack_frame; f; f = f->prev_frame) {
+        JSFunctionBytecode *b;
+        if (!sym_frame_is_bytecode(f) || !f->sym_sp)
+            continue;
+        b = sym_frame_bytecode(f);
+        sym_slots_range(ss, f->arg_buf, f->arg_buf + f->arg_count);
+        sym_slots_range(ss, f->var_buf, f->var_buf + b->var_count);
+        sym_slots_range(ss, f->var_buf + b->var_count, f->sym_sp);
+    }
+
+    /* heap */
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        switch (JS_GC_TYPE(gp)) {
+        case JS_GC_OBJ_TYPE_JS_OBJECT: {
+            JSObject *p = (JSObject *)gp;
+            JSShape *sh = p->shape;
+            JSShapeProperty *prs = get_shape_prop(sh);
+            for (int i = 0; i < sh->prop_count; i++, prs++) {
+                if (prs->atom != JS_ATOM_NULL && !(prs->flags & JS_PROP_TMASK))
+                    sym_slot(ss, &p->prop[i].u.value);
+            }
+            switch (p->class_id) {
+            case JS_CLASS_ARRAY:
+            case JS_CLASS_ARGUMENTS:
+                if (p->fast_array)
+                    sym_slots_range(ss, p->u.array.u.values, p->u.array.u.values + p->u.array.count);
+                break;
+            case JS_CLASS_PROMISE:
+                if (p->u.promise_data)
+                    sym_slot(ss, &p->u.promise_data->promise_result);
+                break;
+            case JS_CLASS_MAP:
+            case JS_CLASS_SET: {
+                JSMapState *ms = p->u.map_state;
+                struct list_head *rl;
+                if (!ms) break;
+                list_for_each(rl, &ms->records) {
+                    JSMapRecord *mr = list_entry(rl, JSMapRecord, link);
+                    if (!mr->empty)
+                        sym_slot(ss, &mr->value); /* keys were pinned when inserted */
+                }
+                break;
+            }
+            case JS_CLASS_GENERATOR:
+                if (p->u.generator_data && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
+                    sym_slots_coroutine(ss, &p->u.generator_data->func_state.frame);
+                break;
+            case JS_CLASS_ASYNC_GENERATOR:
+                if (p->u.async_generator_data &&
+                    p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_COMPLETED)
+                    sym_slots_coroutine(ss, &p->u.async_generator_data->func_state.frame);
+                break;
+            default:
+                break;
+            }
+            break;
+        }
+        case JS_GC_OBJ_TYPE_VAR_REF: {
+            JSVarRef *vr = (JSVarRef *)gp;
+            if (vr->is_detached)
+                sym_slot(ss, &vr->value);
+            break;
+        }
+        case JS_GC_OBJ_TYPE_ASYNC_FUNCTION: {
+            JSAsyncFunctionData *s = (JSAsyncFunctionData *)gp;
+            if (s->is_active)
+                sym_slots_coroutine(ss, &s->func_state.frame);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    /* pending jobs (e.g. promise reactions carrying symbolic values) */
+    list_for_each(el, &rt->job_list) {
+        JSJobEntry *e = list_entry(el, JSJobEntry, link);
+        sym_slots_range(ss, e->argv, e->argv + e->argc);
+    }
+}
+
+/* ---- expression evaluator ---- */
+
+typedef struct SymEval {
+    JSContext *ctx;
+    JSValue *vars;   /* new value per variable index */
+    JSValue *memo;   /* per node; JS_UNINITIALIZED = not computed */
+    uint32_t n;
+    int depth;
+} SymEval;
+
+static JSValue sym_eval(SymEval *ev, uint32_t id);
+
+/* runs a stack-based engine helper on two operands */
+#define SYM_BIN(call) do { \
+        JSValue st_[2] = { js_dup(A), js_dup(B) }; \
+        JSValue *sp_ = st_ + 2; (void)sp_; \
+        if (call) { r = JS_EXCEPTION; } else { r = st_[0]; } \
+    } while (0)
+
+static JSValue sym_eval_op(SymEval *ev, int op, uint32_t a, uint32_t b, double c)
+{
+    JSContext *ctx = ev->ctx;
+    JSValue A = JS_UNDEFINED, B = JS_UNDEFINED, r;
+    JSValue args[2];
+    size_t len;
+    const char *str;
+
+    switch (op) {
+    case S_VAR:
+        return js_dup(ev->vars[a]);
+    case S_NUM:
+        return js_number(c);
+    case S_BOOL:
+        return js_bool(c != 0);
+    case S_STR:
+        str = sym_str_get((uint32_t)c, &len);
+        return str ? JS_NewStringLen(ctx, str, len) : JS_EXCEPTION;
+    case S_PAIR:
+    case S_ISDIGITS:
+        return JS_UNDEFINED; /* not values */
+    default:
+        break;
+    }
+    A = sym_eval(ev, a);
+    if (JS_IsException(A))
+        return A;
+    if (b && op != S_INDEXOF && op != S_SLICE && op != S_SUBSTRING) {
+        B = sym_eval(ev, b);
+        if (JS_IsException(B))
+            return B;
+    }
+    if (op == S_INDEXOF || op == S_SLICE || op == S_SUBSTRING) {
+        int pop, pkind;
+        uint32_t pa, pb;
+        double pc;
+        sym_node_info(b, &pop, &pkind, &pa, &pb, &pc);
+        args[0] = sym_eval(ev, pa);
+        args[1] = sym_eval(ev, pb);
+        if (JS_IsException(args[0]) || JS_IsException(args[1]))
+            return JS_EXCEPTION;
+    }
+
+    switch (op) {
+    case S_ADD: SYM_BIN(js_add_slow(ctx, sp_)); break;
+    case S_SUB: SYM_BIN(js_binary_arith_slow(ctx, sp_, OP_sub)); break;
+    case S_MUL: SYM_BIN(js_binary_arith_slow(ctx, sp_, OP_mul)); break;
+    case S_DIV: SYM_BIN(js_binary_arith_slow(ctx, sp_, OP_div)); break;
+    case S_MOD: SYM_BIN(js_binary_arith_slow(ctx, sp_, OP_mod)); break;
+    case S_POW: SYM_BIN(js_binary_arith_slow(ctx, sp_, OP_pow)); break;
+    case S_SHL: SYM_BIN(js_binary_logic_slow(ctx, sp_, OP_shl)); break;
+    case S_SAR: SYM_BIN(js_binary_logic_slow(ctx, sp_, OP_sar)); break;
+    case S_SHR: SYM_BIN(js_shr_slow(ctx, sp_)); break;
+    case S_BAND: SYM_BIN(js_binary_logic_slow(ctx, sp_, OP_and)); break;
+    case S_BOR: SYM_BIN(js_binary_logic_slow(ctx, sp_, OP_or)); break;
+    case S_BXOR: SYM_BIN(js_binary_logic_slow(ctx, sp_, OP_xor)); break;
+    case S_LT: SYM_BIN(js_relational_slow(ctx, sp_, OP_lt)); break;
+    case S_LE: SYM_BIN(js_relational_slow(ctx, sp_, OP_lte)); break;
+    case S_GT: SYM_BIN(js_relational_slow(ctx, sp_, OP_gt)); break;
+    case S_GE: SYM_BIN(js_relational_slow(ctx, sp_, OP_gte)); break;
+    case S_EQ: SYM_BIN(js_eq_slow(ctx, sp_, 0)); break;
+    case S_NE: SYM_BIN(js_eq_slow(ctx, sp_, 1)); break;
+    case S_SEQ: SYM_BIN(js_strict_eq_slow(ctx, sp_, 0)); break;
+    case S_SNE: SYM_BIN(js_strict_eq_slow(ctx, sp_, 1)); break;
+    case S_NEG:
+    case S_TONUM:
+    case S_BNOT: {
+        JSValue st[1] = { js_dup(A) };
+        int e = op == S_BNOT ? js_not_slow(ctx, st + 1)
+                             : js_unary_arith_slow(ctx, st + 1, op == S_NEG ? OP_neg : OP_plus);
+        r = e ? JS_EXCEPTION : st[0];
+        break;
+    }
+    case S_LNOT: {
+        int t = JS_ToBool(ctx, A);
+        r = t < 0 ? JS_EXCEPTION : js_bool(!t);
+        break;
+    }
+    case S_STRLEN: r = JS_GetProperty(ctx, A, JS_ATOM_length); break;
+    case S_STRAT: r = js_string_charAt(ctx, A, 1, &B); break;
+    case S_STRIDX: r = JS_GetPropertyValue(ctx, A, js_dup(B)); break;
+    case S_AT: r = js_string_at(ctx, A, 1, &B); break;
+    case S_CHARCODE: r = js_string_charCodeAt(ctx, A, 1, &B); break;
+    case S_INDEXOF: r = js_string_indexOf(ctx, A, 2, args, 0); break;
+    case S_INCLUDES: r = js_string_includes(ctx, A, 1, &B, 0); break;
+    case S_STARTS: r = js_string_includes(ctx, A, 1, &B, 1); break;
+    case S_ENDS: r = js_string_includes(ctx, A, 1, &B, 2); break;
+    case S_SLICE: r = js_string_slice(ctx, A, 2, args); break;
+    case S_SUBSTRING: r = js_string_substring(ctx, A, 2, args); break;
+    case S_TOSTR: r = JS_ToString(ctx, A); break;
+    case S_STRTOINT: r = JS_ToNumber(ctx, A); break;
+    case S_FLOOR:
+    case S_CEIL:
+    case S_TRUNC:
+    case S_ABS: {
+        double d;
+        if (JS_ToFloat64(ctx, &d, A)) {
+            r = JS_EXCEPTION;
+            break;
+        }
+        d = op == S_FLOOR ? js_math_floor(d) : op == S_CEIL ? js_math_ceil(d)
+          : op == S_TRUNC ? js_math_trunc(d) : js_math_fabs(d);
+        r = js_number(d);
+        break;
+    }
+    case S_MIN:
+    case S_MAX:
+        args[0] = A;
+        args[1] = B;
+        r = js_math_min_max(ctx, JS_UNDEFINED, 2, args, op == S_MAX);
+        break;
+    default:
+        r = JS_EXCEPTION;
+        break;
+    }
+    if (op == S_INDEXOF || op == S_SLICE || op == S_SUBSTRING) {
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, args[1]);
+    }
+    JS_FreeValue(ctx, A);
+    JS_FreeValue(ctx, B);
+    return r;
+}
+
+static JSValue sym_eval(SymEval *ev, uint32_t id)
+{
+    int op, kind;
+    uint32_t a, b;
+    double c;
+    JSValue r;
+    if (!id || id >= ev->n)
+        return JS_EXCEPTION;
+    if (!JS_IsUninitialized(ev->memo[id]))
+        return js_dup(ev->memo[id]);
+    if (++ev->depth > 100000)
+        return JS_EXCEPTION;
+    sym_node_info(id, &op, &kind, &a, &b, &c);
+    r = sym_eval_op(ev, op, a, b, c);
+    ev->depth--;
+    if (JS_IsException(r))
+        return r;
+    r.sym = 0;
+    ev->memo[id] = js_dup(r);
+    return r;
+}
+
+/* the value a variable had when it was created */
+static JSValue sym_var_old_value(JSContext *ctx, uint32_t i)
+{
+    double d;
+    const char *s;
+    size_t len;
+    if (sym_var_concrete(i, &d, &s, &len))
+        return JS_NewStringLen(ctx, s, len);
+    if (sym_var_kind(i) == SK_BOOL)
+        return js_bool(d != 0);
+    return js_number(d);
+}
+
+/* Applies a resume payload {"vars": {name: value}, "input": {...}}.
+   Returns NULL on success or a static error message. */
+static const char *sym_resume(JSContext *ctx, const char *payload)
+{
+    JSRuntime *rt = ctx->rt;
+    size_t saved_threshold = rt->malloc_gc_threshold;
+    bool saved_active = sym_active;
+    const char *err = NULL;
+    SymSlots ss = { 0 };
+    SymEval ev = { 0 };
+    uint32_t nv = sym_var_count();
+    JSValue obj, vars, input, global, cc;
+
+    /* no GC while slot pointers are held; no tracking while evaluating */
+    rt->malloc_gc_threshold = SIZE_MAX;
+    sym_active = false;
+
+    obj = JS_ParseJSON(ctx, payload, strlen(payload), "<resume>");
+    if (JS_IsException(obj)) {
+        err = "bad resume payload";
+        goto done;
+    }
+    vars = JS_GetPropertyStr(ctx, obj, "vars");
+    input = JS_GetPropertyStr(ctx, obj, "input");
+
+    ev.ctx = ctx;
+    ev.n = sym_node_count();
+    ev.vars = js_mallocz(ctx, sizeof(JSValue) * (nv ? nv : 1));
+    ev.memo = js_malloc(ctx, sizeof(JSValue) * ev.n);
+    for (uint32_t i = 0; i < ev.n; i++)
+        ev.memo[i] = JS_UNINITIALIZED;
+    for (uint32_t i = 0; i < nv; i++) {
+        JSValue v = JS_GetPropertyStr(ctx, vars, sym_var_name(i));
+        if (JS_IsUndefined(v)) {
+            v = sym_var_old_value(ctx, i);
+        } else if (sym_var_kind(i) == SK_NUM && JS_VALUE_GET_TAG(v) == JS_TAG_FLOAT64) {
+            v = js_number(JS_VALUE_GET_FLOAT64(v)); /* ints as ints, like the harness */
+        }
+        ev.vars[i] = v;
+    }
+
+    /* evaluate everything first, then replace */
+    sym_collect_slots(ctx, &ss);
+    for (size_t i = 0; i < ss.n && !err; i++) {
+        JSValue r = sym_eval(&ev, ss.v[i]->sym);
+        if (JS_IsException(r))
+            err = "could not re-evaluate a symbolic value";
+        JS_FreeValue(ctx, r);
+    }
+    for (size_t i = 0; i < ss.n && !err; i++) {
+        JSValue *slot = ss.v[i];
+        uint32_t id = slot->sym;
+        JSValue nvv;
+        if (!id || !sym_is_prim(*slot))
+            continue; /* already replaced through an alias */
+        nvv = js_dup(ev.memo[id]);
+        nvv.sym = sym_is_prim(nvv) ? id : 0;
+        JS_FreeValue(ctx, *slot);
+        *slot = nvv;
+    }
+
+    /* the harness reads mocked return values for later calls from here */
+    global = JS_GetGlobalObject(ctx);
+    cc = JS_GetPropertyStr(ctx, global, "__cc");
+    JS_SetPropertyStr(ctx, cc, "resumeInput", js_dup(input));
+    JS_FreeValue(ctx, cc);
+    JS_FreeValue(ctx, global);
+
+    for (uint32_t i = 0; i < nv; i++)
+        JS_FreeValue(ctx, ev.vars[i]);
+    for (uint32_t i = 0; i < ev.n; i++)
+        JS_FreeValue(ctx, ev.memo[i]);
+    js_free(ctx, ev.vars);
+    js_free(ctx, ev.memo);
+    JS_FreeValue(ctx, vars);
+    JS_FreeValue(ctx, input);
+    JS_FreeValue(ctx, obj);
+done:
+    free(ss.v);
+    sym_active = saved_active;
+    rt->malloc_gc_threshold = saved_threshold;
+    return err;
+}
+
+static void sym_checkpoint(JSContext *ctx, JSFunctionBytecode *b,
+                           JSStackFrame *sf, JSValue *sp)
+{
+    char *payload;
+    const char *err;
+    if (!sym_hooks.checkpoint)
+        return;
+    /* only where a branch is recorded: not in the prelude, not on objects */
+    if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
+        return;
+    if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT && sym_kind(sp[-1].sym) != SK_BOOL)
+        return;
+    if (!sym_chain_ok(sf)) {
+        sym_record_event(ctx, "checkpoint-refused", "native frame or unknown caller stack");
+        return;
+    }
+    sf->sym_sp = sp;
+    payload = sym_hooks.checkpoint(ctx, sym_trace_len());
+    if (payload) {
+        err = sym_resume(ctx, payload);
+        free(payload);
+        if (err && sym_hooks.resume_failed)
+            sym_hooks.resume_failed(ctx, err);
+    }
+    sf->sym_sp = NULL;
 }
