@@ -289,7 +289,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
     {
       description: "List branch sides not yet reached (or with another status), with the condition each would need to make true.",
       inputSchema: {
-        status: z.enum(["open", "infeasible", "unknown", "diverged", "unsupported"]).optional(),
+        status: z.enum(["open", "deferred", "infeasible", "unknown", "diverged", "unsupported"]).optional(),
         file: z.string().optional(),
         start_line: z.number().int().optional(),
         end_line: z.number().int().optional(),

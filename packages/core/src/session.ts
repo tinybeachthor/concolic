@@ -38,7 +38,8 @@ import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metri
 import { openQueryCache, queryKey, type QueryCache } from "./qcache.ts";
 import { prettyBranch } from "./pretty.ts";
 import { replayOnNode, type ReplayOutcome } from "./replay.ts";
-import { createSolver, type ModelValue, type SmtSolver } from "./solver.ts";
+import { BvUnsupported, checkBv } from "./bvenc.ts";
+import { createSolver, Solver, type ModelValue, type SmtSolver, type SolveResult } from "./solver.ts";
 import { numLit, SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
 
@@ -60,6 +61,12 @@ export interface SessionOptions {
   runTimeoutMs?: number;
   /** per solver check, in ms (default 1000) */
   solverTimeoutMs?: number;
+  /**
+   * First-pass budget per check, in ms (default 150). Items whose query
+   * gives up within it are deferred and retried with solverTimeoutMs once no
+   * open item is left. 0 solves every item with the full budget at once.
+   */
+  quickTimeoutMs?: number;
   /** branches deeper than this in a trace are not flipped */
   maxDepth?: number;
   poolSize?: number;
@@ -93,6 +100,19 @@ export interface SessionOptions {
   concretize?: boolean;
   /** name assertions and learn from unsat cores (default true) */
   unsatCores?: boolean;
+  /**
+   * when a query fails, run a model of the flipped branch alone, once per
+   * branch side (default true)
+   */
+  optimistic?: boolean;
+  /**
+   * Solve as bit-vectors (bounded strings as arrays of code units; see
+   * bvenc.ts), with a tiny tier first (strings of at most 4 units, arrays of
+   * at most 3 elements) and the large tier's strings capped at 24 units; the
+   * string theory takes what the encoding does not cover. Default true;
+   * CONCOLIC_BV=0 turns it off.
+   */
+  bv?: boolean;
   /** cache solver answers and unsat cores (default true) */
   cache?: boolean;
   /**
@@ -118,6 +138,10 @@ export interface SolverStats {
   cacheHits: { exact: number; core: number };
   /** queries sent with variables pinned to their current values */
   concretized: number;
+  /** items deferred by the first pass (gave up within its budget) */
+  deferred: number;
+  /** runs of a model of the flipped branch alone (the full query failed) */
+  optimistic: number;
   /** path constraints per query before and after slicing (sums) */
   assertsFull: number;
   assertsSliced: number;
@@ -130,6 +154,8 @@ function emptySolverStats(): SolverStats {
     byOutcome: { sat: { n: 0, ms: 0 }, unsat: { n: 0, ms: 0 }, unknown: { n: 0, ms: 0 }, error: { n: 0, ms: 0 } },
     cacheHits: { exact: 0, core: 0 },
     concretized: 0,
+    deferred: 0,
+    optimistic: 0,
     assertsFull: 0,
     assertsSliced: 0,
   };
@@ -145,6 +171,8 @@ function statsDelta(a: SolverStats, b: SolverStats): SolverStats {
   }
   out.cacheHits = { exact: a.cacheHits.exact - b.cacheHits.exact, core: a.cacheHits.core - b.cacheHits.core };
   out.concretized = a.concretized - b.concretized;
+  out.deferred = a.deferred - b.deferred;
+  out.optimistic = a.optimistic - b.optimistic;
   out.assertsFull = a.assertsFull - b.assertsFull;
   out.assertsSliced = a.assertsSliced - b.assertsSliced;
   return out;
@@ -203,7 +231,11 @@ export interface SourceLoc {
 }
 
 /** Status of one side of a branch in the execution tree. */
-export type SideStatus = "seen" | "open" | "infeasible" | "unknown" | "diverged" | "unsupported";
+/**
+ * "deferred": the first pass's short budget did not settle the query; it is
+ * retried with the full budget once no open item is left.
+ */
+export type SideStatus = "seen" | "open" | "deferred" | "infeasible" | "unknown" | "diverged" | "unsupported";
 
 interface TreeNode {
   /** branch site reached after this prefix */
@@ -318,13 +350,20 @@ export interface ExploreOptions {
   /**
    * "plateau": also stop once `plateauRuns` runs in a row added no branch
    * side and no finding, and no uncovered side has an item left that is not
-   * capped (see sideAttempts). Default "budget".
+   * capped (see sideAttempts); or after four times as many runs, or ten
+   * times as many frontier items tried (a failed item costs solver time but
+   * adds no run), without progress regardless. Default "budget".
    */
   stopWhen?: "budget" | "plateau";
   /** default 50 */
   plateauRuns?: number;
   /** never solve for branch sides that are already covered (default false) */
   skipCovered?: boolean;
+  /**
+   * retry deferred items with the full solver budget once no open item is
+   * left (default true); false leaves them deferred, for tight budgets
+   */
+  hardPass?: boolean;
 }
 
 /** failed attempts (infeasible, unknown, diverged) after which a side ranks last */
@@ -416,13 +455,31 @@ const AUTO_FRESH_SAMPLES = 3;
 /** after that, every n-th resumable item still runs fresh, as a sample */
 const AUTO_PROBE_EVERY = 5;
 
+/**
+ * tier before the first, bit-vectors only: small scope first (most branches
+ * are reachable with tiny inputs, and those queries are the cheapest)
+ */
+const TINY = { strLen: 4, arrayLen: 3 };
+/** budget for checking a bit-vector unsat core without size bounds */
+const LIFT_MS = 100;
+
 /** first solver tier: small numbers and short printable strings */
 const SMALL = { number: 10_000, strLen: 12, chars: ["\\u{20}", "\\u{7e}"] };
-/** second tier (character bounds are SMT-LIB escapes) */
-const LARGE = { strLen: 256, chars: ["\\u{0}", "\\u{ffff}"] };
+/**
+ * second tier (character bounds are SMT-LIB escapes); as bit-vectors strings
+ * stay shorter: past a few dozen units the encoding grows faster than the
+ * string theory slows down
+ */
+const LARGE = { strLen: 256, bvStrLen: 24, chars: ["\\u{0}", "\\u{ffff}"] };
 
 type VarLike = { name: string; kind: number };
-type QueryResult = { fresh: Map<string, ModelValue> | "unsat" | "unknown" | "error"; resume?: Map<string, ModelValue> };
+/** "scope": unsat within the first pass's size bounds only (not a proof) */
+type QueryResult = { fresh: Map<string, ModelValue> | "unsat" | "scope" | "unknown" | "error"; resume?: Map<string, ModelValue> };
+/** "quick": first pass (short budget, small tier); "full": every tier, full budget */
+type SolveMode = "quick" | "full";
+/** size limits of one solver check: tiny and small as bit-vectors, large as strings */
+type Tier = "tiny" | "small" | "large";
+type Plan = { input: RunInput; resume?: ResumePlan; optimistic?: boolean };
 type ResumePlan = { state: StateRef; vars: Record<string, unknown> };
 type Opts = Required<Omit<SessionOptions, "tsconfig" | "outDir" | "ledgerDir" | "metricsFile" | "workers">> & {
   workers: number;
@@ -477,6 +534,8 @@ export class Session {
   #solver: SmtSolver;
   /** one solver per worker (the first is #solver) */
   #solvers: SmtSolver[] = [];
+  /** a Z3 process per worker for bit-vector queries */
+  #bvSolvers = new Map<SmtSolver, Solver>();
   #map: TraceMap;
   #mapDir: string;
   #siteKeys = new Map<string, string>();
@@ -494,6 +553,8 @@ export class Session {
   #coveredSides = 0;
   /** failed attempts per "site|dir" */
   readonly sideAttempts = new Map<string, number>();
+  /** sides an optimistic model was tried for */
+  #optimisticTried = new Set<string>();
   #gainMemo = new Map<string, number>();
   #gainVersion = -1;
   #staticByFile = new Map<string, StaticBranch[]>();
@@ -537,6 +598,7 @@ export class Session {
       maxArrayLength: o.maxArrayLength ?? 6,
       runTimeoutMs: o.runTimeoutMs ?? 2000,
       solverTimeoutMs: o.solverTimeoutMs ?? 1000,
+      quickTimeoutMs: Math.min(o.quickTimeoutMs ?? 150, o.solverTimeoutMs ?? 1000),
       maxDepth: o.maxDepth ?? 2000,
       workers: o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : Math.max(1, o.workers ?? 1),
       poolSize: Math.max(o.poolSize ?? 1, o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : (o.workers ?? 1)),
@@ -551,6 +613,8 @@ export class Session {
       slice: o.slice ?? true,
       concretize: o.concretize ?? true,
       unsatCores: o.unsatCores ?? true,
+      optimistic: o.optimistic ?? true,
+      bv: o.bv ?? process.env.CONCOLIC_BV !== "0",
       cache: o.cache ?? true,
       cacheDir: path.resolve(
         o.cacheDir ?? (o.ledgerDir ? path.join(o.ledgerDir, "cache") : path.join(process.cwd(), ".concolic", "cache")),
@@ -583,6 +647,7 @@ export class Session {
     untrackSession(this);
     this.#cache.flush();
     for (const x of this.#solvers) x.close();
+    for (const x of this.#bvSolvers.values()) x.close();
     await this.#pool.close();
   }
 
@@ -1124,7 +1189,10 @@ export class Session {
     resumeExtra?: string[],
     assumptions: Assumption[] = this.assumptions,
     solver: SmtSolver = this.#solver,
+    mode: SolveMode = "full",
   ): Promise<QueryResult> {
+    const quick = mode === "quick";
+    const budget = quick ? this.opts.quickTimeoutMs : this.opts.solverTimeoutMs;
     const declared = new Set(traceVars.map((v) => v.name));
     const vars = [...traceVars];
     const decls = [...traceDecls];
@@ -1174,7 +1242,8 @@ export class Session {
       }
       return out;
     };
-    for (const tier of ["small", "large"] as const) {
+    const tiers: Tier[] = [...(this.opts.bv ? (["tiny"] as const) : []), "small", ...(quick ? [] : (["large"] as const))];
+    for (const tier of tiers) {
       const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier));
       const layer = [...domains, ...bounds, ...assumed, ...extra];
       const layers = [layer];
@@ -1193,24 +1262,48 @@ export class Session {
         metrics.cacheHits.inc({ target: this.target, kind: "core" });
         // a core without size bounds holds for every tier
         if (!core.some((c) => boundSet.has(c.slice(sort.length + 1)))) return { fresh: "unsat" };
+        if (quick && tier !== "tiny") return { fresh: "scope" };
         continue;
       }
       const key = queryKey(decls, layer);
       const known = this.#cache.get(key);
-      if (known && (known.s === "unsat" || (known.s === "unknown" && known.b >= this.opts.solverTimeoutMs) || (known.s === "sat" && !resuming))) {
+      if (known && (known.s === "unsat" || (known.s === "unknown" && known.b >= budget) || (known.s === "sat" && !resuming))) {
         this.solverStats.cacheHits.exact++;
         metrics.cacheHits.inc({ target: this.target, kind: "exact" });
-        if (known.s === "unsat") continue;
+        if (known.s === "unsat") {
+          if (quick && tier !== "tiny") return { fresh: "scope" };
+          continue;
+        }
         if (known.s === "unknown") return { fresh: "unknown" };
         const m = new Map(Object.entries(known.m));
         return resumeExtra ? { fresh: byName(m, freshMentioned), resume: byName(m, resumeMentioned) } : { fresh: byName(m, freshMentioned) };
       }
 
       this.solverCalls++;
-      let res;
+      let res: SolveResult[] | undefined;
       const tq = performance.now();
+      // each tier's bounds make it a finite problem: bit-vectors first, the
+      // string theory for what the encoding does not cover
+      if (this.opts.bv) {
+        try {
+          res = await checkBv(this.#bvFor(solver), decls, layers, names, { timeoutMs: budget });
+          for (const x of res) x.solver = "z3-bv";
+        } catch (e) {
+          if (!(e instanceof BvUnsupported)) this.solverErrors.push(`bv: ${String((e as Error).message)}`);
+          res = undefined;
+        }
+        // the tiny tier exists only as bit-vectors
+        if (!res && tier === "tiny") continue;
+        // gave up at tiny scope: the small tier decides
+        if (res && tier === "tiny" && res[res.length - 1]!.status === "unknown") {
+          this.#noteQuery("unknown", "z3-bv", tier, performance.now() - tq);
+          continue;
+        }
+        // A bit-vector unknown stays unknown: on the logged corpus, the string
+        // theory never settled a query the encoding gave up on.
+      }
       try {
-        res = await solver.checkLayers(decls, layers, names);
+        res ??= await solver.checkLayers(decls, layers, names, { timeoutMs: budget });
       } catch (e) {
         this.solverErrors.push(String((e as Error).message));
         this.#noteQuery("error", undefined, tier, performance.now() - tq);
@@ -1219,10 +1312,17 @@ export class Session {
       const [f, r] = res;
       this.#noteQuery(f!.status, f!.solver, tier, performance.now() - tq);
       if (f!.status === "sat") this.#cache.set(key, { s: "sat", m: Object.fromEntries(f!.model) });
-      else if (f!.status === "unknown") this.#cache.set(key, { s: "unknown", b: this.opts.solverTimeoutMs });
+      else if (f!.status === "unknown") this.#cache.set(key, { s: "unknown", b: budget });
       else if (f!.core?.length) {
         this.#cache.addCore(scoped(f!.core));
         if (!f!.core.some((c) => boundSet.has(c))) return { fresh: "unsat" };
+        // A bit-vector core always holds its variables' size bounds (the
+        // encoding needs them). Without them it is small: the string theory
+        // often proves it unsat for every size at once, sparing the
+        // remaining tiers.
+        if (f!.solver === "z3-bv" && (await this.#lift(decls, f!.core.filter((c) => !boundSet.has(c)), solver, budget, scoped))) {
+          return { fresh: "unsat" };
+        }
       } else this.#cache.set(key, { s: "unsat" });
       if (resumeExtra && !resumeExtra.length && f!.status === "sat") {
         return { fresh: byName(f!.model, freshMentioned), resume: byName(f!.model, resumeMentioned) };
@@ -1230,8 +1330,27 @@ export class Session {
       if (r?.status === "sat") return { fresh: byName(f!.model, freshMentioned), resume: byName(r.model, resumeMentioned) };
       if (f!.status === "sat") return { fresh: byName(f!.model, freshMentioned) };
       if (f!.status === "unknown") return { fresh: "unknown" };
+      if (quick && tier !== "tiny") return { fresh: "scope" };
     }
     return { fresh: "unsat" };
+  }
+
+  /** is `core` unsat without size bounds (string theory, short budget)? */
+  async #lift(decls: string[], core: string[], solver: SmtSolver, budget: number, scoped: (cs: string[]) => string[]): Promise<boolean> {
+    if (!core.length) return false;
+    this.solverCalls++;
+    const t = performance.now();
+    let r: SolveResult;
+    try {
+      r = await solver.check(decls, core, [], { timeoutMs: Math.min(budget, LIFT_MS) });
+    } catch {
+      this.#noteQuery("error", undefined, "lift", performance.now() - t);
+      return false;
+    }
+    this.#noteQuery(r.status, r.solver, "lift", performance.now() - t);
+    if (r.status !== "unsat") return false;
+    this.#cache.addCore(scoped(r.core?.length ? r.core : core));
+    return true;
   }
 
   #noteQuery(outcome: SolveOutcome, solver: string | undefined, tier: string, ms: number): void {
@@ -1319,6 +1438,15 @@ export class Session {
     };
   }
 
+  #bvFor(solver: SmtSolver): Solver {
+    let s = this.#bvSolvers.get(solver);
+    if (!s) {
+      s = new Solver({ kind: "z3", timeoutMs: this.opts.solverTimeoutMs, unsatCores: this.opts.unsatCores });
+      this.#bvSolvers.set(solver, s);
+    }
+    return s;
+  }
+
   #solverFor(worker: number): SmtSolver {
     while (this.#solvers.length <= worker) {
       this.#solvers.push(createSolver({ timeoutMs: this.opts.solverTimeoutMs, unsatCores: this.opts.unsatCores }));
@@ -1326,7 +1454,8 @@ export class Session {
     return this.#solvers[worker]!;
   }
 
-  async #plan(item: FrontierItem, solver: SmtSolver = this.#solver): Promise<{ input: RunInput; resume?: ResumePlan } | null> {
+  async #plan(item: FrontierItem, solver: SmtSolver = this.#solver, mode: SolveMode = "full"): Promise<Plan | null> {
+    if (this.opts.quickTimeoutMs <= 0) mode = "full";
     const base = this.runs[item.fromRun]!;
     const sym = base.sym;
     if (!sym) {
@@ -1439,14 +1568,14 @@ export class Session {
         this.solverStats.concretized++;
         metrics.concretized.inc({ target: this.target, reason: a.reason });
       }
-      q = await this.#query(vars, decls, sort, [...fresh, ...auxF.defs, ...a.pins], resumeExtra, sliced.assumptions, solver);
+      q = await this.#query(vars, decls, sort, [...fresh, ...auxF.defs, ...a.pins], resumeExtra, sliced.assumptions, solver, mode);
       if (q.fresh instanceof Map || q.fresh === "error") break;
       // the full query gave up: retry with only the target's variables free
-      else if (!a.reason && q.fresh === "unknown" && nonTarget.length) {
+      else if (!a.reason && q.fresh === "unknown" && nonTarget.length && mode === "full") {
         attempts.push({ pins: nonTarget, reason: "unknown" });
       }
     }
-    if (q.fresh === "unsat" && attempts[attempts.length - 1]!.reason) q = { fresh: "unknown" };
+    if ((q.fresh === "unsat" || q.fresh === "scope") && attempts[attempts.length - 1]!.reason) q = { fresh: "unknown" };
     if (q.resume && st) {
       const input = applyModel(base.input, this.schema, q.resume);
       const values: Record<string, unknown> = {};
@@ -1463,9 +1592,53 @@ export class Session {
       }
       return { input: applyModel(base.input, this.schema, q.fresh) };
     }
-    item.status = q.fresh === "error" ? "unsupported" : q.fresh === "unknown" ? "unknown" : "infeasible";
+    item.status =
+      q.fresh === "error"
+        ? "unsupported"
+        : mode === "quick" && q.fresh !== "unsat"
+          ? "deferred"
+          : q.fresh === "unknown" || q.fresh === "scope"
+            ? "unknown"
+            : "infeasible";
+    if (item.status === "deferred") this.solverStats.deferred++;
     if (this.assumptions.length && q.fresh !== "error") item.blockedBy = this.assumptions.map((a) => a.id);
-    return null;
+    if (q.fresh === "error" || q.fresh === "unsat") return null;
+    return this.#optimistic(item, base, tr, sort, targetNode, target, solver);
+  }
+
+  /**
+   * Optimistic solving (QSYM, Kirenenko): when the full query fails, a model
+   * of the flipped branch alone, run as a plain input. It may not follow the
+   * item's prefix, but it reaches the branch's other side from somewhere
+   * else often enough to be worth one run per side. If even the branch alone
+   * is unsat, so is every query containing it: the item is infeasible.
+   */
+  async #optimistic(
+    item: FrontierItem,
+    base: RunRecord,
+    tr: SmtTranslator,
+    sort: NumberSort,
+    targetNode: number,
+    target: string,
+    solver: SmtSolver,
+  ): Promise<Plan | null> {
+    const side = `${item.site}|${item.dir}`;
+    if (!this.opts.optimistic || this.#optimisticTried.has(side) || this.sites.get(item.site)?.covered[item.dir ? 1 : 0]) return null;
+    this.#optimisticTried.add(side);
+    const targetVars = tr.varsOf(targetNode);
+    const sliced = this.#slice(targetVars, []);
+    const vars: VarLike[] = base.sym!.vars.filter((v) => sliced.vars.has(v.name));
+    const aux = tr.auxFor([target]);
+    const decls = [...vars.map((v) => this.#declare(v, sort)), ...aux.decls];
+    const q = await this.#query(vars, decls, sort, [target, ...aux.defs], undefined, sliced.assumptions, solver, "quick");
+    metrics.optimistic.inc({ target: this.target, result: q.fresh instanceof Map ? "sat" : q.fresh });
+    if (q.fresh === "unsat") {
+      item.status = "infeasible";
+      return null;
+    }
+    if (!(q.fresh instanceof Map)) return null;
+    this.solverStats.optimistic++;
+    return { input: applyModel(base.input, this.schema, q.fresh), optimistic: true };
   }
 
   /** constraints every model must satisfy: literal unions, array lengths */
@@ -1505,15 +1678,20 @@ export class Session {
   }
 
   /** size limits per solver tier */
-  #bounds(v: VarLike, sort: NumberSort, tier: "small" | "large"): string[] {
+  #bounds(v: VarLike, sort: NumberSort, tier: Tier): string[] {
     const name = smtVarName(v.name);
     if (v.kind === SymKind.STR) {
-      const t = tier === "small" ? SMALL : LARGE;
-      return [`(<= (str.len ${name}) ${t.strLen})`, `(str.in_re ${name} (re.* (re.range "${t.chars[0]}" "${t.chars[1]}")))`];
+      const t = tier === "large" ? LARGE : SMALL;
+      const len = tier === "tiny" ? TINY.strLen : tier === "large" && this.opts.bv ? LARGE.bvStrLen : t.strLen;
+      return [`(<= (str.len ${name}) ${len})`, `(str.in_re ${name} (re.* (re.range "${t.chars[0]}" "${t.chars[1]}")))`];
     }
     if (v.kind === SymKind.NUM) {
-      if (nodeForVar(this.schema, v.name)?.path.role === "length") return [];
-      const b = tier === "small" ? SMALL.number : this.opts.numberBound;
+      if (nodeForVar(this.schema, v.name)?.path.role === "length") {
+        // a tier bound, not a domain: a core with it holds only in this tier
+        if (tier !== "tiny") return [];
+        return sort === "BV" ? [`(bvsle ${name} ${numBV(TINY.arrayLen)})`] : [`(<= ${name} ${numInt(TINY.arrayLen, sort)})`];
+      }
+      const b = tier === "large" ? this.opts.numberBound : SMALL.number;
       if (sort === "BV") return [`(and (bvsle ${numBV(-b)} ${name}) (bvsle ${name} ${numBV(b)}))`];
       return [`(and (<= ${numInt(-b, sort)} ${name}) (<= ${name} ${numInt(b, sort)}))`];
     }
@@ -1593,7 +1771,7 @@ export class Session {
     return gain;
   }
 
-  #pick(strategy: Strategy, skipCovered = false, exclude?: Set<FrontierItem>): FrontierItem | undefined {
+  #pick(strategy: Strategy, skipCovered = false, exclude?: Set<FrontierItem>, status: SideStatus = "open"): FrontierItem | undefined {
     const uncovered = (it: FrontierItem) => !this.sites.get(it.site)?.covered[it.dir ? 1 : 0];
     const lib = (it: FrontierItem) => (this.#isLibrarySite(it.site) ? 1 : 0);
     const capped = (it: FrontierItem) => ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) >= SIDE_ATTEMPTS ? 1 : 0);
@@ -1626,7 +1804,7 @@ export class Session {
     let best: FrontierItem | undefined;
     let bestScore: number[] = [];
     for (const it of this.items) {
-      if (it.status !== "open" || exclude?.has(it)) continue;
+      if (it.status !== status || exclude?.has(it)) continue;
       if (skipCovered && !uncovered(it)) continue;
       const s = score(it);
       if (!best || lexLess(s, bestScore)) {
@@ -1638,11 +1816,14 @@ export class Session {
   }
 
   /** no progress for a while, and nothing promising left */
-  #plateaued(sinceProgress: number, plateauRuns: number): boolean {
-    if (sinceProgress < plateauRuns) return false;
-    if (sinceProgress >= plateauRuns * 4) return true;
+  #plateaued(runsSince: number, triedSince: number, plateauRuns: number, hardPass: boolean): boolean {
+    // failed items add no runs but cost solver time: a cap in items tried
+    if (triedSince >= plateauRuns * 10) return true;
+    if (runsSince < plateauRuns) return false;
+    if (runsSince >= plateauRuns * 4) return true;
     for (const it of this.items) {
-      if (it.status !== "open" || this.sites.get(it.site)?.covered[it.dir ? 1 : 0]) continue;
+      if (!(it.status === "open" || (hardPass && it.status === "deferred"))) continue;
+      if (this.sites.get(it.site)?.covered[it.dir ? 1 : 0]) continue;
       if ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) < SIDE_ATTEMPTS) return false;
     }
     return true;
@@ -1663,8 +1844,13 @@ export class Session {
 
     if (this.runs.length === 0) await this.runInput((await this.#solveSeed()) ?? this.defaultInput());
     const plateauRuns = o.plateauRuns ?? 50;
+    const hardPass = o.hardPass ?? true;
     let lastProgress = -1;
-    let progressAt = this.runs.length;
+    // progress is measured in items tried: a failed one costs solver time
+    // but adds no run
+    let tried = 0;
+    let progressAt = 0;
+    let progressRun = this.runs.length;
     while (true) {
       if (this.runs.length - runs0 >= maxRuns) {
         stopped = "maxRuns";
@@ -1677,12 +1863,14 @@ export class Session {
       const progress = this.#coveredSides + this.findingsByKey.size;
       if (progress !== lastProgress) {
         lastProgress = progress;
-        progressAt = this.runs.length;
+        progressAt = tried;
+        progressRun = this.runs.length;
       }
-      if (o.stopWhen === "plateau" && this.#plateaued(this.runs.length - progressAt, plateauRuns)) {
+      if (o.stopWhen === "plateau" && this.#plateaued(this.runs.length - progressRun, tried - progressAt, plateauRuns, hardPass)) {
         const fr = this.focusReport();
         if (fr && fr.fullyCovered < fr.branches && (await this.#relax())) {
-          progressAt = this.runs.length;
+          progressAt = tried;
+          progressRun = this.runs.length;
           continue;
         }
         stopped = "plateau";
@@ -1691,11 +1879,32 @@ export class Session {
       // a batch of the best items, one per worker: solved and run at once,
       // recorded in pick order (so the outcome does not depend on timing)
       const room = Math.min(this.opts.workers, maxRuns - (this.runs.length - runs0));
+      // open items get the first pass's short budget; deferred ones the full
+      // budget, once no open item is left or the first pass stopped paying off
       const batch = new Set<FrontierItem>();
-      for (let k = 0; k < room; k++) {
-        const it = this.#pick(strategy, o.skipCovered, batch);
-        if (!it) break;
-        batch.add(it);
+      let mode: SolveMode = "quick";
+      const stalled = tried - progressAt >= Math.max(5, Math.floor(plateauRuns / 5));
+      if (!(hardPass && stalled)) {
+        for (let k = 0; k < room; k++) {
+          const it = this.#pick(strategy, o.skipCovered, batch);
+          if (!it) break;
+          batch.add(it);
+        }
+      }
+      if (!batch.size && hardPass) {
+        mode = "full";
+        for (let k = 0; k < room; k++) {
+          const it = this.#pick(strategy, o.skipCovered, batch, "deferred");
+          if (!it) break;
+          batch.add(it);
+        }
+      }
+      if (!batch.size && stalled) {
+        for (let k = 0; k < room; k++) {
+          const it = this.#pick(strategy, o.skipCovered, batch);
+          if (!it) break;
+          batch.add(it);
+        }
       }
       if (!batch.size) {
         const fr = this.focusReport();
@@ -1703,19 +1912,26 @@ export class Session {
         break;
       }
       const items = [...batch];
+      tried += items.length;
+      // an optimistic run is a plain run: it is not judged against the item
+      const forItem = (it: FrontierItem, p: Plan) => (p.optimistic ? undefined : it);
+      const optimisticReach = (it: FrontierItem, p: Plan, rec: RunRecord) => {
+        if (p.optimistic && it.status !== "infeasible" && this.#reached(rec, it)) it.status = "seen";
+      };
       if (items.length === 1) {
         const item = items[0]!;
-        const plan = await this.#plan(item);
-        if (plan) await this.runInput(plan.input, item, plan.resume);
+        const plan = await this.#plan(item, this.#solver, mode);
+        if (plan) optimisticReach(item, plan, await this.runInput(plan.input, forItem(item, plan), plan.resume));
       } else {
-        const plans = await Promise.all(items.map((it, k) => this.#plan(it, this.#solverFor(k))));
-        const results = await Promise.all(items.map((it, k) => (plans[k] ? this.#execute(plans[k].input, it) : undefined)));
+        const plans = await Promise.all(items.map((it, k) => this.#plan(it, this.#solverFor(k), mode)));
+        const results = await Promise.all(items.map((it, k) => (plans[k] ? this.#execute(plans[k].input, forItem(it, plans[k])) : undefined)));
         items.forEach((it, k) => {
-          if (plans[k] && results[k]) this.#record(plans[k].input, results[k], it);
+          if (plans[k] && results[k]) optimisticReach(it, plans[k], this.#record(plans[k].input, results[k], forItem(it, plans[k])));
         });
       }
       for (const item of items) {
-        if (item.status === "seen") continue;
+        // a deferred item has not failed yet
+        if (item.status === "seen" || item.status === "deferred") continue;
         const k = `${item.site}|${item.dir}`;
         this.sideAttempts.set(k, (this.sideAttempts.get(k) ?? 0) + 1);
       }
@@ -1749,9 +1965,12 @@ export class Session {
   async exploreItem(id: number): Promise<{ item: FrontierItem; run?: RunRecord }> {
     const item = this.items[id];
     if (!item) throw new Error(`no frontier item ${id}`);
-    if (item.status !== "open") return { item };
+    if (item.status !== "open" && item.status !== "deferred") return { item };
     const plan = await this.#plan(item);
-    return { item, run: plan ? await this.runInput(plan.input, item, plan.resume) : undefined };
+    if (!plan) return { item };
+    const run = await this.runInput(plan.input, plan.optimistic ? undefined : item, plan.resume);
+    if (plan.optimistic && (item.status as SideStatus) !== "infeasible" && this.#reached(run, item)) item.status = "seen";
+    return { item, run };
   }
 
   // ---- V8 replay -------------------------------------------------------------
@@ -1889,7 +2108,7 @@ export class Session {
   }
 
   frontierSummary(): Record<SideStatus, number> {
-    const out: Record<SideStatus, number> = { seen: 0, open: 0, infeasible: 0, unknown: 0, diverged: 0, unsupported: 0 };
+    const out: Record<SideStatus, number> = { seen: 0, open: 0, deferred: 0, infeasible: 0, unknown: 0, diverged: 0, unsupported: 0 };
     for (const it of this.items) out[it.status]++;
     return out;
   }

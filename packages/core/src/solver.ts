@@ -14,8 +14,8 @@ export interface SolveResult {
   /** values of the requested variables (sat only) */
   model: Map<string, ModelValue>;
   ms: number;
-  /** the solver that produced it */
-  solver?: SolverKind;
+  /** the solver that produced it ("z3-bv": Z3 on the bit-vector encoding) */
+  solver?: SolverKind | "z3-bv";
   /** unsat only, with unsatCores: assertions (as sent) that are unsat together */
   core?: string[];
 }
@@ -37,9 +37,9 @@ export interface SolverOptions {
 
 // ---- s-expression parsing --------------------------------------------------
 
-type SExpr = string | SExpr[];
+export type SExpr = string | SExpr[];
 
-function parseSExprs(text: string): SExpr[] {
+export function parseSExprs(text: string): SExpr[] {
   const out: SExpr[] = [];
   const stack: SExpr[][] = [];
   const re = /\s*(\(|\)|\|[^|]*\||"(?:[^"]|"")*"|[^\s()]+)/y;
@@ -67,7 +67,7 @@ export function decodeStrLit(tok: string): string {
   });
 }
 
-function evalValue(e: SExpr): ModelValue {
+export function evalValue(e: SExpr): ModelValue {
   if (typeof e === "string") {
     if (e.startsWith('"')) return decodeStrLit(e);
     if (e === "true") return true;
@@ -107,14 +107,32 @@ const Z3_ONLY = /\b(?:seq\.map|bv2int|char\.(?:<=|to_bv|from_bv))\b|\(_ Char /;
 
 /** resource units per millisecond of solving, measured on string queries */
 const Z3_RLIMIT_PER_MS = 2000;
+/** the same for QF_BV queries (bit-blasting and SAT), measured on encoded string queries */
+const Z3_BV_RLIMIT_PER_MS = 4000;
 const CVC5_RLIMIT_PER_MS = 220;
 
 /** a query was cancelled because another solver answered first */
 export class SolverAborted extends Error {}
 
+/** per-query overrides of the solver's options */
+export interface CheckOptions {
+  /** budget for this query (default: the solver's timeoutMs) */
+  timeoutMs?: number;
+  /** name assertions and read an unsat core (default: the solver's unsatCores) */
+  cores?: boolean;
+  /** SMT-LIB logic, e.g. QF_BV (default: none for Z3, ALL for cvc5) */
+  logic?: string;
+  /**
+   * Check each layer in its own push scope (default true). A single layer
+   * needs none, and without one Z3 can use its non-incremental tactics:
+   * for bit-vectors, bit-blasting to SAT is often 100x faster.
+   */
+  incremental?: boolean;
+}
+
 export interface SmtSolver {
-  check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult>;
-  checkLayers(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]>;
+  check(declarations: string[], assertions: string[], vars: string[], opts?: CheckOptions): Promise<SolveResult>;
+  checkLayers(declarations: string[], layers: string[][], vars: string[], opts?: CheckOptions): Promise<SolveResult[]>;
   close(): void;
 }
 
@@ -130,26 +148,32 @@ export class Solver implements SmtSolver {
   #closed = false;
   #queue: Promise<unknown> = Promise.resolve();
   #seq = 0;
-  #prelude: string[];
 
   constructor(opts: SolverOptions = {}) {
     this.#opts = opts;
     this.kind = opts.kind ?? "z3";
-    const t = opts.timeoutMs;
-    this.#prelude =
-      this.kind === "z3"
-        ? [
-            `(set-option :print-success false)`,
-            `(set-option :produce-models true)`,
-            ...(opts.unsatCores ? [`(set-option :produce-unsat-cores true)`] : []),
-            ...(t ? [`(set-option :rlimit ${t * Z3_RLIMIT_PER_MS})`] : []),
-          ]
-        : [`(set-logic ALL)`];
     this.#start();
   }
 
+  /** options set after each (reset): every query states its own */
+  #prelude(t: number | undefined, cores: boolean, logic: string | undefined): string[] {
+    if (this.kind === "z3") {
+      return [
+        `(set-option :print-success false)`,
+        `(set-option :produce-models true)`,
+        `(set-option :produce-unsat-cores ${cores})`,
+        `(set-option :rlimit ${t ? t * (logic === "QF_BV" ? Z3_BV_RLIMIT_PER_MS : Z3_RLIMIT_PER_MS) : 0})`,
+        ...(logic ? [`(set-logic ${logic})`] : []),
+      ];
+    }
+    return [
+      `(set-option :produce-unsat-cores ${cores})`,
+      `(set-option :rlimit-per ${t ? t * CVC5_RLIMIT_PER_MS : 0})`,
+      `(set-logic ${logic ?? "ALL"})`,
+    ];
+  }
+
   #start(): void {
-    const t = this.#opts.timeoutMs;
     const proc =
       this.kind === "z3"
         ? spawn(this.#opts.z3Path ?? "z3", ["-in", "-smt2"], { stdio: "pipe" })
@@ -160,8 +184,6 @@ export class Solver implements SmtSolver {
               "--incremental",
               "--strings-exp",
               "--produce-models",
-              ...(this.#opts.unsatCores ? ["--produce-unsat-cores"] : []),
-              ...(t ? [`--rlimit-per=${t * CVC5_RLIMIT_PER_MS}`] : []),
             ],
             { stdio: "pipe" },
           );
@@ -234,8 +256,8 @@ export class Solver implements SmtSolver {
    * Checks `declarations + assertions` in a fresh scope and returns values
    * for `vars` (SMT names) when sat. Solver errors reject the promise.
    */
-  async check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult> {
-    return (await this.checkLayers(declarations, [assertions], vars))[0]!;
+  async check(declarations: string[], assertions: string[], vars: string[], opts?: CheckOptions): Promise<SolveResult> {
+    return (await this.checkLayers(declarations, [assertions], vars, opts))[0]!;
   }
 
   /**
@@ -247,20 +269,22 @@ export class Solver implements SmtSolver {
    * layer is one round trip ending in an echo marker, so error output cannot
    * desynchronize later calls.
    */
-  checkLayers(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]> {
+  checkLayers(declarations: string[], layers: string[][], vars: string[], opts: CheckOptions = {}): Promise<SolveResult[]> {
     const run = async (): Promise<SolveResult[]> => {
       if (this.#dead && !this.#closed) this.#start(); // crashed earlier: start over
       const t0 = performance.now();
       const results: SolveResult[] = [];
       const log: string[] = [];
+      const t = opts.timeoutMs ?? this.#opts.timeoutMs;
+      const cores = opts.cores ?? !!this.#opts.unsatCores;
       // A fresh context per query: Z3's string solver keeps state across
       // push/pop that makes later, unrelated queries much slower.
-      let cmds = ["(reset)", ...this.#prelude, ...declarations];
-      const cores = this.#opts.unsatCores;
+      let cmds = ["(reset)", ...this.#prelude(t, cores, opts.logic), ...declarations];
       const named: string[] = [];
+      const scoped = opts.incremental !== false || layers.length > 1;
       for (const layer of layers) {
         const marker = `@@done${++this.#seq}`;
-        cmds.push("(push 1)");
+        if (scoped) cmds.push("(push 1)");
         for (const a of layer) {
           if (cores) cmds.push(`(assert (! ${a} :named |$c${named.push(a) - 1}|))`);
           else cmds.push(`(assert ${a})`);
@@ -276,7 +300,6 @@ export class Solver implements SmtSolver {
         // past a wall-clock bound the process is restarted and the layer
         // counts as unknown.
         let hung = false;
-        const t = this.#opts.timeoutMs;
         const watchdog = t
           ? setTimeout(() => {
               hung = true;
@@ -393,18 +416,18 @@ export class SolverPortfolio implements SmtSolver {
     this.graceMs = graceMs;
   }
 
-  async check(declarations: string[], assertions: string[], vars: string[]): Promise<SolveResult> {
-    return (await this.checkLayers(declarations, [assertions], vars))[0]!;
+  async check(declarations: string[], assertions: string[], vars: string[], opts?: CheckOptions): Promise<SolveResult> {
+    return (await this.checkLayers(declarations, [assertions], vars, opts))[0]!;
   }
 
-  checkLayers(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]> {
-    const run = () => this.#race(declarations, layers, vars);
+  checkLayers(declarations: string[], layers: string[][], vars: string[], opts: CheckOptions = {}): Promise<SolveResult[]> {
+    const run = () => this.#race(declarations, layers, vars, opts);
     const p = this.#queue.then(run, run);
     this.#queue = p.catch(() => undefined);
     return p;
   }
 
-  #race(declarations: string[], layers: string[][], vars: string[]): Promise<SolveResult[]> {
+  #race(declarations: string[], layers: string[][], vars: string[], opts: CheckOptions): Promise<SolveResult[]> {
     const text = declarations.join("\n") + "\n" + layers.map((l) => l.join("\n")).join("\n");
     const usable = this.solvers.filter((s) => s.accepts(text));
     return new Promise((resolve, reject) => {
@@ -429,7 +452,7 @@ export class SolverPortfolio implements SmtSolver {
       };
       const start = (s: Solver) => {
         started.push(s);
-        s.checkLayers(declarations, layers, vars).then(
+        s.checkLayers(declarations, layers, vars, opts).then(
           (res) => {
             if (settled) return;
             if (decisive(res)) {
@@ -444,7 +467,7 @@ export class SolverPortfolio implements SmtSolver {
               grace ??= setTimeout(() => {
                 if (settled) return;
                 for (const o of started) if (o !== s) o.abort();
-              }, this.graceMs);
+              }, opts.timeoutMs ?? this.graceMs);
             }
           },
           (e: Error) => {

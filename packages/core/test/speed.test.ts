@@ -119,6 +119,17 @@ describe("plateau stop", () => {
   });
 });
 
+describe("bit-vector encoding", () => {
+  for (const [file, exp] of TARGETS) {
+    it(`finds the same with and without it on ${exp}`, async () => {
+      const off = await outcome(file, exp, { bv: false });
+      const on = await outcome(file, exp, { bv: true });
+      expect(on.covered).toBe(off.covered);
+      expect(on.findings).toEqual(off.findings);
+    });
+  }
+});
+
 describe("slicing", () => {
   for (const [file, exp] of TARGETS) {
     it(`finds the same on ${exp}`, async () => {

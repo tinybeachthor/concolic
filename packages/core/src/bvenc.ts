@@ -1,0 +1,1051 @@
+// Bounded strings as bit-vectors. Every query of the small solver tier bounds
+// each string input's length (and each number input's range), so it is a
+// finite problem: a string becomes a length and one 16-bit code unit per
+// position, and concatenation, indexOf, substr, charAt, regex membership and
+// friends become finite circuits over those (QF_BV, which Z3 bit-blasts).
+// That decides queries the string theories give up on, and answers the
+// common char-level ones several times faster.
+//
+// The encoding is exact within the bounds: integers get a width wide enough
+// for every value their interval (derived from the input ranges) allows, so
+// arithmetic never wraps. Anything outside the supported subset throws
+// BvUnsupported and the caller uses the string theory instead.
+import { decodeStrLit, parseSExprs, type CheckOptions, type SExpr, type SmtSolver, type SolveResult } from "./solver.ts";
+
+export class BvUnsupported extends Error {}
+
+const unsupported = (what: string): never => {
+  throw new BvUnsupported(what);
+};
+
+// ---- integers --------------------------------------------------------------
+
+/** a bit-vector term holding an integer in [lo, hi] (signed, width w) */
+interface IntT {
+  t: string;
+  w: number;
+  lo: bigint;
+  hi: bigint;
+}
+
+const MAX_W = 64;
+
+function bitsFor(a: bigint, b: bigint): number {
+  // an empty interval (a > b) still needs room for both ends
+  const lo = a < b ? a : b;
+  const hi = a < b ? b : a;
+  let w = 2;
+  while (lo < -(1n << BigInt(w - 1)) || hi > (1n << BigInt(w - 1)) - 1n) w++;
+  if (w > MAX_W) unsupported("integer range beyond 64 bits");
+  return w;
+}
+
+function bvLit(v: bigint, w: number): string {
+  return `(_ bv${BigInt.asUintN(w, v)} ${w})`;
+}
+
+function konst(v: bigint): IntT {
+  const w = bitsFor(v, v);
+  return { t: bvLit(v, w), w, lo: v, hi: v };
+}
+
+const isConst = (x: IntT) => x.lo === x.hi;
+
+function ext(x: IntT, w: number): string {
+  if (x.w === w) return x.t;
+  if (isConst(x)) return bvLit(x.lo, w);
+  return `((_ sign_extend ${w - x.w}) ${x.t})`;
+}
+
+const minB = (...xs: bigint[]) => xs.reduce((a, b) => (b < a ? b : a));
+const maxB = (...xs: bigint[]) => xs.reduce((a, b) => (b > a ? b : a));
+
+function arith(op: "bvadd" | "bvsub" | "bvmul", a: IntT, b: IntT): IntT {
+  let lo: bigint, hi: bigint;
+  if (op === "bvadd") [lo, hi] = [a.lo + b.lo, a.hi + b.hi];
+  else if (op === "bvsub") [lo, hi] = [a.lo - b.hi, a.hi - b.lo];
+  else {
+    const c = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi];
+    [lo, hi] = [minB(...c), maxB(...c)];
+  }
+  if (isConst(a) && isConst(b)) return konst(lo);
+  const w = Math.max(bitsFor(lo, hi), a.w, b.w);
+  return { t: `(${op} ${ext(a, w)} ${ext(b, w)})`, w, lo, hi };
+}
+
+function cmp(op: string, a: IntT, b: IntT): string {
+  if (isConst(a) && isConst(b)) {
+    const [x, y] = [a.lo, b.lo];
+    const r = op === "bvslt" ? x < y : op === "bvsle" ? x <= y : op === "bvsgt" ? x > y : op === "bvsge" ? x >= y : x === y;
+    return r ? "true" : "false";
+  }
+  // decided by the intervals alone
+  if (op === "bvslt" && a.hi < b.lo) return "true";
+  if (op === "bvslt" && a.lo >= b.hi) return "false";
+  if (op === "bvsle" && a.hi <= b.lo) return "true";
+  if (op === "bvsle" && a.lo > b.hi) return "false";
+  if (op === "=" && (a.hi < b.lo || b.hi < a.lo)) return "false";
+  if (op === "bvsgt") return cmp("bvslt", b, a);
+  if (op === "bvsge") return cmp("bvsle", b, a);
+  const w = Math.max(a.w, b.w);
+  return `(${op} ${ext(a, w)} ${ext(b, w)})`;
+}
+
+function iteInt(c: string, a: IntT, b: IntT): IntT {
+  if (c === "true") return a;
+  if (c === "false") return b;
+  if (a.t === b.t) return a;
+  const lo = minB(a.lo, b.lo);
+  const hi = maxB(a.hi, b.hi);
+  const w = Math.max(a.w, b.w);
+  return { t: `(ite ${c} ${ext(a, w)} ${ext(b, w)})`, w, lo, hi };
+}
+
+const and = (...xs: string[]): string => {
+  const ys = xs.filter((x) => x !== "true");
+  if (ys.includes("false")) return "false";
+  return ys.length === 0 ? "true" : ys.length === 1 ? ys[0]! : `(and ${ys.join(" ")})`;
+};
+const or = (...xs: string[]): string => {
+  const ys = xs.filter((x) => x !== "false");
+  if (ys.includes("true")) return "true";
+  return ys.length === 0 ? "false" : ys.length === 1 ? ys[0]! : `(or ${ys.join(" ")})`;
+};
+const not = (x: string): string => (x === "true" ? "false" : x === "false" ? "true" : `(not ${x})`);
+const ite = (c: string, a: string, b: string): string => (c === "true" ? a : c === "false" ? b : a === b ? a : `(ite ${c} ${a} ${b})`);
+const implies = (a: string, b: string): string => or(not(a), b);
+
+// ---- strings ---------------------------------------------------------------
+
+const CHAR_W = 16;
+const ZERO_CHAR = bvLit(0n, CHAR_W);
+const charLit = (c: number) => bvLit(BigInt(c), CHAR_W);
+
+/** a string term: its length and the code unit at each position below max */
+interface StrT {
+  id: number;
+  len: IntT;
+  /** no value is longer */
+  max: number;
+  /** code unit at constant position k (junk at or past len) */
+  at(k: number): string;
+  /** the literal value, when constant */
+  lit?: string;
+}
+
+/** code unit at symbolic position p (junk at or past len) */
+function atSym(enc: Encoder, s: StrT, p: IntT): string {
+  if (isConst(p)) return p.lo >= 0n && p.lo < BigInt(s.max) ? s.at(Number(p.lo)) : ZERO_CHAR;
+  const key = `${s.id}@${p.t}`;
+  const hit = enc.symMemo.get(key);
+  if (hit) return hit;
+  const from = Math.max(0, Number(maxB(p.lo, 0n)));
+  const to = Math.min(s.max - 1, Number(minB(p.hi, BigInt(s.max - 1))));
+  let body = ZERO_CHAR;
+  for (let k = to; k >= from; k--) body = ite(cmp("=", p, konst(BigInt(k))), s.at(k), body);
+  const name = enc.define(body, `(_ BitVec ${CHAR_W})`);
+  enc.symMemo.set(key, name);
+  return name;
+}
+
+function charInt(c: string): IntT {
+  return { t: `((_ zero_extend 1) ${c})`, w: CHAR_W + 1, lo: 0n, hi: 0xffffn };
+}
+
+// ---- regular expressions ---------------------------------------------------
+
+type Ranges = [number, number][];
+
+/** does r match the empty string */
+function nullable(r: SExpr): boolean {
+  if (typeof r === "string") return r === "re.all";
+  const [h, ...a] = r;
+  if (h === "str.to_re") return typeof a[0] === "string" && a[0] === '""';
+  if (h === "re.*" || h === "re.opt") return true;
+  if (h === "re.+") return nullable(a[0]!);
+  if (h === "re.++") return a.every(nullable);
+  if (h === "re.union") return a.some(nullable);
+  if (Array.isArray(h) && h[0] === "_" && h[1] === "re.loop") return Number(h[2]) === 0 || nullable(a[0]!);
+  if (Array.isArray(h) && h[0] === "_" && h[1] === "re.^") return Number(h[2]) === 0 || nullable(a[0]!);
+  return false;
+}
+
+/** an NFA with epsilon moves (Thompson construction) */
+class Nfa {
+  /** matched strings are at most this long: loop counts beyond it add nothing */
+  readonly maxLen: number;
+  constructor(maxLen: number) {
+    this.maxLen = maxLen;
+  }
+  n = 0;
+  eps: number[][] = [];
+  moves: { from: number; to: number; r: Ranges }[] = [];
+  state(): number {
+    this.eps.push([]);
+    return this.n++;
+  }
+  build(r: SExpr): [number, number] {
+    const s = this.state();
+    const f = this.state();
+    const seq = (parts: SExpr[]): void => {
+      let cur = s;
+      for (const p of parts) {
+        const [a, b] = this.build(p);
+        this.eps[cur]!.push(a);
+        cur = b;
+      }
+      this.eps[cur]!.push(f);
+    };
+    if (typeof r === "string") {
+      if (r === "re.allchar") this.moves.push({ from: s, to: f, r: [[0, 0xffff]] });
+      else if (r === "re.all") {
+        this.moves.push({ from: s, to: s, r: [[0, 0xffff]] });
+        this.eps[s]!.push(f);
+      } else if (r !== "re.none") unsupported(`regex ${r}`);
+      return [s, f];
+    }
+    const [h, ...args] = r;
+    if (h === "str.to_re") {
+      const lit = strLit(args[0]!);
+      let cur = s;
+      for (let i = 0; i < lit.length; i++) {
+        const nx = i === lit.length - 1 ? f : this.state();
+        this.moves.push({ from: cur, to: nx, r: [[lit.charCodeAt(i), lit.charCodeAt(i)]] });
+        cur = nx;
+      }
+      if (!lit.length) this.eps[s]!.push(f);
+    } else if (h === "re.range") {
+      const a = strLit(args[0]!);
+      const b = strLit(args[1]!);
+      if (a.length === 1 && b.length === 1 && a.charCodeAt(0) <= b.charCodeAt(0)) {
+        this.moves.push({ from: s, to: f, r: [[a.charCodeAt(0), b.charCodeAt(0)]] });
+      }
+    } else if (h === "re.++") seq(args);
+    else if (h === "re.union") {
+      for (const a of args) {
+        const [x, y] = this.build(a);
+        this.eps[s]!.push(x);
+        this.eps[y]!.push(f);
+      }
+    } else if (h === "re.*" || h === "re.+" || h === "re.opt") {
+      const [x, y] = this.build(args[0]!);
+      this.eps[s]!.push(x);
+      this.eps[y]!.push(f);
+      if (h !== "re.+") this.eps[s]!.push(f);
+      if (h !== "re.opt") this.eps[y]!.push(x);
+    } else if (Array.isArray(h) && h[0] === "_" && (h[1] === "re.loop" || h[1] === "re.^")) {
+      let lo = Number(h[2]);
+      let hi = h[1] === "re.^" ? lo : Number(h[3]);
+      if (!(hi >= lo)) return [s, f]; // matches nothing
+      // On strings of at most maxLen units, at most maxLen iterations are
+      // non-empty; empty ones only matter to reach lo, which needs r nullable.
+      if (lo > this.maxLen) {
+        if (!nullable(args[0]!)) return [s, f];
+        lo = this.maxLen;
+      }
+      hi = Math.max(lo, Math.min(hi, this.maxLen));
+      const parts: SExpr[] = [];
+      for (let i = 0; i < lo; i++) parts.push(args[0]!);
+      for (let i = lo; i < hi; i++) parts.push(["re.opt", args[0]!]);
+      seq(parts);
+    } else unsupported(`regex ${JSON.stringify(h)}`);
+    return [s, f];
+  }
+}
+
+function strLit(e: SExpr): string {
+  if (typeof e !== "string" || !e.startsWith('"')) return unsupported("non-literal in regex");
+  const v = decodeStrLit(e);
+  for (const ch of v) if (ch.codePointAt(0)! > 0xffff) unsupported("character outside the BMP");
+  return v;
+}
+
+function inRanges(c: string, r: Ranges): string {
+  const parts: string[] = [];
+  for (const [lo, hi] of r) {
+    if (lo <= 0 && hi >= 0xffff) return "true";
+    if (lo === hi) parts.push(`(= ${c} ${charLit(lo)})`);
+    else parts.push(and(lo > 0 ? `(bvule ${charLit(lo)} ${c})` : "true", hi < 0xffff ? `(bvule ${c} ${charLit(hi)})` : "true"));
+  }
+  return or(...parts);
+}
+
+// ---- the encoder -----------------------------------------------------------
+
+type Value = { k: "bool"; t: string } | { k: "int"; v: IntT } | { k: "str"; v: StrT };
+
+interface VarInfo {
+  name: string;
+  sort: "String" | "Int" | "Bool";
+  /** String: max length; Int: range */
+  max?: number;
+  lo?: bigint;
+  hi?: bigint;
+}
+
+class Encoder {
+  vars = new Map<string, VarInfo>();
+  /** define-funs from the query, translated on first use */
+  funs = new Map<string, SExpr>();
+  funMemo = new Map<string, Value>();
+  /** generated definitions, in dependency order */
+  out: string[] = [];
+  defined = new Map<string, string>();
+  symMemo = new Map<string, string>();
+  strs = new Map<string, StrT>();
+  nextId = 0;
+  /** lambda parameters in scope */
+  env = new Map<string, Value>();
+
+  /** a short name for `body` (shared when the same body comes up again) */
+  define(body: string, sort: string): string {
+    // atoms and literals need no name
+    if (!body.includes(" ") || /^\(_ bv\d+ \d+\)$/.test(body)) return body;
+    const key = `${sort} ${body}`;
+    const hit = this.defined.get(key);
+    if (hit) return hit;
+    const name = `|$b${this.defined.size}|`;
+    this.out.push(`(define-fun ${name} () ${sort} ${body})`);
+    this.defined.set(key, name);
+    return name;
+  }
+
+  strVar(v: VarInfo): StrT {
+    const max = v.max!;
+    const lenW = bitsFor(0n, BigInt(max));
+    return {
+      id: this.nextId++,
+      len: { t: lenName(v.name), w: lenW, lo: 0n, hi: BigInt(max) },
+      max,
+      at: (k) => (k < max ? charName(v.name, k) : ZERO_CHAR),
+    };
+  }
+
+  /** a derived string whose code units are defined once per position */
+  derived(len: IntT, max: number, at: (k: number) => string): StrT {
+    const memo = new Map<number, string>();
+    return {
+      id: this.nextId++,
+      len: this.nameInt(len),
+      max,
+      at: (k) => {
+        if (k >= max) return ZERO_CHAR;
+        let c = memo.get(k);
+        if (c === undefined) {
+          c = this.define(at(k), `(_ BitVec ${CHAR_W})`);
+          memo.set(k, c);
+        }
+        return c;
+      },
+    };
+  }
+
+  literal(s: string): StrT {
+    const hit = this.strs.get(`lit:${s}`);
+    if (hit) return hit;
+    for (const ch of s) if (ch.codePointAt(0)! > 0xffff) unsupported("character outside the BMP");
+    const t: StrT = { id: this.nextId++, len: konst(BigInt(s.length)), max: s.length, at: (k) => (k < s.length ? charLit(s.charCodeAt(k)) : ZERO_CHAR), lit: s };
+    this.strs.set(`lit:${s}`, t);
+    return t;
+  }
+
+  concat(parts: StrT[]): StrT {
+    // merge literals, drop empty ones
+    const ps: StrT[] = [];
+    for (const p of parts) {
+      const last = ps[ps.length - 1];
+      if (p.lit === "") continue;
+      if (p.lit !== undefined && last?.lit !== undefined) ps[ps.length - 1] = this.literal(last.lit + p.lit);
+      else ps.push(p);
+    }
+    if (ps.length === 0) return this.literal("");
+    if (ps.length === 1) return ps[0]!;
+    let len = ps[0]!.len;
+    for (const p of ps.slice(1)) len = arith("bvadd", len, p.len);
+    const max = ps.reduce((a, p) => a + p.max, 0);
+    // offsets of each part (constant while every length before is)
+    const offs: IntT[] = [konst(0n)];
+    for (const p of ps) offs.push(this.nameInt(arith("bvadd", offs[offs.length - 1]!, p.len)));
+    return this.derived(len, max, (k) => {
+      const K = konst(BigInt(k));
+      let body = ZERO_CHAR;
+      for (let i = ps.length - 1; i >= 0; i--) {
+        const p = ps[i]!;
+        const o = offs[i]!;
+        // k lies in part i when o <= k < o + len_i
+        if (o.lo > BigInt(k)) continue;
+        const local = arith("bvsub", K, o);
+        const c = atSym(this, p, local);
+        const inPart = cmp("bvslt", K, offs[i + 1]!);
+        body = ite(inPart, c, body);
+      }
+      return body;
+    });
+  }
+
+  substr(s: StrT, i: IntT, n: IntT): StrT {
+    const valid = and(cmp("bvsle", konst(0n), i), cmp("bvslt", i, s.len), cmp("bvslt", konst(0n), n));
+    const rest = arith("bvsub", s.len, i);
+    const take = iteInt(cmp("bvslt", n, rest), n, rest);
+    const len = iteInt(valid, take, konst(0n));
+    let max = s.max;
+    if (isConst(n)) max = Math.min(max, Math.max(0, Number(n.lo)));
+    if (isConst(i)) max = Math.min(max, Math.max(0, s.max - Number(i.lo)));
+    const tight: IntT = { ...len, lo: maxB(len.lo, 0n), hi: minB(len.hi, BigInt(max)) };
+    return this.derived(tight, max, (k) => atSym(this, s, arith("bvadd", i, konst(BigInt(k)))));
+  }
+
+  /** does t occur in s at position p (p constant) */
+  occursAt(s: StrT, t: StrT, p: number): string {
+    const conds = [cmp("bvsle", arith("bvadd", konst(BigInt(p)), t.len), s.len)];
+    for (let k = 0; k < t.max && p + k < s.max; k++) {
+      const eq = `(= ${s.at(p + k)} ${t.at(k)})`;
+      conds.push(t.lit !== undefined ? eq : implies(cmp("bvslt", konst(BigInt(k)), t.len), eq));
+    }
+    if (t.max > 0 && p + Number(t.len.lo) > s.max) return "false";
+    return and(...conds);
+  }
+
+  indexOf(s: StrT, t: StrT, i: IntT): IntT {
+    const inRange = and(cmp("bvsle", konst(0n), i), cmp("bvsle", i, s.len));
+    const minT = Number(t.len.lo);
+    let r: IntT = konst(-1n);
+    for (let p = s.max - minT; p >= 0; p--) {
+      const at = konst(BigInt(p));
+      const m = and(cmp("bvsle", i, at), this.occursAt(s, t, p));
+      if (m === "false") continue;
+      r = iteInt(m, at, r);
+    }
+    r = iteInt(inRange, r, konst(-1n));
+    if (t.len.lo === 0n) r = iteInt(cmp("=", t.len, konst(0n)), iteInt(inRange, i, konst(-1n)), r);
+    return this.nameInt(r);
+  }
+
+  contains(s: StrT, t: StrT): string {
+    const ms: string[] = [];
+    for (let p = 0; p + Number(t.len.lo) <= s.max; p++) ms.push(this.occursAt(s, t, p));
+    return or(cmp("=", t.len, konst(0n)), ...ms);
+  }
+
+  nameInt(x: IntT): IntT {
+    if (isConst(x) || !x.t.startsWith("(")) return x;
+    return { ...x, t: this.define(x.t, `(_ BitVec ${x.w})`) };
+  }
+
+  strEq(a: StrT, b: StrT): string {
+    const conds = [cmp("=", a.len, b.len)];
+    const n = Math.min(a.max, b.max);
+    for (let k = 0; k < n; k++) conds.push(implies(cmp("bvslt", konst(BigInt(k)), a.len), `(= ${a.at(k)} ${b.at(k)})`));
+    return and(...conds);
+  }
+
+  /** str.< (strict) or str.<= : lexicographic by code unit */
+  strLess(a: StrT, b: StrT, orEqual: boolean): string {
+    const n = Math.min(a.max, b.max);
+    const outs: string[] = [];
+    let samePrefix = "true";
+    for (let k = 0; k <= n; k++) {
+      const K = konst(BigInt(k));
+      const aEnds = cmp("=", a.len, K);
+      const bLonger = cmp("bvslt", K, b.len);
+      outs.push(and(samePrefix, aEnds, orEqual ? "true" : bLonger));
+      if (k < n) {
+        const both = and(cmp("bvslt", K, a.len), bLonger);
+        outs.push(and(samePrefix, both, `(bvult ${a.at(k)} ${b.at(k)})`));
+        samePrefix = this.define(and(samePrefix, both, `(= ${a.at(k)} ${b.at(k)})`), "Bool");
+      }
+    }
+    return or(...outs);
+  }
+
+  inRe(s: StrT, r: SExpr): string {
+    const nfa = new Nfa(s.max);
+    const [start, final] = nfa.build(r);
+    // epsilon closures
+    const clo: number[][] = [];
+    for (let q = 0; q < nfa.n; q++) {
+      const seen = new Set([q]);
+      const st = [q];
+      while (st.length) for (const x of nfa.eps[st.pop()!]!) if (!seen.has(x)) (seen.add(x), st.push(x));
+      clo.push([...seen]);
+    }
+    const accepting = new Set(clo.flatMap((c, q) => (c.includes(final) ? [q] : [])));
+    const movesFrom = new Map<number, { to: number; r: Ranges }[]>();
+    for (let q = 0; q < nfa.n; q++) {
+      const ms: { to: number; r: Ranges }[] = [];
+      for (const x of clo[q]!) for (const m of nfa.moves) if (m.from === x) ms.push({ to: m.to, r: m.r });
+      movesFrom.set(q, ms);
+    }
+    let cur = new Map<number, string>([[start, "true"]]);
+    const accept: string[] = [];
+    for (let p = 0; ; p++) {
+      const acc = or(...[...cur].filter(([q]) => accepting.has(q)).map(([, v]) => v));
+      if (acc !== "false") accept.push(and(cmp("=", s.len, konst(BigInt(p))), acc));
+      if (p >= s.max || cur.size === 0) break;
+      const c = s.at(p);
+      const next = new Map<number, string[]>();
+      for (const [q, v] of cur) {
+        for (const m of movesFrom.get(q)!) {
+          const g = and(v, inRanges(c, m.r));
+          if (g === "false") continue;
+          const l = next.get(m.to) ?? [];
+          l.push(g);
+          next.set(m.to, l);
+        }
+      }
+      cur = new Map();
+      for (const [q, gs] of next) cur.set(q, this.define(or(...gs), "Bool"));
+    }
+    return or(...accept);
+  }
+
+  fromInt(n: IntT): StrT {
+    // decimal digits of n >= 0; "" for negative n
+    const hi = n.hi < 0n ? 0n : n.hi;
+    const digits = Math.max(1, hi.toString().length);
+    const w = Math.max(n.w, bitsFor(0n, 10n ** BigInt(digits)));
+    const N = ext(n, w);
+    let len: IntT = konst(BigInt(digits));
+    for (let d = digits - 1; d >= 1; d--) len = iteInt(`(bvslt ${N} ${bvLit(10n ** BigInt(d), w)})`, konst(BigInt(d)), len);
+    len = iteInt(`(bvslt ${N} ${bvLit(0n, w)})`, konst(0n), len);
+    len = this.nameInt(len);
+    // digit k from the right
+    // the digit (0..9) at width w, then '0' + digit as a code unit
+    const digit = (k: number) => {
+      const rem = `(bvurem (bvudiv ${N} ${bvLit(10n ** BigInt(k), w)}) ${bvLit(10n, w)})`;
+      const unit = w >= CHAR_W ? `((_ extract ${CHAR_W - 1} 0) ${rem})` : `((_ zero_extend ${CHAR_W - w}) ${rem})`;
+      return this.define(`(bvadd ${unit} ${charLit(48)})`, `(_ BitVec ${CHAR_W})`);
+    };
+    return this.derived(len, digits, (p) => {
+      // position p of a len-digit number is digit len-1-p from the right
+      let body = ZERO_CHAR;
+      for (let l = digits; l > p; l--) body = ite(cmp("=", len, konst(BigInt(l))), digit(l - 1 - p), body);
+      return body;
+    });
+  }
+
+  toInt(s: StrT): IntT {
+    if (s.max > 18) unsupported("str.to_int of a long string");
+    const hi = 10n ** BigInt(Math.max(1, s.max)) - 1n;
+    const w = Math.max(bitsFor(-1n, hi), CHAR_W + 1);
+    let v = bvLit(0n, w);
+    let allDigits = "true";
+    for (let k = 0; k < s.max; k++) {
+      const inside = cmp("bvslt", konst(BigInt(k)), s.len);
+      const c = s.at(k);
+      const isDigit = and(`(bvule ${charLit(48)} ${c})`, `(bvule ${c} ${charLit(57)})`);
+      allDigits = this.define(and(allDigits, implies(inside, isDigit)), "Bool");
+      const d = `((_ zero_extend ${w - CHAR_W}) (bvsub ${c} ${charLit(48)}))`;
+      v = this.define(ite(inside, `(bvadd (bvmul ${v} ${bvLit(10n, w)}) ${d})`, v), `(_ BitVec ${w})`);
+    }
+    const ok = and(cmp("bvslt", konst(0n), s.len), allDigits);
+    return this.nameInt({ t: ite(ok, v, bvLit(-1n, w)), w, lo: -1n, hi });
+  }
+
+  // ---- terms ----
+
+  term(e: SExpr): Value {
+    if (typeof e === "string") return this.atom(e);
+    const [h, ...a] = e;
+    if (Array.isArray(h)) {
+      if (h[0] === "_" && h[1] === "re.loop") return unsupported("regex outside str.in_re");
+      return unsupported(`application ${JSON.stringify(h)}`);
+    }
+    switch (h) {
+      case "not":
+        return { k: "bool", t: not(this.bool(a[0]!)) };
+      case "and":
+        return { k: "bool", t: and(...a.map((x) => this.bool(x))) };
+      case "or":
+        return { k: "bool", t: or(...a.map((x) => this.bool(x))) };
+      case "=>":
+        return { k: "bool", t: implies(this.bool(a[0]!), this.bool(a[1]!)) };
+      case "xor":
+        return { k: "bool", t: `(xor ${this.bool(a[0]!)} ${this.bool(a[1]!)})` };
+      case "=":
+      case "distinct": {
+        const x = this.term(a[0]!);
+        const y = this.term(a[1]!);
+        let t: string;
+        if (x.k === "str" && y.k === "str") t = this.strEq(x.v, y.v);
+        else if (x.k === "int" && y.k === "int") t = cmp("=", x.v, y.v);
+        else if (x.k === "bool" && y.k === "bool") t = `(= ${x.t} ${y.t})`;
+        else return unsupported("= over mixed sorts");
+        if (a.length > 2) return unsupported("chained =");
+        return { k: "bool", t: h === "=" ? t : not(t) };
+      }
+      case "ite": {
+        const c = this.bool(a[0]!);
+        const x = this.term(a[1]!);
+        const y = this.term(a[2]!);
+        if (x.k === "bool" && y.k === "bool") return { k: "bool", t: ite(c, x.t, y.t) };
+        if (x.k === "int" && y.k === "int") return { k: "int", v: iteInt(c, x.v, y.v) };
+        if (x.k === "str" && y.k === "str") {
+          const xs = x.v;
+          const ys = y.v;
+          if (c === "true") return x;
+          if (c === "false") return y;
+          return { k: "str", v: this.derived(iteInt(c, xs.len, ys.len), Math.max(xs.max, ys.max), (k) => ite(c, xs.at(k), ys.at(k))) };
+        }
+        return unsupported("ite over mixed sorts");
+      }
+      case "<":
+      case "<=":
+      case ">":
+      case ">=": {
+        const op = h === "<" ? "bvslt" : h === "<=" ? "bvsle" : h === ">" ? "bvsgt" : "bvsge";
+        if (a.length !== 2) return unsupported(`chained ${h}`);
+        return { k: "bool", t: cmp(op, this.int(a[0]!), this.int(a[1]!)) };
+      }
+      case "+": {
+        let r = this.int(a[0]!);
+        for (const x of a.slice(1)) r = arith("bvadd", r, this.int(x));
+        return { k: "int", v: r };
+      }
+      case "-": {
+        if (a.length === 1) return { k: "int", v: arith("bvsub", konst(0n), this.int(a[0]!)) };
+        let r = this.int(a[0]!);
+        for (const x of a.slice(1)) r = arith("bvsub", r, this.int(x));
+        return { k: "int", v: r };
+      }
+      case "*": {
+        let r = this.int(a[0]!);
+        for (const x of a.slice(1)) r = arith("bvmul", r, this.int(x));
+        return { k: "int", v: r };
+      }
+      case "abs": {
+        const x = this.int(a[0]!);
+        if (x.lo >= 0n) return { k: "int", v: x };
+        return { k: "int", v: iteInt(cmp("bvslt", x, konst(0n)), arith("bvsub", konst(0n), x), x) };
+      }
+      case "div":
+      case "mod":
+        return { k: "int", v: this.divMod(h, this.int(a[0]!), this.int(a[1]!)) };
+      case "str.++":
+        return { k: "str", v: this.concat(a.map((x) => this.str(x))) };
+      case "str.len":
+        return { k: "int", v: this.str(a[0]!).len };
+      case "str.substr":
+        return { k: "str", v: this.substr(this.str(a[0]!), this.int(a[1]!), this.int(a[2]!)) };
+      case "str.at":
+        return { k: "str", v: this.substr(this.str(a[0]!), this.int(a[1]!), konst(1n)) };
+      case "str.to_code": {
+        const s = this.str(a[0]!);
+        return { k: "int", v: iteInt(cmp("=", s.len, konst(1n)), charInt(s.at(0)), konst(-1n)) };
+      }
+      case "str.from_code": {
+        const n = this.int(a[0]!);
+        if (n.hi > 0xffffn) return unsupported("str.from_code beyond the BMP");
+        const ok = cmp("bvsle", konst(0n), n);
+        const c = `((_ extract 15 0) ${ext(n, Math.max(n.w, CHAR_W))})`;
+        return { k: "str", v: this.derived(iteInt(ok, konst(1n), konst(0n)), 1, () => c) };
+      }
+      case "str.indexof":
+        return { k: "int", v: this.indexOf(this.str(a[0]!), this.str(a[1]!), this.int(a[2]!)) };
+      case "str.contains":
+        return { k: "bool", t: this.contains(this.str(a[0]!), this.str(a[1]!)) };
+      case "str.prefixof": {
+        const t = this.str(a[0]!);
+        const s = this.str(a[1]!);
+        return { k: "bool", t: this.occursAt(s, t, 0) };
+      }
+      case "str.suffixof": {
+        const t = this.str(a[0]!);
+        const s = this.str(a[1]!);
+        const conds = [cmp("bvsle", t.len, s.len)];
+        const off = arith("bvsub", s.len, t.len);
+        for (let k = 0; k < t.max; k++) {
+          const eq = `(= ${atSym(this, s, arith("bvadd", off, konst(BigInt(k))))} ${t.at(k)})`;
+          conds.push(implies(cmp("bvslt", konst(BigInt(k)), t.len), eq));
+        }
+        return { k: "bool", t: and(...conds) };
+      }
+      case "str.<":
+      case "str.<=":
+        return { k: "bool", t: this.strLess(this.str(a[0]!), this.str(a[1]!), h === "str.<=") };
+      case "str.in_re":
+        return { k: "bool", t: this.inRe(this.str(a[0]!), a[1]!) };
+      case "str.from_int":
+        return { k: "str", v: this.fromInt(this.int(a[0]!)) };
+      case "str.to_int":
+        return { k: "int", v: this.toInt(this.str(a[0]!)) };
+      case "seq.map":
+        return { k: "str", v: this.map(a[0]!, this.str(a[1]!)) };
+      // characters, inside seq.map lambdas
+      case "char.<=":
+        return { k: "bool", t: `(bvule ${this.char(a[0]!)} ${this.char(a[1]!)})` };
+      case "char.to_bv":
+        return { k: "bool", t: unsupported("char.to_bv outside its pattern") };
+      default:
+        return unsupported(`operator ${h}`);
+    }
+  }
+
+  divMod(op: "div" | "mod", x: IntT, d: IntT): IntT {
+    // SMT-LIB div/mod are Euclidean: the remainder is never negative
+    const w = Math.max(x.w, d.w) + 1;
+    const X = ext(x, w);
+    const D = ext(d, w);
+    const q0 = `(bvsdiv ${X} ${D})`;
+    const r0 = `(bvsrem ${X} ${D})`;
+    const neg = `(bvslt ${r0} ${bvLit(0n, w)})`;
+    const dPos = `(bvslt ${bvLit(0n, w)} ${D})`;
+    const m = maxB(d.hi < 0n ? -d.hi : d.hi, d.lo < 0n ? -d.lo : d.lo);
+    if (op === "mod") {
+      const t = ite(neg, ite(dPos, `(bvadd ${r0} ${D})`, `(bvsub ${r0} ${D})`), r0);
+      return this.nameInt({ t, w, lo: 0n, hi: m > 0n ? m - 1n : 0n });
+    }
+    const t = ite(neg, ite(dPos, `(bvsub ${q0} ${bvLit(1n, w)})`, `(bvadd ${q0} ${bvLit(1n, w)})`), q0);
+    const ax = maxB(x.hi < 0n ? -x.hi : x.hi, x.lo < 0n ? -x.lo : x.lo) + 1n;
+    return this.nameInt({ t, w, lo: -ax, hi: ax });
+  }
+
+  /** (seq.map (lambda ((c Unicode)) body) s), code unit by code unit */
+  map(f: SExpr, s: StrT): StrT {
+    if (!Array.isArray(f) || f[0] !== "lambda" || !Array.isArray(f[1]) || f[1].length !== 1) return unsupported("seq.map function");
+    const param = f[1][0];
+    if (!Array.isArray(param) || typeof param[0] !== "string") return unsupported("seq.map parameter");
+    const pname = param[0];
+    return this.derived(s.len, s.max, (k) => {
+      const prev = this.env.get(pname);
+      this.env.set(pname, { k: "bool", t: `char:${s.at(k)}` });
+      try {
+        return this.char(f[2]!);
+      } finally {
+        if (prev) this.env.set(pname, prev);
+        else this.env.delete(pname);
+      }
+    });
+  }
+
+  /** a character-valued term inside a seq.map lambda, as a 16-bit code unit */
+  char(e: SExpr): string {
+    if (typeof e === "string") {
+      const v = this.env.get(e);
+      if (v?.k === "bool" && v.t.startsWith("char:")) return v.t.slice(5);
+      return unsupported(`character ${e}`);
+    }
+    const [h, ...a] = e;
+    if (Array.isArray(h) && h[0] === "_" && h[1] === "Char") {
+      const n = Number(h[2]);
+      return n <= 0xffff ? charLit(n) : unsupported("character outside the BMP");
+    }
+    if (h === "ite") return ite(this.bool(a[0]!), this.char(a[1]!), this.char(a[2]!));
+    if (h === "char.from_bv") {
+      // (char.from_bv (op (char.to_bv c) (_ bvN 18)))
+      const inner = a[0]!;
+      if (Array.isArray(inner) && (inner[0] === "bvadd" || inner[0] === "bvsub") && Array.isArray(inner[1]) && inner[1][0] === "char.to_bv") {
+        const c = this.char(inner[1][1]!);
+        const k = inner[2];
+        if (Array.isArray(k) && k[0] === "_" && typeof k[1] === "string" && k[1].startsWith("bv")) {
+          return `(${inner[0]} ${c} ${charLit(Number(k[1].slice(2)) & 0xffff)})`;
+        }
+      }
+    }
+    return unsupported(`character term ${h}`);
+  }
+
+  atom(e: string): Value {
+    if (e === "true" || e === "false") return { k: "bool", t: e };
+    if (/^\d+$/.test(e)) return { k: "int", v: konst(BigInt(e)) };
+    if (e.startsWith('"')) return { k: "str", v: this.literal(strLit(e)) };
+    const env = this.env.get(e);
+    if (env) return env;
+    const v = this.vars.get(e);
+    if (v) {
+      if (v.sort === "Bool") return { k: "bool", t: e };
+      if (v.sort === "Int") return { k: "int", v: { t: e, w: bitsFor(v.lo!, v.hi!), lo: v.lo!, hi: v.hi! } };
+      let s = this.strs.get(e);
+      if (!s) {
+        s = this.strVar(v);
+        this.strs.set(e, s);
+      }
+      return { k: "str", v: s };
+    }
+    const f = this.funs.get(e);
+    if (f !== undefined) {
+      let r = this.funMemo.get(e);
+      if (!r) {
+        r = this.term(f);
+        if (r.k === "bool") r = { k: "bool", t: this.define(r.t, "Bool") };
+        else if (r.k === "int") r = { k: "int", v: this.nameInt(r.v) };
+        this.funMemo.set(e, r);
+      }
+      return r;
+    }
+    if (/^-?\d+\.\d+$/.test(e)) return unsupported("real literal");
+    return unsupported(`symbol ${e}`);
+  }
+
+  bool(e: SExpr): string {
+    const v = this.term(e);
+    return v.k === "bool" ? v.t : unsupported("expected a Bool");
+  }
+  int(e: SExpr): IntT {
+    const v = this.term(e);
+    return v.k === "int" ? v.v : unsupported("expected an Int");
+  }
+  str(e: SExpr): StrT {
+    const v = this.term(e);
+    return v.k === "str" ? v.v : unsupported("expected a String");
+  }
+}
+
+const bare = (v: string) => (v.startsWith("|") ? v.slice(1, -1) : v);
+const lenName = (v: string) => `|${bare(v)}#len|`;
+const charName = (v: string, k: number) => `|${bare(v)}#${k}|`;
+
+// ---- bounds ----------------------------------------------------------------
+
+/**
+ * Variable bounds stated by top-level assertions (conjunctions included).
+ * Returns, per variable, the indexes of the assertions that bounded it: the
+ * encoding relies on them, so they belong to every unsat core that mentions
+ * the variable.
+ */
+function collectBounds(vars: Map<string, VarInfo>, asserts: SExpr[]): Map<string, Set<number>> {
+  const used = new Map<string, Set<number>>();
+  let cur = -1;
+  const note = (v: VarInfo) => {
+    let s = used.get(v.name);
+    if (!s) used.set(v.name, (s = new Set()));
+    s.add(cur);
+  };
+  const num = (e: SExpr): bigint | undefined => {
+    if (typeof e === "string") return /^\d+$/.test(e) ? BigInt(e) : undefined;
+    if (e[0] === "-" && e.length === 2) {
+      const x = num(e[1]!);
+      return x === undefined ? undefined : -x;
+    }
+    return undefined;
+  };
+  const isVar = (e: SExpr, sort: string) => typeof e === "string" && vars.get(e)?.sort === sort;
+  const upper = (v: VarInfo, x: bigint) => {
+    if (v.hi === undefined || x < v.hi) (v.hi = x), note(v);
+  };
+  const lower = (v: VarInfo, x: bigint) => {
+    if (v.lo === undefined || x > v.lo) (v.lo = x), note(v);
+  };
+  const visit = (e: SExpr): void => {
+    if (typeof e === "string") return;
+    const [h, x, y] = e;
+    if (h === "and") return e.slice(1).forEach(visit);
+    if (h === "or") {
+      // a literal union over one variable: (or (= v 1) (= v 2) ...)
+      let v: VarInfo | undefined;
+      const vals: bigint[] = [];
+      for (const d of e.slice(1)) {
+        if (!Array.isArray(d) || d[0] !== "=" || !isVar(d[1]!, "Int")) return;
+        const n = num(d[2]!);
+        const dv = vars.get(d[1] as string)!;
+        if (n === undefined || (v && v !== dv)) return;
+        v = dv;
+        vals.push(n);
+      }
+      if (v && vals.length) (lower(v, minB(...vals)), upper(v, maxB(...vals)));
+      return;
+    }
+    if (h === "<=" || h === "<" || h === ">=" || h === ">") {
+      const strict = h === "<" || h === ">" ? 1n : 0n;
+      // normalize to a <= b
+      const [a, b] = h === "<=" || h === "<" ? [x!, y!] : [y!, x!];
+      // (<= (str.len s) n)
+      if (Array.isArray(a) && a[0] === "str.len" && isVar(a[1]!, "String")) {
+        const n = num(b);
+        const v = vars.get(a[1] as string)!;
+        if (n !== undefined && (v.max === undefined || Number(n - strict) < v.max)) (v.max = Math.max(0, Number(n - strict))), note(v);
+        return;
+      }
+      if (isVar(a, "Int")) {
+        const n = num(b);
+        if (n !== undefined) upper(vars.get(a as string)!, n - strict);
+      }
+      if (isVar(b, "Int")) {
+        const n = num(a);
+        if (n !== undefined) lower(vars.get(b as string)!, n + strict);
+      }
+      return;
+    }
+    if (h === "=" && isVar(x!, "Int")) {
+      const n = num(y!);
+      const v = vars.get(x as string)!;
+      if (n !== undefined) (lower(v, n), upper(v, n));
+    }
+  };
+  asserts.forEach((a, i) => {
+    cur = i;
+    visit(a);
+  });
+  return used;
+}
+
+// ---- queries ---------------------------------------------------------------
+
+export interface BvQuery {
+  declarations: string[];
+  layers: string[][];
+  vars: string[];
+  /** results in the original vocabulary: models by original name, cores as original assertions */
+  decode(results: SolveResult[]): SolveResult[];
+}
+
+/** auxiliary Int constants (e.g. a lastIndexOf position) range over string positions */
+const AUX_INT = /^\|\$a/;
+
+/**
+ * Encodes a query (declarations: declare-const and define-fun lines; layers
+ * of assertions) as QF_BV. `vars` are the names whose values are wanted.
+ * Throws BvUnsupported when some part has no bounded encoding.
+ */
+export function encodeBv(declarations: string[], layers: string[][], vars: string[]): BvQuery {
+  const enc = new Encoder();
+  for (const d of declarations) {
+    const [e] = parseSExprs(d);
+    if (!Array.isArray(e)) return unsupported("declaration");
+    if (e[0] === "declare-const") {
+      const name = e[1] as string;
+      const sort = e[2];
+      if (sort !== "String" && sort !== "Int" && sort !== "Bool") return unsupported(`sort ${JSON.stringify(sort)}`);
+      enc.vars.set(name, { name, sort });
+    } else if (e[0] === "define-fun") {
+      if (!Array.isArray(e[2]) || e[2].length) return unsupported("define-fun with parameters");
+      enc.funs.set(e[1] as string, e[4]!);
+    } else if (e[0] === "assert") {
+      return unsupported("assertion among declarations");
+    } else return unsupported(`declaration ${e[0]}`);
+  }
+  const parsed = layers.map((l) => l.map((a) => parseSExprs(a)[0]!));
+  // bounds come from the first layer: later ones are not in force for it
+  const sources = collectBounds(enc.vars, parsed[0] ?? []);
+  const funText = new Map<string, string>();
+  for (const d of declarations) {
+    const m = /^\(define-fun (\|[^|]*\|)/.exec(d);
+    if (m) funText.set(m[1]!, d);
+  }
+  /** variables an assertion mentions, through define-funs */
+  const mentioned = (texts: string[]): Set<string> => {
+    const out = new Set<string>();
+    const seen = new Set<string>();
+    const scan = (t: string) => {
+      for (const m of t.matchAll(/\|[^|]*\|/g)) {
+        if (seen.has(m[0])) continue;
+        seen.add(m[0]);
+        if (enc.vars.has(m[0])) out.add(m[0]);
+        const f = funText.get(m[0]);
+        if (f) scan(f);
+      }
+    };
+    texts.forEach(scan);
+    return out;
+  };
+  // positions in any string the query builds stay below this
+  const strMax = [...enc.vars.values()].reduce((a, v) => a + (v.sort === "String" ? (v.max ?? 0) : 0), 0) + 4096;
+  for (const v of enc.vars.values()) {
+    if (v.sort === "String" && v.max === undefined) return unsupported(`no length bound for ${v.name}`);
+    if (v.sort === "Int") {
+      if (AUX_INT.test(v.name)) {
+        v.lo ??= -1n;
+        v.hi ??= BigInt(strMax);
+      }
+      if (v.lo === undefined || v.hi === undefined) return unsupported(`no range for ${v.name}`);
+    }
+  }
+  const encLayers = parsed.map((l) => l.map((a) => enc.bool(a)));
+
+  const decls: string[] = [];
+  const getVars: string[] = [];
+  for (const v of enc.vars.values()) {
+    if (v.sort === "Bool") decls.push(`(declare-const ${v.name} Bool)`);
+    else if (v.sort === "Int") {
+      const w = bitsFor(v.lo!, v.hi!);
+      decls.push(`(declare-const ${v.name} (_ BitVec ${w}))`);
+      // the stated range (also asserted, as named constraints)
+      decls.push(`(assert (and (bvsle ${bvLit(v.lo!, w)} ${v.name}) (bvsle ${v.name} ${bvLit(v.hi!, w)})))`);
+    } else {
+      const lw = bitsFor(0n, BigInt(v.max!));
+      decls.push(`(declare-const ${lenName(v.name)} (_ BitVec ${lw}))`);
+      decls.push(`(assert (and (bvsle ${bvLit(0n, lw)} ${lenName(v.name)}) (bvsle ${lenName(v.name)} ${bvLit(BigInt(v.max!), lw)})))`);
+      for (let k = 0; k < v.max!; k++) decls.push(`(declare-const ${charName(v.name, k)} (_ BitVec ${CHAR_W}))`);
+    }
+  }
+  for (const n of vars) {
+    const v = enc.vars.get(n);
+    if (!v) continue;
+    if (v.sort === "String") getVars.push(lenName(n), ...Array.from({ length: v.max! }, (_, k) => charName(n, k)));
+    else getVars.push(n);
+  }
+  decls.push(...enc.out);
+
+  // encoded assertion text -> originals, for the checks up to each layer
+  // (cores come back as sent; when two originals encode alike, e.g. both to
+  // "false", both go in: a larger core is still a core, as long as every
+  // member was asserted when the layer was checked)
+  const backs: Map<string, string[]>[] = [];
+  layers.forEach((l, i) => {
+    const back = new Map(backs[i - 1] ?? []);
+    l.forEach((a, j) => {
+      const k = encLayers[i]![j]!;
+      back.set(k, [...(back.get(k) ?? []), a]);
+    });
+    backs.push(back);
+  });
+
+  return {
+    declarations: decls,
+    layers: encLayers,
+    vars: getVars,
+    decode(results) {
+      return results.map((r, li) => {
+        const back = backs[li]!;
+        const out: SolveResult = { ...r, model: new Map() };
+        // the bounds the encoding assumed for the core's variables are part
+        // of the core (other variables' values do not matter to it)
+        if (r.core) {
+          const core = r.core.flatMap((c) => back.get(c) ?? [c]);
+          const extra: string[] = [];
+          // a bound assertion may mention further variables: to a fixpoint
+          for (let vs = mentioned(core), done = new Set<string>(); ; ) {
+            const fresh = [...vs].filter((v) => !done.has(v));
+            if (!fresh.length) break;
+            for (const v of fresh) {
+              done.add(v);
+              for (const i of sources.get(v) ?? []) extra.push(layers[0]![i]!);
+            }
+            vs = mentioned(extra);
+          }
+          out.core = [...new Set([...core, ...extra])];
+        }
+        if (r.status !== "sat") return out;
+        for (const n of vars) {
+          const v = enc.vars.get(n);
+          if (!v) continue;
+          if (v.sort !== "String") {
+            const x = r.model.get(n);
+            if (x !== undefined) out.model.set(n, x);
+            continue;
+          }
+          const len = Number(r.model.get(lenName(n)) ?? 0);
+          let s = "";
+          for (let k = 0; k < len; k++) s += String.fromCharCode(Number(r.model.get(charName(n, k)) ?? 0) & 0xffff);
+          out.model.set(n, s);
+        }
+        return out;
+      });
+    },
+  };
+}
+
+/**
+ * Checks a query through its bit-vector encoding on `solver` (Z3); results
+ * as checkLayers would give them for the original query.
+ */
+export async function checkBv(
+  solver: SmtSolver,
+  declarations: string[],
+  layers: string[][],
+  vars: string[],
+  opts: CheckOptions = {},
+): Promise<SolveResult[]> {
+  const q = encodeBv(declarations, layers, vars);
+  return q.decode(await solver.checkLayers(q.declarations, q.layers, q.vars, { ...opts, logic: "QF_BV", incremental: q.layers.length > 1 }));
+}

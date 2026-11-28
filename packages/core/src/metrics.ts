@@ -43,6 +43,11 @@ export const metrics = {
   v8Replays: counter("concolic_v8_replays_total", "Findings replayed on Node (V8), by verdict.", ["target", "verdict"]),
   resumes: counter("concolic_resume_total", "Resume attempts from suspended states, by result.", ["target", "result"]),
   unmodeled: counter("concolic_unmodeled_events_total", "Symbolic data lost to unmodeled operations.", ["target", "kind"]),
+  optimistic: counter(
+    "concolic_optimistic_queries_total",
+    "Queries for a flipped branch alone, after the full query failed (result: sat, unsat, scope, unknown, error).",
+    ["target", "result"],
+  ),
   concretized: counter("concolic_concretized_queries_total", "Queries retried or sent with variables pinned to current values.", ["target", "reason"]),
   exploreSeconds: histogram(
     "concolic_explore_duration_seconds",

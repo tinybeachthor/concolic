@@ -61,8 +61,10 @@ controller applies models to those paths (`packages/core/src/inputs.ts`).
 Numbers are encoded per query: Int (with Real for `/`) by default, or 64-bit
 bit-vectors when the constraints involve bitwise operators. Strings use Z3's
 string theory with one SMT character per UTF-16 code unit. Each query is tried
-first with small values (numbers within ±10,000, short printable strings), then
-with wide ones.
+at growing size bounds (tiers): tiny (strings of at most 4 units, arrays of at
+most 3 elements), small (numbers within ±10,000, printable strings of at most
+12 units), then large (wide numbers, any code unit). Every tier is a bounded
+problem, so it is solved as bit-vectors first (see "Making solving cheap").
 
 Each query runs in a fresh solver context (`(reset)`: Z3's string solver slows
 down a lot on state left by earlier queries) with a budget of about 1 s per
@@ -210,17 +212,50 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
 - **Search**: uncovered branch sides go first, ranked by how many uncovered
   branches the side guards; a side that failed 4 times (infeasible,
   unknown, diverged) ranks last; `explore({ stopWhen: "plateau" })` stops
-  when runs stop adding coverage. The directed strategy ranks by call
+  when runs stop adding coverage (or, regardless, after many items in a row
+  fail without adding any). The directed strategy ranks by call
   distance to the focus (a name-based call graph of the bundled sources),
   then by line distance.
 - **Workers**: `workers: n` solves and runs `n` items at once, each with its
   own solver, recording results in pick order. Several workers turn
   resuming off.
+- **Bounded strings as bit-vectors** (`packages/core/src/bvenc.ts`): each
+  tier bounds every string's length and every number's range, so a query is a
+  finite problem. A string becomes a length plus one 16-bit code unit per
+  position; concatenation, `indexOf`, `substr`, `charAt`, comparison,
+  `str.from_int`/`str.to_int` and regex membership (an NFA unrolled over the
+  positions) become circuits Z3 bit-blasts. Integer widths follow the value
+  ranges, so arithmetic never wraps and the encoding is exact within the
+  bounds. On logged queries the median sat answer drops from 24 ms to 5 ms,
+  and most queries the string theories give up on (parsers re-reading what a
+  serializer wrote) are decided. The large tier caps strings at 24 units;
+  what the encoding does not cover (`str.replace`, reals, bit-vector
+  numbers) goes to the string theory as before. `bv: false` (or
+  `CONCOLIC_BV=0`) turns it off.
+- **Core lifting**: a bit-vector unsat core includes the size bounds of its
+  variables (the encoding relies on them). Without them it is small, and the
+  string theory often proves it unsat for every size at once (100 ms budget),
+  which settles the item without the bigger tiers.
+- **Two passes**: items are first solved with a short budget (150 ms,
+  `quickTimeoutMs`) and only the tiny and small tiers. One whose query gives
+  up, or is unsat only within those bounds, is `deferred` and retried with
+  the full budget and the large tier once no open item is left, or the
+  first pass has stopped paying off. `explore({ hardPass: false })` skips the
+  second pass.
+- **Optimistic solving** (as in QSYM and Kirenenko): when the full query
+  fails, a model of the flipped branch alone is run once per branch side. It
+  may leave the item's path but often reaches the side from elsewhere; if
+  even the branch alone is unsat, the item is infeasible.
 
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
-`concretize`) for comparison; `scripts/bench-explore.ts` measures time to
-coverage plateau and to findings on the examples and jshttp/cookie, and
-`--compare` prints the difference to an earlier run.
+`concretize`, `bv`, `optimistic`, `quickTimeoutMs: 0`) for comparison;
+`scripts/bench-explore.ts` measures time to coverage plateau and to findings
+on the examples and jshttp/cookie, and `--compare` prints the difference to
+an earlier run. `scripts/bench-queries.ts` replays logged queries
+(`CONCOLIC_SMT_LOG`) through the string theory and the bit-vector encoding
+and reports time per outcome and any disagreement (a bit-vector model that
+fails the original query, or bit-vector unsat where the string theory finds
+a model); `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
 
 ## Metrics
 
