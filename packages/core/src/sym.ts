@@ -13,7 +13,7 @@ export const SymOp = {
   INDEXOF: 34, INCLUDES: 35, STARTS: 36, ENDS: 37, SLICE: 38, SUBSTRING: 39,
   TOSTR: 40, STRTOINT: 41,
   FLOOR: 42, CEIL: 43, TRUNC: 44, ABS: 45, MIN: 46, MAX: 47,
-  STRIDX: 48, ISDIGITS: 49,
+  STRIDX: 48, ISDIGITS: 49, PARSEINT: 50,
 } as const;
 export type SymOp = (typeof SymOp)[keyof typeof SymOp];
 
@@ -495,6 +495,7 @@ export class SmtTranslator {
       case SymOp.TOSTR:
         return { s: this.toStr(this.term(a)), sort: "String" };
       case SymOp.STRTOINT:
+      case SymOp.PARSEINT:
         if (this.numberSort === "BV") throw new Unsupported("string to number in bit-vector mode");
         return { s: `(str.to_int ${this.#str(this.term(a))})`, sort: "Int" };
 

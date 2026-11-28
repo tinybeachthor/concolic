@@ -322,16 +322,29 @@ static void child_run(JSContext *ctx, const char *input, size_t input_len, long 
     JS_FreeValue(ctx, arg);
 
     if (!JS_IsException(st)) {
-        /* drain microtasks (async targets) */
+        /* drain microtasks (async targets); when none are left, fire the
+           next virtual timer and repeat */
+        JSValue run_timer = JS_GetPropertyStr(ctx, cc, "runTimer");
         for (;;) {
             JSContext *jctx;
             int r = JS_ExecutePendingJob(rt, &jctx);
-            if (r == 0) break;
             if (r < 0) {
                 if (g_timed_out) break;
                 JS_FreeValue(ctx, JS_GetException(ctx));
+                continue;
             }
+            if (r > 0) continue;
+            JSValue fired = JS_Call(ctx, run_timer, cc, 0, NULL);
+            if (JS_IsException(fired)) {
+                if (g_timed_out) break;
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                break;
+            }
+            bool more = JS_ToBool(ctx, fired) > 0;
+            JS_FreeValue(ctx, fired);
+            if (!more) break;
         }
+        JS_FreeValue(ctx, run_timer);
     }
 
     if (g_timed_out) {

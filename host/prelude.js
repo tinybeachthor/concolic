@@ -46,13 +46,125 @@
     }
   }
 
-  const cc = { entry: undefined, logs };
+  const cc = { entry: undefined, logs, current: undefined };
   globalThis.__cc = cc;
+
+  // Facts shims report about a run (e.g. which env keys were read, in order).
+  const notes = {};
+  globalThis.__ccNote = (kind, value) => {
+    (notes[kind] ??= []).push(value);
+  };
+
+  // ---- deterministic environment -------------------------------------------
+  // Virtual clock: Date.now/performance.now advance only when a timer fires.
+  let now = Date.UTC(2026, 0, 1);
+  Date.now = () => now;
+  if (typeof performance === "object" && performance) {
+    try {
+      Object.defineProperty(performance, "now", { value: () => now - Date.UTC(2026, 0, 1), configurable: true, writable: true });
+    } catch (_) {
+      // read-only and not configurable: leave it
+    }
+  }
+  // Seeded Math.random (xorshift32), the same in every run.
+  let seed = 0x9e3779b9 | 0;
+  Math.random = () => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return (seed >>> 0) / 4294967296;
+  };
+  const timers = [];
+  let timerSeq = 0;
+  const addTimer = (fn, ms, args, repeat) => {
+    const id = ++timerSeq;
+    const delay = Math.max(0, Number(ms) | 0);
+    timers.push({ id, at: now + delay, fn, args, every: repeat ? Math.max(1, delay) : 0 });
+    return id;
+  };
+  const clearTimer = (id) => {
+    const i = timers.findIndex((t) => t.id === id);
+    if (i >= 0) timers.splice(i, 1);
+  };
+  globalThis.setTimeout = (fn, ms, ...args) => addTimer(fn, ms, args, false);
+  globalThis.setInterval = (fn, ms, ...args) => addTimer(fn, ms, args, true);
+  globalThis.setImmediate = (fn, ...args) => addTimer(fn, 0, args, false);
+  globalThis.clearTimeout = clearTimer;
+  globalThis.clearInterval = clearTimer;
+  globalThis.clearImmediate = clearTimer;
+  // Called by the host when no microtasks are left: fires the next timer.
+  cc.runTimer = function () {
+    if (!timers.length) return false;
+    let next = 0;
+    for (let i = 1; i < timers.length; i++) {
+      if (timers[i].at < timers[next].at || (timers[i].at === timers[next].at && timers[i].id < timers[next].id)) next = i;
+    }
+    const t = timers.splice(next, 1)[0];
+    if (t.at > now) now = t.at;
+    if (t.every) timers.push({ ...t, at: now + t.every });
+    try {
+      if (typeof t.fn === "function") t.fn(...t.args);
+    } catch (e) {
+      // like an uncaught exception in Node: the run fails
+      const st = cc.current;
+      if (st && st.status !== "throw") {
+        st.status = "throw";
+        st.error = describeError(e);
+        st.uncaught = true;
+      }
+      timers.length = 0;
+    }
+    return true;
+  };
+
+  // ---- globals QuickJS lacks -----------------------------------------------
+  if (typeof globalThis.TextEncoder !== "function") {
+    globalThis.TextEncoder = class TextEncoder {
+      get encoding() { return "utf-8"; }
+      encode(str = "") {
+        const s = unescape(encodeURIComponent(String(str)));
+        const out = new Uint8Array(s.length);
+        for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+        return out;
+      }
+    };
+  }
+  if (typeof globalThis.TextDecoder !== "function") {
+    globalThis.TextDecoder = class TextDecoder {
+      get encoding() { return "utf-8"; }
+      decode(buf) {
+        if (!buf) return "";
+        const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer ?? buf);
+        let s = "";
+        for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+        try { return decodeURIComponent(escape(s)); } catch (_) { return s; }
+      }
+    };
+  }
+  if (typeof globalThis.structuredClone !== "function") {
+    globalThis.structuredClone = function structuredClone(v) {
+      const seen = new Map();
+      const clone = (x) => {
+        if (x === null || typeof x !== "object") return x;
+        if (seen.has(x)) return seen.get(x);
+        let out;
+        if (Array.isArray(x)) { out = []; seen.set(x, out); x.forEach((e, i) => (out[i] = clone(e))); }
+        else if (x instanceof Map) { out = new Map(); seen.set(x, out); x.forEach((e, k) => out.set(clone(k), clone(e))); }
+        else if (x instanceof Set) { out = new Set(); seen.set(x, out); x.forEach((e) => out.add(clone(e))); }
+        else if (x instanceof Date) out = new Date(x.getTime());
+        else if (typeof x === "function") throw new Error("structuredClone: functions cannot be cloned");
+        else { out = {}; seen.set(x, out); for (const k of Object.keys(x)) out[k] = clone(x[k]); }
+        return out;
+      };
+      return clone(v);
+    };
+  }
 
   // Called by ccrun in the forked child. Returns a state object; if the
   // target returned a promise, ccrun drains the job queue until it settles.
   cc.start = function (inputJson) {
     const st = { status: "pending" };
+    cc.current = st;
     if (typeof cc.entry !== "function") {
       st.status = "error";
       st.error = { name: "HarnessError", message: "__cc.entry is not a function" };
@@ -70,8 +182,8 @@
     if (r !== null && (typeof r === "object" || typeof r === "function") &&
         typeof r.then === "function") {
       r.then(
-        (v) => { st.status = "return"; st.value = encode(v); },
-        (e) => { st.status = "throw"; st.error = describeError(e); },
+        (v) => { if (st.status === "pending") { st.status = "return"; st.value = encode(v); } },
+        (e) => { if (st.status === "pending") { st.status = "throw"; st.error = describeError(e); } },
       );
     } else {
       st.status = "return";
@@ -83,6 +195,7 @@
   cc.finish = function (st) {
     if (st.status === "pending") st.status = "hang"; // promise never settled
     st.logs = logs;
+    if (Object.keys(notes).length) st.notes = notes;
     return JSON.stringify(st);
   };
 })();

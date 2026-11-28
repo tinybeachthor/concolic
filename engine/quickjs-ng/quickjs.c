@@ -21026,6 +21026,26 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     } else if (sym_is_handle(sp[-1]) && sym_is_nullish(sp[-2])) {
                         h = &sp[-1]; o = &sp[-2];
                     }
+                    if (!h && (sym_is_handle(sp[-2]) || sym_is_handle(sp[-1])) &&
+                        !sym_is_nullish(sp[-2]) && !sym_is_nullish(sp[-1])) {
+                        /* absent value compared with a value: false (or true for
+                           !=) while absent; recorded as depending on presence,
+                           so the solver can make it present and compare next run */
+                        JSValue *ah = sym_is_handle(sp[-2]) ? &sp[-2] : &sp[-1];
+                        uint32_t pres = ah->sym;
+                        bool neq = opcode == OP_neq || opcode == OP_strict_neq;
+                        sp[-2].sym = 0;
+                        sp[-1].sym = 0;
+                        if (opcode == OP_strict_eq || opcode == OP_strict_neq)
+                            r = js_strict_eq_slow(ctx, sp, neq);
+                        else
+                            r = js_eq_slow(ctx, sp, neq);
+                        if (r)
+                            goto exception;
+                        sp--;
+                        sp[-1].sym = neq ? sym_node(S_LNOT, SK_BOOL, pres, 0) : pres;
+                        BREAK;
+                    }
                     if (!h) {
                         /* present optional value compared with undefined/null */
                         if (sym_presence_of(sp[-2]) && sym_is_nullish(sp[-1])) {
@@ -65632,18 +65652,6 @@ static uint32_t sym_index_arg(JSContext *ctx, int argc, JSValueConst *argv,
     return sym_operand(ctx, argv[i]);
 }
 
-static bool sym_is_digit_string(JSContext *ctx, JSValueConst v)
-{
-    size_t len;
-    const char *s = JS_ToCStringLen(ctx, &len, v);
-    bool ok = s && len > 0 && len <= 15;
-    for (size_t i = 0; ok && i < len; i++)
-        ok = s[i] >= '0' && s[i] <= '9';
-    if (s)
-        JS_FreeCString(ctx, s);
-    return ok;
-}
-
 static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
                                  JSValueConst this_obj, int argc,
                                  JSValueConst *argv, JSValueConst ret,
@@ -65734,17 +65742,16 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
         return 0;
     }
 
-    /* Number(s) and parseInt(s[, 10]) on digit strings */
+    /* Number(s) and parseInt(s[, 10]) on a symbolic string. The solver
+       models both as decimal digit strings; resume evaluates them exactly. */
     if (((void *)f.constructor_or_func == (void *)js_number_constructor ||
          (void *)f.generic == (void *)js_parseInt) && argc >= 1) {
-        bool radix_ok = (void *)f.generic != (void *)js_parseInt || argc < 2 ||
+        bool is_parse = (void *)f.generic == (void *)js_parseInt;
+        bool radix_ok = !is_parse || argc < 2 ||
             (JS_VALUE_GET_TAG(argv[1]) == JS_TAG_INT && JS_VALUE_GET_INT(argv[1]) == 10);
-        if (sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) && argv[0].sym &&
-            radix_ok && ret_int && sym_is_digit_string(ctx, argv[0])) {
+        if (sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) && argv[0].sym && radix_ok && ret_num) {
             *modeled = true;
-            /* Number()/parseInt() agree only on digit strings */
-            sym_pin(sym_node(S_ISDIGITS, SK_BOOL, argv[0].sym, 0));
-            return sym_node(S_STRTOINT, SK_NUM, argv[0].sym, 0);
+            return sym_node(is_parse ? S_PARSEINT : S_STRTOINT, SK_NUM, argv[0].sym, 0);
         }
         if ((void *)f.constructor_or_func == (void *)js_number_constructor &&
             sym_is_num_or_bool(argv[0])) {
@@ -66067,6 +66074,11 @@ static JSValue sym_eval_op(SymEval *ev, int op, uint32_t a, uint32_t b, double c
     case S_SUBSTRING: r = js_string_substring(ctx, A, 2, args); break;
     case S_TOSTR: r = JS_ToString(ctx, A); break;
     case S_STRTOINT: r = JS_ToNumber(ctx, A); break;
+    case S_PARSEINT: {
+        JSValue pargs[2] = { A, js_int32(10) };
+        r = js_parseInt(ctx, JS_UNDEFINED, 2, pargs);
+        break;
+    }
     case S_FLOOR:
     case S_CEIL:
     case S_TRUNC:

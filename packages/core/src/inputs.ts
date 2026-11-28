@@ -292,11 +292,25 @@ export function applyModel(input: RunInput, schema: TargetSchema, model: Map<str
   return out;
 }
 
-/** Display name of a variable: argN replaced by the parameter name. */
-export function displayName(schema: TargetSchema, name: string): string {
+/** how the Node shims' symbolic sources read in reports */
+const BUILTIN_DISPLAY: Record<string, string> = { fs_read: "fs.readFile", fs_exists: "fs.existsSync", env: "process.env" };
+
+/**
+ * Display name of a variable: argN replaced by the parameter name. With
+ * `envKeys` (from the run's notes), env reads show their key.
+ */
+export function displayName(schema: TargetSchema, name: string, envKeys?: unknown[]): string {
   const p = parseVarName(name);
   if (!p) return name;
-  if (p.root.kind === "mock") return name.replace(/^mock\.([\w$]+)#(\d+)/, (_m, n: string, k: string) => `${n}()#${k}`);
+  if (p.root.kind === "mock") {
+    return name.replace(/^mock\.([\w$]+)#(\d+)/, (_m, n: string, k: string) => {
+      if (n === "env") {
+        const key = envKeys?.[Number(k)];
+        return typeof key === "string" ? `process.env.${key}` : `process.env[#${k}]`;
+      }
+      return `${BUILTIN_DISPLAY[n] ?? n}()#${k}`;
+    });
+  }
   const param = schema.params[p.root.index];
   return param ? name.replace(/^arg\d+/, param.name) : name;
 }

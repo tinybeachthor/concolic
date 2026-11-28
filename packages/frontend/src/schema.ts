@@ -52,7 +52,22 @@ export interface MockSchema {
   /** schema of one return value (Promise<T> unwrapped to T) */
   returns: SchemaNode;
   async: boolean;
+  /** symbolic sources of the Node shims (fs reads, process.env) */
+  builtin?: "fs" | "env";
 }
+
+const OPTIONAL_STRING: SchemaNode = { kind: "optional", inner: { kind: "string" }, absent: "undefined" };
+
+/**
+ * Inputs the Node shims read through the mock mechanism: every read of a
+ * file the run has not written (absent = ENOENT), every existsSync, and
+ * each process.env key (absent = unset; numbered in first-read order).
+ */
+export const BUILTIN_MOCKS: MockSchema[] = [
+  { module: "<node:fs>", exportName: "fs_read", returns: OPTIONAL_STRING, async: false, builtin: "fs" },
+  { module: "<node:fs>", exportName: "fs_exists", returns: { kind: "boolean" }, async: false, builtin: "fs" },
+  { module: "<process.env>", exportName: "env", returns: OPTIONAL_STRING, async: false, builtin: "env" },
+];
 
 export interface TargetSchema {
   file: string;

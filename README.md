@@ -3,7 +3,7 @@
 Concolic testing for TypeScript on a patched QuickJS-ng engine, with fork-based
 snapshots for speed and an MCP server and library API for guided exploration.
 
-Status: **M4 fork and resume**. Parameters typed as numbers, booleans,
+Status: **M5 Node layer and V8 replay** (all planned milestones). Parameters typed as numbers, booleans,
 strings, literal unions, plain objects, arrays, discriminated object unions and
 optionals (`T | undefined`, `T | null`, `x?:`) are symbolic. The explorer
 solves branch conditions with Z3, rebuilds structured inputs from the models,
@@ -11,7 +11,9 @@ and reports throws, timeouts and crashes. An operator or an agent steers it
 through the library API or the MCP server: mocks for dependencies, assumptions
 on inputs, a focus range, per-branch exploration, triage, path explanations and
 vitest export. Solved inputs can resume from suspended processes left at
-symbolic branches instead of re-running from the start. Types with methods
+symbolic branches instead of re-running from the start. Node built-ins are
+shimmed, with file reads and `process.env` as symbolic inputs, and every
+finding is replayed on real Node (V8) to tell bugs from engine artifacts. Types with methods
 (`Map`, `Date`, class instances) and other unions stay concrete.
 
 ## Layout
@@ -53,6 +55,41 @@ bit-vectors when the constraints involve bitwise operators. Strings use Z3's
 string theory with one SMT character per UTF-16 code unit. Each query is tried
 first with small values (numbers within ±10,000, short printable strings), then
 with wide ones.
+
+## Node built-ins
+
+Targets may import Node built-ins; the engine bundle resolves them to shims
+in `packages/frontend/shims`:
+
+| Module | In the engine |
+| --- | --- |
+| `path`, `buffer`, `events` | npm polyfills (`path-browserify`, `buffer`, `events`) |
+| `util`, `assert`, `os`, `timers`, `url` | small shims (`format`, `inspect`, `strictEqual`, ...) |
+| `fs`, `fs/promises` | reads of files the run has not written are inputs: each read is an optional string (`fs.readFile()#k`, absent = `ENOENT`), each `existsSync` a boolean; writes go to an in-memory map |
+| `process` | stand-in; each `process.env` key read is an optional string (`process.env.KEY`); `process.exit()` throws `ProcessExit` |
+| anything else (`http`, `crypto`, ...) | loads, but using it throws `concolic: node:<name> is not available` |
+
+Time is virtual and deterministic: `Date.now()` and `performance.now()` advance
+only when a timer fires, timers run in order without waiting, and
+`Math.random()` is seeded. QuickJS also gets `TextEncoder`/`TextDecoder` and
+`structuredClone`.
+
+## V8 replay
+
+Every new finding is replayed on Node: the target is bundled for Node with
+real built-ins (only `fs` and `process.env` keep reading the recorded inputs,
+and time stays virtual), and the input runs in a fresh process. The verdict
+is stored with the finding:
+
+| Verdict | Meaning |
+| --- | --- |
+| `confirmed` | same failure on V8 |
+| `message-differs` | same error type, different message (e.g. shim formatting) |
+| `divergent` | V8 does not fail that way: an engine or shim artifact, reported in `engineDivergent`, not as a new finding |
+| `error` | the replay itself failed |
+
+Exported tests replay `fs` reads through the same shim (via `vi.mock`) and set
+the `process.env` keys the run read.
 
 ## Fork and resume
 
@@ -116,9 +153,9 @@ node packages/mcp/src/main.ts
 ```
 
 The repo's `.mcp.json` registers it as `concolic` for Claude Code. Tools:
-`open_target`, `explore`, `status`, `findings`, `triage`, `frontier`,
-`explore_branch`, `run_input`, `assume`, `retract`, `mock`, `unmock`, `focus`,
-`coverage`, `explain`, `export_test`, `unmodeled`. File paths are relative to
+`open_target`, `explore`, `status`, `findings`, `triage`, `replay`,
+`frontier`, `explore_branch`, `run_input`, `assume`, `retract`, `mock`,
+`unmock`, `focus`, `coverage`, `explain`, `export_test`, `unmodeled`. File paths are relative to
 the server's working directory. Exported tests run with:
 
 ```bash

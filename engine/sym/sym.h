@@ -58,7 +58,8 @@ typedef enum SymOp {
     S_MIN, S_MAX,
     /* M4 */
     S_STRIDX,   /* a[b] on a string (undefined when out of range) */
-    S_ISDIGITS, /* a is a non-empty string of ASCII digits (resume guard) */
+    S_ISDIGITS, /* a is a non-empty string of ASCII digits */
+    S_PARSEINT, /* parseInt(a) (S_STRTOINT is Number(a)) */
     S_OP_COUNT
 } SymOp;
 

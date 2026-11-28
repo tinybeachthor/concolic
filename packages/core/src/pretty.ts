@@ -13,7 +13,7 @@ const BIN: Partial<Record<number, string>> = {
 
 const MAX_LEN = 400;
 
-export function prettyExpr(trace: SymTrace, id: number, schema: TargetSchema): string {
+export function prettyExpr(trace: SymTrace, id: number, schema: TargetSchema, envKeys?: unknown[]): string {
   const memo = new Map<number, string>();
   const p = (i: number, top = false): string => {
     const hit = memo.get(i);
@@ -35,7 +35,7 @@ export function prettyExpr(trace: SymTrace, id: number, schema: TargetSchema): s
       case SymOp.VAR: {
         const v = trace.vars[a];
         if (!v) return "?";
-        const name = displayName(schema, v.name);
+        const name = displayName(schema, v.name, envKeys);
         return name.endsWith("$present") ? `(${name.slice(0, -8)} !== undefined)` : name;
       }
       case SymOp.NUM:
@@ -85,6 +85,8 @@ export function prettyExpr(trace: SymTrace, id: number, schema: TargetSchema): s
         return `String(${p(a, true)})`;
       case SymOp.STRTOINT:
         return `Number(${p(a, true)})`;
+      case SymOp.PARSEINT:
+        return `parseInt(${p(a, true)})`;
       case SymOp.FLOOR:
         return `Math.floor(${p(a, true)})`;
       case SymOp.CEIL:
@@ -106,7 +108,7 @@ export function prettyExpr(trace: SymTrace, id: number, schema: TargetSchema): s
 }
 
 /** Condition as it held on a path: `cond` or `!(cond)`. */
-export function prettyBranch(trace: SymTrace, node: number, taken: boolean, schema: TargetSchema): string {
-  const e = prettyExpr(trace, node, schema);
+export function prettyBranch(trace: SymTrace, node: number, taken: boolean, schema: TargetSchema, envKeys?: unknown[]): string {
+  const e = prettyExpr(trace, node, schema, envKeys);
   return taken ? e : `!(${e})`;
 }

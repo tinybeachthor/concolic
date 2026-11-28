@@ -30,6 +30,8 @@ export interface RunResult {
   resumed?: number;
   /** the zygote that ran it (owns its checkpoints) */
   zygote?: Zygote;
+  /** facts reported by shims, e.g. env: [keys in first-read order] */
+  notes?: Record<string, unknown[]>;
 }
 
 export interface ZygoteOptions {
@@ -171,6 +173,7 @@ export class Zygote {
       checkpoints,
       resumed: msg.resumed,
       zygote: this,
+      notes: body.notes,
     });
   }
 

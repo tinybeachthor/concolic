@@ -33,6 +33,12 @@ Steering tools:
 - frontier + explore_branch: list unexplored branch sides and try a specific one.
 - coverage: branch points in a file and which sides runs have reached.
 - explain: the conditions a run took; export_test: write a vitest repro.
+Every new finding is replayed on Node (V8): "v8": "divergent" marks engine or
+shim artifacts (reported apart as engine_divergent), not bugs in the target.
+Node built-ins: path, buffer, events, util, assert, os, timers, url are shims;
+file reads (fs.readFile()#k), existsSync and process.env keys are symbolic
+inputs; time and Math.random are deterministic; other built-ins (http, crypto,
+...) are not available in the engine.
 Inputs in JSON use {"$undefined": true} for undefined.`;
 
 type Json = Record<string, unknown>;
@@ -67,6 +73,12 @@ function findingView(f: Finding, s: Session): Json {
     input: inputText(f.input, s),
     run: f.firstRun >= 0 ? f.firstRun : "from ledger (not hit this session)",
     hits: f.count,
+    ...(f.v8
+      ? {
+          v8: f.v8.verdict,
+          ...(f.v8.verdict === "confirmed" ? {} : { v8_outcome: f.v8.name ? `${f.v8.status} ${f.v8.name}: ${f.v8.message ?? ""}` : f.v8.detail ?? f.v8.status }),
+        }
+      : {}),
   };
 }
 
@@ -87,6 +99,9 @@ function reportView(rep: ExploreReport, s: Session): Json {
     stopped: rep.stopped,
     elapsed_ms: Math.round(rep.elapsedMs),
     new_findings: rep.newFindings.map((f) => findingView(f, s)),
+    ...(rep.engineDivergent.length
+      ? { engine_divergent: rep.engineDivergent.map((f) => findingView(f, s)), note: "engine_divergent findings did not reproduce on Node (V8): engine or shim artifacts, not bugs" }
+      : {}),
     coverage: `${rep.coverage.sidesCovered}/${rep.coverage.sidesTotal} branch sides at ${rep.coverage.sites} symbolic branch sites`,
     frontier: rep.frontier,
     ...(rep.focus
@@ -118,7 +133,7 @@ export interface ServerOptions {
 }
 
 export function createServer(opts: ServerOptions = {}): { server: McpServer; close: () => Promise<void> } {
-  const server = new McpServer({ name: "concolic", version: "0.4.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "concolic", version: "0.5.0" }, { instructions: INSTRUCTIONS });
   let session: Session | undefined;
 
   const need = (): Session => {
@@ -239,6 +254,20 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
       },
     },
     handle(async (a) => findingView(await need().triage(a.finding_id, a.status, a.note), need())),
+  );
+
+  server.registerTool(
+    "replay",
+    {
+      description:
+        "Re-run a finding's input on real Node (V8). Verdicts: confirmed, message-differs (same error type), divergent (engine or shim artifact), error.",
+      inputSchema: { finding_id: z.number().int() },
+    },
+    handle(async (a) => {
+      const s = need();
+      await s.replayFinding(a.finding_id);
+      return findingView(s.findings().find((f) => f.id === a.finding_id)!, s);
+    }),
   );
 
   server.registerTool(

@@ -5,7 +5,9 @@
 import { build, type Plugin } from "esbuild";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { builtinModules } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { MockSchema, TargetSchema } from "./schema.ts";
 
 export interface Target {
@@ -105,7 +107,8 @@ export async function bundleTarget(target: Target, opts: BundleOptions = {}): Pr
   const bundlePath = path.join(outDir, `${path.basename(absFile).replace(/\.[^.]+$/, "")}.${key}.js`);
 
   const result = await build({
-    plugins: opts.schema?.mocks?.length ? [mockPlugin(opts.schema.mocks)] : [],
+    plugins: [nodeBuiltinsPlugin("engine"), mockPlugin(userMocks(opts.schema))],
+    inject: [path.join(SHIMS_DIR, "globals.mjs")],
     stdin: {
       contents: harness,
       resolveDir: path.dirname(absFile),
@@ -122,14 +125,248 @@ export async function bundleTarget(target: Target, opts: BundleOptions = {}): Pr
     write: false,
     logLevel: "silent",
   });
-  // write-then-rename: concurrent sessions on the same target share these
-  // paths and must never see a half-written file
-  for (const f of result.outputFiles) {
+  await writeOutputs(result.outputFiles);
+  return { bundlePath, mapPath: bundlePath + ".map" };
+}
+
+// write-then-rename: concurrent sessions on the same target share these
+// paths and must never see a half-written file
+async function writeOutputs(files: { path: string; contents: Uint8Array }[]): Promise<void> {
+  for (const f of files) {
     const tmp = `${f.path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     await writeFile(tmp, f.contents);
     await rename(tmp, f.path);
   }
-  return { bundlePath, mapPath: bundlePath + ".map" };
+}
+
+function userMocks(schema?: TargetSchema): MockSchema[] {
+  return (schema?.mocks ?? []).filter((m) => !m.builtin);
+}
+
+// ---- Node built-ins ---------------------------------------------------------
+
+const SHIMS_DIR = fileURLToPath(new URL("../shims/", import.meta.url));
+
+/** built-ins with a shim in the engine; the rest load as "not available" stubs */
+const ENGINE_SHIMS: Record<string, string> = {
+  fs: "fs.cjs",
+  "fs/promises": "fs-promises.cjs",
+  path: "path.cjs",
+  "path/posix": "path.cjs",
+  buffer: "buffer.cjs",
+  events: "events.cjs",
+  util: "util.cjs",
+  assert: "assert.cjs",
+  "assert/strict": "assert.cjs",
+  process: "process.cjs",
+  os: "os.cjs",
+  timers: "timers.cjs",
+  "timers/promises": "timers-promises.cjs",
+  url: "url.cjs",
+};
+
+/** in V8 replay only the symbolic sources are shimmed */
+const REPLAY_SHIMS: Record<string, string> = {
+  fs: "fs.cjs",
+  "fs/promises": "fs-promises.cjs",
+  process: "process.cjs",
+};
+
+const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
+
+/**
+ * ES module standing in for a built-in the engine lacks. It has the real
+ * module's export names (read from this Node process), so imports bundle;
+ * using any of them throws "concolic: node:<name> is not available".
+ */
+async function unavailableModule(name: string): Promise<string> {
+  let names: string[] = [];
+  try {
+    names = Object.keys(await import(`node:${name}`)).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k) && k !== "default");
+  } catch {
+    // not importable here: only the default export
+  }
+  const lines = [
+    `const __u = (what) => {
+  const fail = () => { throw new Error("concolic: node:${name} is not available in the engine (" + what + ")"); };
+  return new Proxy(function () {}, {
+    get(_t, k) { if (k === "then" || typeof k === "symbol") return undefined; fail(); },
+    apply: fail,
+    construct: fail,
+  });
+};`,
+    `export default __u("default");`,
+    ...names.map((k) => `export const ${k} = __u(${JSON.stringify(k)});`),
+  ];
+  return lines.join("\n");
+}
+
+function nodeBuiltinsPlugin(mode: "engine" | "replay"): Plugin {
+  const shims = mode === "engine" ? ENGINE_SHIMS : REPLAY_SHIMS;
+  return {
+    name: "concolic-node-builtins",
+    setup(b) {
+      b.onResolve({ filter: /^(node:)?[a-z_][a-z0-9_/]*$/ }, (args) => {
+        const name = args.path.replace(/^node:/, "");
+        if (!BUILTINS.has(name)) return undefined;
+        const shim = shims[name];
+        if (shim) return { path: path.join(SHIMS_DIR, shim) };
+        if (mode === "replay") return { path: `node:${name}`, external: true };
+        return { path: name, namespace: "concolic-unavailable" };
+      });
+      b.onLoad({ filter: /.*/, namespace: "concolic-unavailable" }, async (args) => ({
+        contents: await unavailableModule(args.path),
+        loader: "js",
+      }));
+    },
+  };
+}
+
+// ---- V8 replay bundle ---------------------------------------------------------
+
+// Concrete counterpart of the symbolizer: the value the engine harness would
+// give each input slot (defaults included), plus the engine's deterministic
+// environment (virtual clock, seeded Math.random, virtual timers).
+const REPLAY_RUNTIME = `
+const __isU = (v) => v !== null && typeof v === "object" && v.$undefined === true;
+function __val(node, v) {
+  switch (node.kind) {
+    case "number": return typeof v === "number" ? v : 0;
+    case "boolean": return !!v;
+    case "string": return typeof v === "string" ? v : "";
+    case "object": {
+      const src = v !== null && typeof v === "object" ? v : {};
+      const o = {};
+      for (const f of node.fields) o[f.name] = __val(f.node, src[f.name]);
+      return o;
+    }
+    case "array": return (Array.isArray(v) ? v : []).map((e) => __val(node.element, e));
+    case "union": {
+      const src = v !== null && typeof v === "object" ? v : {};
+      const variant = node.variants.find((x) => x.tag === src[node.discriminant]) ?? node.variants[0];
+      return __val(variant.node, { ...src, [node.discriminant]: variant.tag });
+    }
+    case "optional":
+      if (v === null || v === undefined || __isU(v)) return node.absent === "null" ? null : undefined;
+      return __val(node.inner, v);
+    default:
+      return __isU(v) ? undefined : v;
+  }
+}
+const __realSetImmediate = globalThis.setImmediate;
+let __now = Date.UTC(2026, 0, 1);
+Date.now = () => __now;
+let __seed = 0x9e3779b9 | 0;
+Math.random = () => {
+  __seed ^= __seed << 13;
+  __seed ^= __seed >>> 17;
+  __seed ^= __seed << 5;
+  return (__seed >>> 0) / 4294967296;
+};
+const __timers = [];
+let __timerSeq = 0;
+let __outcome;
+const __addTimer = (fn, ms, args, repeat) => {
+  const id = ++__timerSeq;
+  const delay = Math.max(0, Number(ms) | 0);
+  __timers.push({ id, at: __now + delay, fn, args, every: repeat ? Math.max(1, delay) : 0 });
+  return id;
+};
+const __clearTimer = (id) => {
+  const i = __timers.findIndex((t) => t.id === id);
+  if (i >= 0) __timers.splice(i, 1);
+};
+globalThis.setTimeout = (fn, ms, ...a) => __addTimer(fn, ms, a, false);
+globalThis.setInterval = (fn, ms, ...a) => __addTimer(fn, ms, a, true);
+globalThis.setImmediate = (fn, ...a) => __addTimer(fn, 0, a, false);
+globalThis.clearTimeout = __clearTimer;
+globalThis.clearInterval = __clearTimer;
+globalThis.clearImmediate = __clearTimer;
+const __describe = (e) => (e instanceof Error ? { name: e.name, message: e.message, stack: String(e.stack || "") } : { name: typeof e, message: String(e) });
+function __runTimer() {
+  if (!__timers.length) return false;
+  let next = 0;
+  for (let i = 1; i < __timers.length; i++) {
+    if (__timers[i].at < __timers[next].at || (__timers[i].at === __timers[next].at && __timers[i].id < __timers[next].id)) next = i;
+  }
+  const t = __timers.splice(next, 1)[0];
+  if (t.at > __now) __now = t.at;
+  if (t.every) __timers.push({ ...t, at: __now + t.every });
+  try {
+    if (typeof t.fn === "function") t.fn(...t.args);
+  } catch (e) {
+    if (!__outcome || __outcome.status !== "throw") __outcome = { status: "throw", error: __describe(e), uncaught: true };
+    __timers.length = 0;
+  }
+  return true;
+}
+`;
+
+function replayHarnessSource(absFile: string, exportName: string, schema: TargetSchema): string {
+  const params = schema.params.map((p) => p.node);
+  const mocks = Object.fromEntries((schema.mocks ?? []).map((m) => [m.exportName, { node: m.returns, async: m.async }]));
+  return [
+    `import * as m from ${JSON.stringify(absFile)};`,
+    REPLAY_RUNTIME,
+    `const __params = ${JSON.stringify(params)};`,
+    `const __mocks = ${JSON.stringify(mocks)};`,
+    `let __input = { args: [], mocks: {} };`,
+    `const __calls = {};`,
+    `globalThis.__ccNote = () => {};`,
+    `globalThis.__ccMock = (name) => {
+  const k = __calls[name] = (__calls[name] ?? 0) + 1;
+  const mk = __mocks[name];
+  const v = __val(mk.node, ((__input.mocks ?? {})[name] ?? [])[k - 1]);
+  return mk.async ? Promise.resolve(v) : v;
+};`,
+    `export async function replay(input) {
+  __input = input;
+  const f = m[${JSON.stringify(exportName)}];
+  let settled = false;
+  Promise.resolve()
+    .then(() => f(...__params.map((node, i) => __val(node, input.args[i]))))
+    .then(
+      (v) => { settled = true; if (!__outcome) __outcome = { status: "return", value: v === undefined ? { $undefined: true } : v }; },
+      (e) => { settled = true; if (!__outcome) __outcome = { status: "throw", error: __describe(e) }; },
+    );
+  for (;;) {
+    await new Promise((r) => __realSetImmediate(r));
+    if (__outcome && (settled || __outcome.uncaught)) break;
+    if (!__runTimer()) {
+      await new Promise((r) => __realSetImmediate(r));
+      if (__outcome) break;
+      if (!__runTimer()) break;
+    }
+  }
+  return __outcome ?? { status: "hang" };
+}`,
+  ].join("\n");
+}
+
+/** Bundles the target for a replay of inputs on Node (V8). */
+export async function bundleReplay(schema: TargetSchema, opts: { outDir?: string } = {}): Promise<string> {
+  const absFile = path.resolve(schema.file);
+  const outDir = path.resolve(opts.outDir ?? path.join(process.cwd(), ".concolic", "build"));
+  await mkdir(outDir, { recursive: true });
+  const harness = replayHarnessSource(absFile, schema.exportName, schema);
+  const key = createHash("sha256").update(absFile + "#" + schema.exportName + "#replay#" + harness).digest("hex").slice(0, 12);
+  const out = path.join(outDir, `${path.basename(absFile).replace(/\.[^.]+$/, "")}.${key}.replay.mjs`);
+  const result = await build({
+    plugins: [nodeBuiltinsPlugin("replay"), mockPlugin(userMocks(schema))],
+    inject: [path.join(SHIMS_DIR, "replay-globals.mjs")],
+    stdin: { contents: harness, resolveDir: path.dirname(absFile), sourcefile: "<replay-harness>", loader: "js" },
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "node22",
+    outfile: out,
+    write: false,
+    logLevel: "silent",
+    // CommonJS shims and dependencies need require() in an ES module
+    banner: { js: 'import { createRequire as __ccCreateRequire } from "node:module"; const require = __ccCreateRequire(import.meta.url);' },
+  });
+  await writeOutputs(result.outputFiles);
+  return out;
 }
 
 /**

@@ -14,7 +14,10 @@ import { originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
+  BUILTIN_MOCKS,
+  bundleReplay,
   bundleTarget,
   defaultArgs,
   extractMockSchema,
@@ -28,6 +31,7 @@ import {
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
 import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
 import { prettyBranch } from "./pretty.ts";
+import { replayOnNode, type ReplayOutcome } from "./replay.ts";
 import { Solver, type ModelValue } from "./solver.ts";
 import { SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
@@ -65,6 +69,27 @@ export interface SessionOptions {
   maxStates?: number;
   /** fraction of resumed runs re-run from the start and compared (0..1) */
   verifyResumes?: number;
+  /** replay each new finding on Node (V8) and record whether it reproduces */
+  replayOnV8?: boolean;
+  replayTimeoutMs?: number;
+}
+
+/**
+ * Result of replaying a finding's input on Node (V8):
+ *   confirmed        same failure
+ *   message-differs  same error type, different message (e.g. shim formatting)
+ *   divergent        V8 does not fail this way: an engine or shim artifact
+ *   error            the replay itself failed
+ */
+export type V8Verdict = "confirmed" | "message-differs" | "divergent" | "error";
+
+export interface V8Check {
+  verdict: V8Verdict;
+  status: RunStatus | "error";
+  name?: string;
+  message?: string;
+  detail?: string;
+  ms: number;
 }
 
 export interface ResumeStats {
@@ -114,7 +139,13 @@ interface TreeNode {
   depth: number;
   /** suspended state taken just before this node's branch */
   state?: StateRef;
+  /** frontier item per side, and how often a diverged side was retried */
+  items?: [FrontierItem | undefined, FrontierItem | undefined];
+  retries?: [number, number];
 }
+
+/** a diverged side is retried from later runs reaching it this many times */
+const MAX_SIDE_RETRIES = 2;
 
 export interface FrontierItem {
   id: number;
@@ -145,6 +176,8 @@ export interface RunRecord {
   forItem?: number;
   /** state it was resumed from */
   resumedFrom?: number;
+  /** facts from the shims (env: keys read, in order) */
+  notes?: Record<string, unknown[]>;
   ms: number;
   /** SMT translators by number encoding, created on demand */
   translators: Map<NumberSort, SmtTranslator>;
@@ -168,6 +201,10 @@ export interface Finding {
   count: number;
   triage: TriageStatus;
   note?: string;
+  /** replay on Node (V8) */
+  v8?: V8Check;
+  /** process.env keys the run read, in the order of env()#k */
+  envKeys?: string[];
 }
 
 export interface SiteInfo {
@@ -212,8 +249,11 @@ export interface ExploreReport {
   runMs: number;
   resume?: ResumeStats;
   stopped: "exhausted" | "maxRuns" | "time";
-  /** findings first hit during this call, minus ones triaged expected/ignored */
+  /** findings first hit during this call, minus ones triaged expected/ignored
+      and ones V8 replay showed to be engine artifacts */
   newFindings: Finding[];
+  /** new findings that did not reproduce on V8 */
+  engineDivergent: Finding[];
   coverage: { sites: number; sidesCovered: number; sidesTotal: number };
   frontier: Record<SideStatus, number>;
   focus?: FocusReport;
@@ -266,7 +306,11 @@ interface LedgerEntry {
   message?: string;
   location?: SourceLoc;
   input: RunInput;
+  v8?: V8Check;
+  envKeys?: string[];
 }
+
+const SHIMS_DIR = fileURLToPath(new URL("../../frontend/shims/", import.meta.url));
 
 /** fresh runs auto mode measures before it starts resuming */
 const AUTO_FRESH_SAMPLES = 3;
@@ -321,6 +365,7 @@ export class Session {
   runMs = 0;
 
   #root: TreeNode = { children: [undefined, undefined], status: [undefined, undefined], depth: 0 };
+  #replayBundle: Promise<string> | undefined;
   #states: StateRef[] = [];
   #clock = 0;
   #pool: ZygotePool;
@@ -358,11 +403,15 @@ export class Session {
       checkpointsPerRun: o.checkpointsPerRun ?? 4,
       maxStates: o.maxStates ?? 64,
       verifyResumes: o.verifyResumes ?? 0,
+      replayOnV8: o.replayOnV8 ?? true,
+      replayTimeoutMs: o.replayTimeoutMs ?? Math.max(5000, (o.runTimeoutMs ?? 2000) * 2),
     };
     const schema = extractSchema(
       { file: opts.file, exportName: opts.exportName },
       { tsconfig: opts.tsconfig, maxArrayLength: opts.maxArrayLength },
     );
+    // the Node shims' symbolic sources (fs reads, process.env)
+    schema.mocks = [...BUILTIN_MOCKS];
     const { pool, map, mapDir } = await Session.#start(schema, opts);
     const s = new Session(schema, opts, pool, new Solver({ timeoutMs: opts.solverTimeoutMs }), map, mapDir);
     s.#loadLedger();
@@ -402,14 +451,17 @@ export class Session {
       { tsconfig: this.opts.tsconfig, maxArrayLength: this.opts.maxArrayLength },
     );
     const current = this.schema.mocks ?? [];
-    if (current.some((m) => m.exportName === exportName && m.module !== ms.module)) {
+    if (current.some((m) => m.exportName === exportName && (m.module !== ms.module || m.builtin))) {
       throw new Error(`a different function named ${exportName} is already mocked`);
     }
     await this.#rebuild({ ...this.schema, mocks: [...current.filter((m) => m.exportName !== exportName), ms] });
   }
 
   async unmock(exportName: string): Promise<void> {
-    await this.#rebuild({ ...this.schema, mocks: (this.schema.mocks ?? []).filter((m) => m.exportName !== exportName) });
+    await this.#rebuild({
+      ...this.schema,
+      mocks: (this.schema.mocks ?? []).filter((m) => m.builtin || m.exportName !== exportName),
+    });
   }
 
   async #rebuild(schema: TargetSchema): Promise<void> {
@@ -424,6 +476,7 @@ export class Session {
     this.#mapDir = mapDir;
     this.#siteKeys.clear();
     this.schema = schema;
+    this.#replayBundle = undefined;
     // items that failed under the old bundle may be reachable now
     for (const it of this.items) if (it.status === "diverged" || it.status === "unsupported") it.status = "open";
     // paths cut short by a throw may continue past the (un)mocked call now
@@ -496,6 +549,7 @@ export class Session {
       decisions: (sym?.trace ?? []).map(([line, col, pc, , taken]) => [this.#siteKey(line, col, pc), taken === 1]),
       forItem: forItem?.id,
       resumedFrom: r.resumed,
+      notes: r.notes,
       ms: r.ms,
       sym,
       translators: new Map(),
@@ -508,9 +562,10 @@ export class Session {
         if (ev.line > 0) this.#noteEvent(ev.kind, ev.detail, ev.line, ev.col, ev.count);
       }
     }
+    // judge the item first: a diverged side may be retried from this very run
+    if (forItem) forItem.status = this.#reached(rec, forItem) ? "seen" : "diverged";
     this.#addToTree(rec);
     this.#keepStates(rec, r);
-    if (forItem) forItem.status = this.#reached(rec, forItem) ? "seen" : "diverged";
     this.#noteFinding(rec);
     return rec;
   }
@@ -657,9 +712,19 @@ export class Session {
       const d = taken ? 1 : 0;
       const o = 1 - d;
       node.status[d] = "seen";
-      if (node.status[o] === undefined && depth < this.opts.maxDepth) {
+      // A side whose item diverged is retried from a later run: that run may
+      // carry a better constraint for the branch (e.g. a real comparison
+      // where the first run only saw an absent value).
+      const prev = node.items?.[o];
+      node.retries ??= [0, 0];
+      const retry = prev?.status === "diverged" && prev.fromRun !== rec.id && node.retries[o] < MAX_SIDE_RETRIES;
+      if ((node.status[o] === undefined || retry) && depth < this.opts.maxDepth) {
+        if (retry) node.retries[o]++;
         node.status[o] = "open";
-        this.items.push({ id: this.items.length, site, dir: !taken, depth, status: "open", fromRun: rec.id, node });
+        const item: FrontierItem = { id: this.items.length, site, dir: !taken, depth, status: "open", fromRun: rec.id, node };
+        this.items.push(item);
+        node.items ??= [undefined, undefined];
+        node.items[o] = item;
       }
       node.children[d] ??= { children: [undefined, undefined], status: [undefined, undefined], parent: node, depth: depth + 1 };
       node = node.children[d]!;
@@ -683,7 +748,10 @@ export class Session {
     const loc = this.#errorLocation(rec.error?.stack);
     const msg = rec.error?.message?.replace(/-?\d+(\.\d+)?/g, "N");
     const where = loc ? `${path.relative(process.cwd(), loc.file)}:${loc.line}:${loc.column}` : "";
-    const key = `${rec.status}|${rec.error?.name ?? ""}|${msg ?? ""}|${where}`;
+    // same error type thrown at the same place is one finding, whatever the
+    // message says (messages often embed input values); without a location
+    // the normalized message tells findings apart
+    const key = where ? `${rec.status}|${rec.error?.name ?? ""}|${where}` : `${rec.status}|${rec.error?.name ?? ""}|${msg ?? ""}`;
     const f = this.findingsByKey.get(key);
     if (f) {
       f.count++;
@@ -692,6 +760,7 @@ export class Session {
         f.firstRun = rec.id;
         f.input = rec.input;
         f.args = rec.args;
+        f.envKeys = envKeysOf(rec);
       }
       return;
     }
@@ -707,6 +776,7 @@ export class Session {
       firstRun: rec.id,
       count: 1,
       triage: "new",
+      envKeys: envKeysOf(rec),
     });
     void this.#saveLedger();
   }
@@ -971,8 +1041,15 @@ export class Session {
     return all;
   }
 
+  /** branches in dependencies and shims rank below the target's own code */
+  #isLibrarySite(site: string): boolean {
+    const file = this.sites.get(site)?.source?.file ?? "";
+    return file.includes("/node_modules/") || file.startsWith(SHIMS_DIR);
+  }
+
   #pick(strategy: Strategy): FrontierItem | undefined {
     const uncovered = (it: FrontierItem) => !this.sites.get(it.site)?.covered[it.dir ? 1 : 0];
+    const lib = (it: FrontierItem) => (this.#isLibrarySite(it.site) ? 1 : 0);
     let score: (it: FrontierItem) => number[];
     if (strategy === "dfs") score = (it) => [-it.depth, -it.id];
     else if (strategy === "bfs") score = (it) => [it.depth, it.id];
@@ -987,9 +1064,9 @@ export class Session {
         if (src && src.file === f.file) {
           dist = src.line >= f.startLine && src.line <= f.endLine ? 0 : Math.min(...targets.map((t) => Math.abs(t - src.line)));
         }
-        return [dist, uncovered(it) ? 0 : 1, it.depth];
+        return [dist, lib(it), uncovered(it) ? 0 : 1, it.depth];
       };
-    } else score = (it) => [uncovered(it) ? 0 : 1, it.depth];
+    } else score = (it) => [lib(it), uncovered(it) ? 0 : 1, it.depth];
 
     let best: FrontierItem | undefined;
     let bestScore: number[] = [];
@@ -1032,6 +1109,10 @@ export class Session {
       if (plan) await this.runInput(plan.input, item, plan.resume);
     }
 
+    const fresh = [...this.findingsByKey.values()].filter(
+      (f) => f.firstRun >= runs0 && !known.has(f.key) && f.triage !== "expected" && f.triage !== "ignored",
+    );
+    if (this.opts.replayOnV8) for (const f of fresh) if (!f.v8) await this.replayFinding(f.id);
     return {
       runs: this.runs.length - runs0,
       totalRuns: this.runs.length,
@@ -1040,9 +1121,8 @@ export class Session {
       runMs: this.runMs - runMs0,
       ...(this.opts.resume !== false ? { resume: { ...this.resumeStats } } : {}),
       stopped,
-      newFindings: [...this.findingsByKey.values()].filter(
-        (f) => f.firstRun >= runs0 && !known.has(f.key) && f.triage !== "expected" && f.triage !== "ignored",
-      ),
+      newFindings: fresh.filter((f) => f.v8?.verdict !== "divergent"),
+      engineDivergent: fresh.filter((f) => f.v8?.verdict === "divergent"),
       coverage: this.coverageSummary(),
       frontier: this.frontierSummary(),
       focus: this.focusReport(),
@@ -1056,6 +1136,25 @@ export class Session {
     if (item.status !== "open") return { item };
     const plan = await this.#plan(item);
     return { item, run: plan ? await this.runInput(plan.input, item, plan.resume) : undefined };
+  }
+
+  // ---- V8 replay -------------------------------------------------------------
+
+  /** Replays a finding's input on Node (V8) and records the verdict. */
+  async replayFinding(id: number): Promise<V8Check> {
+    const f = this.findings().find((x) => x.id === id);
+    if (!f) throw new Error(`no finding ${id}`);
+    this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir });
+    let o: ReplayOutcome;
+    try {
+      o = await replayOnNode(await this.#replayBundle, f.input, this.opts.replayTimeoutMs);
+    } catch (e) {
+      this.#replayBundle = undefined;
+      o = { status: "error", detail: (e as Error).message, ms: 0 };
+    }
+    f.v8 = { verdict: verdictFor(f, o), status: o.status, name: o.error?.name, message: o.error?.message, detail: o.detail, ms: o.ms };
+    await this.#saveLedger();
+    return f.v8;
   }
 
   // ---- findings ledger -------------------------------------------------------
@@ -1098,6 +1197,8 @@ export class Session {
           count: 0,
           triage: e.triage,
           note: e.note,
+          v8: e.v8,
+          envKeys: e.envKeys,
         });
       }
     } catch {
@@ -1115,6 +1216,8 @@ export class Session {
       message: f.message,
       location: f.location,
       input: f.input,
+      v8: f.v8,
+      envKeys: f.envKeys,
     }));
     await mkdir(this.opts.ledgerDir, { recursive: true });
     const target = { file: this.opts.file, exportName: this.opts.exportName };
@@ -1192,7 +1295,7 @@ export class Session {
         status: it.status,
         location: loc,
         snippet: loc ? sourceLine(loc.file, loc.line) : "",
-        want: base.sym && node !== undefined ? prettyBranch(base.sym, node, it.dir, this.schema) : "?",
+        want: base.sym && node !== undefined ? prettyBranch(base.sym, node, it.dir, this.schema, envKeysOf(base)) : "?",
         depth: it.depth,
         fromRun: it.fromRun,
       });
@@ -1210,7 +1313,7 @@ export class Session {
       return {
         location: loc,
         snippet: loc ? sourceLine(loc.file, loc.line) : "",
-        condition: prettyBranch(r.sym!, r.sym!.trace[i]![3], taken, this.schema),
+        condition: prettyBranch(r.sym!, r.sym!.trace[i]![3], taken, this.schema, envKeysOf(r)),
       };
     });
     return { run: r.id, input: r.input, status: r.status, value: r.value, error: r.error, steps };
@@ -1242,7 +1345,25 @@ export class Session {
       `// Replays the input that triggered it; fails until the bug is fixed.`,
       `import { it, vi } from "vitest";`,
     ];
+    const run = f.firstRun >= 0 ? this.runs[f.firstRun] : undefined;
+    const used = (prefix: string) => !!run?.sym?.vars.some((v) => v.name.startsWith(prefix));
+    const shim = (name: string) => rel(fileURLToPath(new URL(`../../frontend/shims/${name}`, import.meta.url)));
+    if (used("mock.fs_read#") || used("mock.fs_exists#")) {
+      // the engine's fs shim, fed with the recorded reads
+      const data = { fs_read: f.input.mocks.fs_read ?? [], fs_exists: f.input.mocks.fs_exists ?? [] };
+      lines.push(
+        `vi.hoisted(() => {`,
+        `  const inputs: Record<string, unknown[]> = ${jsLiteral(data)};`,
+        `  const calls: Record<string, number> = {};`,
+        `  (globalThis as any).__ccMock = (name: string) => inputs[name]?.[(calls[name] = (calls[name] ?? 0) + 1) - 1];`,
+        `});`,
+      );
+      for (const [spec, file] of [["node:fs", "fs.cjs"], ["fs", "fs.cjs"], ["node:fs/promises", "fs-promises.cjs"], ["fs/promises", "fs-promises.cjs"]]) {
+        lines.push(`vi.mock(${JSON.stringify(spec)}, async () => { const m = (await import(${JSON.stringify(shim(file!))})).default; return { ...m, default: m }; });`);
+      }
+    }
     for (const m of this.schema.mocks ?? []) {
+      if (m.builtin) continue;
       const calls = f.input.mocks[m.exportName] ?? [];
       const chain = calls.map((v) => `.${m.async ? "mockResolvedValueOnce" : "mockReturnValueOnce"}(${jsLiteral(v)})`).join("");
       lines.push(
@@ -1253,10 +1374,15 @@ export class Session {
       );
     }
     const title = `${f.name ?? f.kind}: ${f.message ?? ""}`.trim();
+    const env = (f.envKeys ?? []).map((key, k) => {
+      const v = f.input.mocks.env?.[k];
+      return typeof v === "string" ? `  process.env[${JSON.stringify(key)}] = ${JSON.stringify(v)};` : `  delete process.env[${JSON.stringify(key)}];`;
+    });
     lines.push(
       `import { ${this.opts.exportName} } from ${JSON.stringify(rel(this.opts.file))};`,
       ``,
       `it(${JSON.stringify(`finding #${f.id} ${title}`)}, async () => {`,
+      ...env,
       `  await ${this.opts.exportName}(${f.input.args.map(jsLiteral).join(", ")});`,
       `}${f.kind === "timeout" ? `, ${this.opts.runTimeoutMs * 5}` : ""});`,
       ``,
@@ -1308,4 +1434,17 @@ function literalFor(kind: number, concrete: unknown, sort: NumberSort): string {
   if (kind === SymKind.STR) return strLit(String(concrete));
   const n = Number(concrete);
   return sort === "BV" ? numBV(n) : numInt(n, sort);
+}
+
+function envKeysOf(r: { notes?: Record<string, unknown[]> }): string[] | undefined {
+  const keys = r.notes?.env;
+  return keys?.every((k) => typeof k === "string") ? (keys as string[]) : undefined;
+}
+
+function verdictFor(f: Finding, o: ReplayOutcome): V8Verdict {
+  if (o.status === "error") return "error";
+  if (o.status !== f.kind) return "divergent";
+  if (f.kind !== "throw") return "confirmed";
+  if (o.error?.name !== f.name) return "divergent";
+  return o.error?.message === f.message ? "confirmed" : "message-differs";
 }
