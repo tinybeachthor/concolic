@@ -328,6 +328,18 @@ variants). That is checked in the same solver call as the plain query, one
 layer deeper; otherwise the input runs from the start. Checkpoints are
 refused inside native callbacks (e.g. `Array.prototype.map`).
 
+Native code can lose a shadow on values it was never handed directly, so
+those are pinned too: what a native reads from inside arrays, objects, Maps,
+Sets and iterators (`join`, `JSON.stringify`, `includes`, sorting without a
+comparator), what callbacks, getters and conversions return to it (`filter`,
+a comparator, a `replace` function), stored values it hands back (`pop`,
+`reduce`, `call`), and what an object converts to under `+` or `==`. Natives
+that only move values or look at structure (`push`, `map`, `slice`,
+`Object.keys`, `Object.assign`) pin nothing for the arrays and objects they
+are given; they are listed in `sym_native_moves` (`quickjs.c`). A native
+missing from that list only costs resumes, one wrongly in it makes them
+unsound.
+
 `resume: "auto"` (default) samples fresh and resumed run times and stops
 resuming when it is not faster. `verifyResumes` re-runs a fraction of resumed
 inputs from the start and compares the traces (tests use 1.0).

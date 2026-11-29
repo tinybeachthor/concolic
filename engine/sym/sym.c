@@ -279,6 +279,27 @@ void sym_pin(uint32_t node)
     n_pins++;
 }
 
+bool sym_pin_first(uint32_t node)
+{
+    static uint8_t *seen; /* one byte per node id */
+    static uint32_t cap;
+    if (node >= cap) {
+        uint32_t nc = cap ? cap : 1024;
+        while (nc <= node)
+            nc *= 2;
+        uint8_t *ns = realloc(seen, nc);
+        if (!ns)
+            return true;
+        memset(ns + cap, 0, nc - cap);
+        seen = ns;
+        cap = nc;
+    }
+    if (seen[node])
+        return false;
+    seen[node] = 1;
+    return true;
+}
+
 uint32_t sym_trace_len(void) { return n_trace; }
 uint32_t sym_node_count(void) { return n_nodes; }
 

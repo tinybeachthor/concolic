@@ -112,6 +112,9 @@ void sym_event(const char *kind, const char *detail, int line, int col);
    value stayed the same afterwards). A resumed run is only sound for
    inputs that satisfy every pin recorded before its checkpoint. */
 void sym_pin(uint32_t bool_node);
+/* true the first time `node` is asked about. One pin per node is enough:
+   its value does not change within a run, and the first pin is the earliest. */
+bool sym_pin_first(uint32_t node);
 
 /* ---- accessors for the resume evaluator ---- */
 uint32_t sym_trace_len(void);
