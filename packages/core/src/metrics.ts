@@ -50,7 +50,7 @@ export const metrics = {
   unmodeled: counter("concolic_unmodeled_events_total", "Symbolic data lost to unmodeled operations.", ["target", "kind"]),
   optimistic: counter(
     "concolic_optimistic_queries_total",
-    "Queries for a flipped branch alone, after the full query failed (result: sat, unsat, scope, unknown, error).",
+    "Queries for a flipped branch alone, after the full query was unsat or gave up (result: sat, unsat, scope, unknown, error).",
     ["target", "result"],
   ),
   loopFree: counter(

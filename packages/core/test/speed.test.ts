@@ -132,6 +132,35 @@ describe("bit-vector encoding", () => {
   }
 });
 
+describe("optimistic solving", () => {
+  it.each([true, false])("reaches a side the item's path rules out (optimistic: %s)", async (optimistic) => {
+    const file = nodePath.join(tmp(), "pick.ts");
+    writeFileSync(
+      file,
+      `function code(n: number): string {
+  if (n === 7) return "seven";
+  return "other";
+}
+export function pick(x: number): string {
+  if (x > 100) return code(x);
+  return "low " + code(x);
+}
+`,
+    );
+    const s = await Session.create({ file, exportName: "pick", ledgerDir: tmp(), replayOnV8: false, resume: false, optimistic });
+    try {
+      await s.runInput([200]);
+      // past x > 100, x === 7 cannot hold; on the other path it can
+      const wanted = s.frontier().find((f) => f.want === "x === 7")!;
+      const { item, run } = await s.exploreItem(wanted.id);
+      expect(item.status).toBe("infeasible");
+      expect(run?.value).toBe(optimistic ? "low seven" : undefined);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
 describe("slicing", () => {
   for (const [file, exp] of TARGETS) {
     it(`finds the same on ${exp}`, async () => {

@@ -2,13 +2,13 @@
 // how the portfolios are put together. A solver that is not installed is skipped.
 import { spawnSync } from "node:child_process";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { checkBv, createBvSolver, createSolver, Solver, SolverPortfolio, SolverUnsupported, type SmtSolver, type SolverKind } from "../src/index.ts";
+import { checkBv, createBvSolver, createSolver, Solver, SolverPortfolio, SolverUnsupported, type SmtKind, type SmtSolver } from "../src/index.ts";
 
 const has = (bin: string) => spawnSync(bin, ["--version"], { stdio: "ignore" }).status === 0;
 const installed = { z3: true, cvc5: has("cvc5"), yices: has("yices-smt2"), stp: has("stp") };
 
 const open: SmtSolver[] = [];
-const solver = (kind: SolverKind, timeoutMs = 5000) => {
+const solver = (kind: SmtKind, timeoutMs = 5000) => {
   const s = new Solver({ kind, timeoutMs, unsatCores: true });
   open.push(s);
   return s;
