@@ -143,9 +143,11 @@ function refinement(r: TargetResult): string {
 /** core lifting and the two retry budgets (absent in older results) */
 function retries(r: TargetResult): string {
   const l = r.solver.lifts;
-  if (!l || (!l.n && !r.solver.deferred)) return "";
+  const p = r.solver.proofs;
+  if (!l || (!l.n && !p?.n && !r.solver.deferred)) return "";
   return [
     " ".repeat(4) + `lifts ${l.proven}/${l.n} proven in ${fmtMs(Math.round(l.ms))}, ${r.solver.cacheHits.lift} skipped`,
+    ...(p ? [`proofs ${p.proven}/${p.n} in ${fmtMs(Math.round(p.ms))}`] : []),
     `deferred ${r.solver.deferred}, again ${r.solver.deferredAgain}`,
   ].join("  ");
 }
