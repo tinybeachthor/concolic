@@ -940,8 +940,9 @@ class Encoder {
       return unsupported(`character ${e}`);
     }
     const [h, ...a] = e;
-    if (Array.isArray(h) && h[0] === "_" && h[1] === "Char") {
-      const n = Number(h[2]);
+    // (_ Char N): an indexed identifier, so the list itself starts with "_"
+    if (h === "_" && a[0] === "Char") {
+      const n = Number(a[1]);
       return n <= 0xffff ? charLit(n) : unsupported("character outside the BMP");
     }
     if (h === "ite") return ite(this.bool(a[0]!), this.char(a[1]!), this.char(a[2]!));
