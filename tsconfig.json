@@ -11,5 +11,6 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["packages/*/src", "packages/*/test", "scripts", "examples"]
+  "include": ["packages/*/src", "packages/*/test", "scripts", "examples"],
+  "exclude": ["examples/real/jsonc-parser"]
 }

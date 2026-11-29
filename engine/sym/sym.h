@@ -87,6 +87,17 @@ uint32_t sym_presence(uint32_t id);
 
 /* condition `e` evaluated to `taken` at bundle position line:col (pc in fn) */
 void sym_branch(int line, int col, uint32_t pc, uint32_t e, int taken);
+
+/* ---- shape: which way a run went where no input is in sight ------------- */
+/* The trace only has branches on symbolic data. A parser branches on token
+   kinds: concrete values, picked by earlier symbolic branches. The shape is a
+   fingerprint of those other branches, in order, so the controller can tell
+   inputs the program treats alike from ones that took it somewhere new. */
+/* set by the host while a run executes */
+extern bool sym_shape_on;
+/* mixes in one branch side, hashed to `key` */
+void sym_shape_add(uint32_t key);
+
 /* informational: symbolic data was lost or not modeled at line:col */
 void sym_event(const char *kind, const char *detail, int line, int col);
 
@@ -125,7 +136,7 @@ typedef struct SymHostHooks {
 void JS_SymSetHostHooks(const SymHostHooks *hooks);
 
 /* {"vars":[..],"nodes":[..],"strs":[..],"trace":[..],"events":[..],
-    "truncated":b} */
+    "shape":n,"truncated":b} */
 void sym_dump_json(FILE *f);
 
 /* Functions from the file `name` (the JS prelude) are not traced: branches

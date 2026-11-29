@@ -98,7 +98,10 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     lines.push(`const __mocks = ${JSON.stringify(mocks)};`);
     lines.push(`let __mockInput = {};`);
     lines.push(`const __mockCalls = {};`);
-    lines.push(`globalThis.__ccMock = (name) => {
+    // making inputs is not the target's doing: its branches stay out of the
+    // run's shape (and a resumed run takes other ones here than a fresh run)
+    lines.push(`const __quiet = (make) => { __cc.symShape(false); const v = make(); __cc.symShape(true); return v; };`);
+    lines.push(`globalThis.__ccMock = (name) => __quiet(() => {
   const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
   const m = __mocks[name];
   // a resumed run gets the new input here (see sym_resume in the engine)
@@ -106,11 +109,14 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
   if (__cc.resumeInput) __concrete = __cc.resumeInput.concrete ? new Set(__cc.resumeInput.concrete) : null;
   const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
   return m.async ? Promise.resolve(v) : v;
-};`);
+});`);
     lines.push(`__cc.entry = (input) => {
-  __mockInput = input.mocks ?? {};
-  __concrete = input.concrete ? new Set(input.concrete) : null;
-  return f(...__params.map((p, i) => __sym(p.node, p.varName, input.args[i])));
+  const args = __quiet(() => {
+    __mockInput = input.mocks ?? {};
+    __concrete = input.concrete ? new Set(input.concrete) : null;
+    return __params.map((p, i) => __sym(p.node, p.varName, input.args[i]));
+  });
+  return f(...args);
 };`);
   } else {
     lines.push(`__cc.entry = (input) => f(...input.args.map((v) => (v !== null && typeof v === "object" && v.$undefined === true ? undefined : v)));`);

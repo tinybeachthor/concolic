@@ -67,6 +67,8 @@ static uint32_t n_pins, cap_pins;
 static uint32_t *cps;   /* requested checkpoint depths, ascending */
 static uint32_t n_cps, cp_next;
 static bool truncated;
+bool sym_shape_on = false;
+static uint32_t shape = 0x811c9dc5u; /* FNV-1a over the keys */
 
 static uint32_t push_node(SymOp op, SymKind kind, uint32_t a, uint32_t b, double c)
 {
@@ -210,6 +212,11 @@ void sym_branch(int line, int col, uint32_t pc, uint32_t e, int taken)
     t->pc = pc;
     t->e = e;
     t->taken = taken ? 1 : 0;
+}
+
+void sym_shape_add(uint32_t key)
+{
+    shape = (shape ^ key) * 0x01000193u;
 }
 
 void sym_event(const char *kind, const char *detail, int line, int col)
@@ -405,5 +412,6 @@ void sym_dump_json(FILE *f)
         put_str(f, ev->detail);
         fprintf(f, ",\"line\":%d,\"col\":%d,\"count\":%u}", ev->line, ev->col, ev->count);
     }
-    fprintf(f, "],\"truncated\":%s}", truncated ? "true" : "false");
+    fprintf(f, "],\"shape\":%u,\"truncated\":%s}", shape,
+            truncated ? "true" : "false");
 }
