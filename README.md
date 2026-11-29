@@ -15,7 +15,9 @@ vitest export. Solved inputs can resume from suspended processes left at
 symbolic branches instead of re-running from the start. Node built-ins are
 shimmed, with file reads and `process.env` as symbolic inputs, and every
 finding is replayed on real Node (V8) to tell bugs from engine artifacts. Types with methods
-(`Map`, `Date`, class instances) and other unions stay concrete.
+(`Map`, `Date`, class instances) and other unions stay concrete. Exploration can start
+from the inputs of passing tests and from validation schemas (zod and similar); see
+"Starting from tests and validation schemas".
 
 ## Layout
 
@@ -26,7 +28,7 @@ finding is replayed on real Node (V8) to tell bugs from engine artifacts. Types 
 | `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
-| `packages/core` | ccrun client, SMT translation, Z3 driver, input paths/models, assumptions, `Session` |
+| `packages/core` | ccrun client, SMT translation, Z3 driver, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
 | `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, for CI |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles |
@@ -76,6 +78,91 @@ decisive answer wins; on string constraints each settles many queries the
 other times out on. Queries using Z3-only syntax (`seq.map` for case mapping,
 `seq.last_indexof`, `bv2int`) go to Z3 alone. `CONCOLIC_SOLVERS=z3` turns the
 race off; `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
+
+## Starting from tests and validation schemas
+
+Without help, a session starts from type defaults and must solve its way
+through every check in front of the code that matters. Two sources give it
+better starting inputs ("seeds"). A seed is an ordinary run: its path is in
+the execution tree, so exploration never solves for it again and spends its
+budget on the branch sides nothing has covered. The other sides of seed paths
+that added no coverage are solved for once nothing else is left.
+
+### Passing tests
+
+```ts
+const s = await Session.create({ file: "src/price.ts", exportName: "price" });
+const seeded = await s.seedFromTests();      // runs the project's tests
+await s.explore();
+await s.suggestions();                       // conditions tests suggest
+```
+
+`seedFromTests` (MCP: `seed_from_tests`; CI: `"tests": true`) runs the
+project's Vitest and `node:test` tests that import the target, with the
+target's module wrapped so that each call records its arguments and outcome.
+**It executes the project's test code.** Only calls of passing tests are kept
+(calls outside any test: only of files that pass entirely). It then:
+
+- gives opaque parameter parts (`any`, `unknown`, `object`, index signatures)
+  the shape of the arguments' types at the call sites and of the captured
+  values. Declared types are never narrowed. Arrays longer than 6 raise the
+  bound to up to 16.
+- runs the calls as seeds and, for the queries around them, widens the size
+  bounds to the seed's values (a path through a 40-character string cannot be
+  solved within 12 characters). Seeds' values are also tried as answers to later
+  queries.
+- marks a throw **expected** when a passing test file made the call that threw
+  (not code in between that may catch it) and the same error is thrown here.
+  This is derived again in each session and never written to the ledger as a
+  decision; your own triage wins. A finding is one error type at one source
+  location, so another bug reaching the same `throw` counts as expected too.
+- reports seeds that behave differently here, usually because the test mocks a
+  dependency (the report names the mocked modules; use `mock()`).
+
+`suggestions()` lists input conditions with the evidence for each: the branch
+before an asserted throw (negated, and dropped if a passing call breaks it),
+ranges common to the passing calls, fast-check generators and `fc.pre`, and
+the requirements of a schema a parameter's type is inferred from. **None of
+them applies until you pass it to `assume()`**: tests only show some valid
+inputs, and untested bugs live outside them.
+
+Options: `root`, `runner`, `timeoutMs`, `nodeArgs` (for `node:test`, e.g.
+`["--import", "tsx"]`), and `from` to seed a wrapper from the calls to another
+function, matched by argument position.
+
+### Validation schemas
+
+A schema states the shape and the conditions outright, so no tests are needed.
+Sessions find schemas that validate a parameter or one of its properties
+(`Schema.parse(raw)`, `safeParse`, `v.parse(Schema, raw)`, an ArkType call,
+TypeBox `Value.Check`, `ajv.compile(Schema)(raw)`) and parameter types
+inferred from one (`z.infer<typeof Schema>`, `v.InferOutput`, `Static`).
+Schemas are read through JSON Schema on Node (which imports their modules):
+Standard JSON Schema (zod 4 and others) and ArkType directly, zod 3, Valibot,
+TypeBox and Ajv through one adapter each (zod 3 and Valibot need
+`zod-to-json-schema` or `@valibot/to-json-schema` installed). For each:
+
+- `any` / `unknown` parameters take its shape (bounds and enums do not limit
+  the inputs: rejection stays reachable);
+- up to 8 inputs built to be accepted (every optional part present and absent,
+  each union alternative and enum value; patterns solved) run first, which is
+  what gets exploration past `parse` (one a custom `.refine` rejects takes the
+  rejection path, and exploration works on from there);
+- a validation error thrown by the target's own parse of a parameter is
+  expected, if the schema rejects that input on Node too.
+
+`validators: false` turns this off. zod runs without its generated-code fast
+path in the engine, whose branches would have no source position.
+
+### Limits
+
+Only arguments are captured, not what tests feed through `fs`, `process.env`
+or mocks. Calls from inside the target's own module are not seen, CommonJS
+targets are not captured, arguments that are not plain data (class instances,
+`Date`, functions) are skipped with the reason, and Jest and Mocha are not
+supported. `it.concurrent` tests run one at a time during capture. Schemas
+applied to `process.env`, file contents or mock return values are not used,
+and wrong-typed values for a schema's fields are not generated.
 
 ## Node built-ins
 
@@ -176,7 +263,8 @@ node packages/mcp/src/main.ts
 The repo's `.mcp.json` registers it as `concolic` for Claude Code. Tools:
 `open_target`, `explore`, `status`, `findings`, `triage`, `replay`,
 `frontier`, `explore_branch`, `run_input`, `assume`, `retract`, `mock`,
-`unmock`, `focus`, `coverage`, `explain`, `export_test`, `unmodeled`. File paths are relative to
+`unmock`, `focus`, `coverage`, `explain`, `export_test`, `seed_from_tests`,
+`suggestions`, `unmodeled`. File paths are relative to
 the server's working directory. Exported tests run with:
 
 ```bash
@@ -282,7 +370,8 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
 `concretize`, `bv`, `optimistic`, `refine`, `quickTimeoutMs: 0`) for
 comparison;
-`scripts/bench-explore.ts` measures time to coverage plateau and to findings
+`scripts/bench-explore.ts` (`--tests` seeds from `examples/targets.test.ts`)
+measures time to coverage plateau and to findings
 on the examples and jshttp/cookie, and `--compare` prints the difference to
 an earlier run. `scripts/bench-queries.ts` replays logged queries
 (`CONCOLIC_SMT_LOG`) through the string theory and the bit-vector encoding
@@ -296,7 +385,8 @@ a model); `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
 labeled by target (`file#export`): runs and run durations, solver queries by
 solver/outcome/tier and their durations, cache hits, watchdog restarts,
 portfolio wins, findings, V8 replay verdicts, resume results, unmodeled
-operations, query sizes before slicing, after it and after refinement, the
+operations, seeds (run, skipped, mismatched, answering queries) and test
+capture time, query sizes before slicing, after it and after refinement, the
 refinement loop (`concolic_refine_*`: queries by resolving stage, queries
 decided without a solver, time in the pass, atoms by class, "?" atoms and
 undecided checks by op, lazy rounds), explore durations, and
@@ -322,6 +412,11 @@ node packages/cli/src/main.ts ci --base origin/main --junit concolic.xml
   "workers": "auto"
 }
 ```
+
+With `"tests": true` (or `{ "runner": "vitest", "timeoutSeconds": 60,
+"nodeArgs": [] }`) the job runs the project's tests once and seeds every target
+from them first; their inputs are not stored in the corpus, and throws they
+assert do not fail the job. A test run that fails is logged and the job goes on.
 
 For each target the job replays its corpus (`.concolic/corpus/`: inputs that
 added coverage or findings, kept between runs), then explores within a share

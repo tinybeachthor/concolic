@@ -8,6 +8,7 @@
 import ts from "typescript";
 import type { TargetSchema } from "../../frontend/src/index.ts";
 import { nodeForVar } from "./inputs.ts";
+import { LRE_FLAG, regexTestTerm } from "./regex.ts";
 import { smtVarName, strLit, type NumberSort } from "./sym.ts";
 
 export type VarKind = "num" | "bool" | "str";
@@ -34,6 +35,10 @@ interface ATerm {
 }
 
 const TWO64 = "18446744073709551616";
+
+const FLAG_BITS: Record<string, number> = {
+  d: LRE_FLAG.INDICES, i: LRE_FLAG.IGNORECASE, m: LRE_FLAG.MULTILINE, s: LRE_FLAG.DOTALL, u: LRE_FLAG.UNICODE,
+};
 
 export function compileAssumption(expr: string, schema: TargetSchema): CompiledAssumption {
   const sf = ts.createSourceFile("assume.ts", `(${expr});`, ts.ScriptTarget.Latest, true);
@@ -142,6 +147,20 @@ export function compileAssumption(expr: string, schema: TargetSchema): CompiledA
       if (n.operator === ts.SyntaxKind.ExclamationToken) return { s: `(not ${bool(term(n.operand))})`, sort: "Bool" };
       if (n.operator === ts.SyntaxKind.MinusToken) return { s: `(- ${num(term(n.operand))})`, sort: "Num" };
       throw new AssumptionError(`unsupported operator in ${n.getText(sf)}`);
+    }
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "test" && n.arguments.length === 1) {
+      const re = n.expression.expression;
+      if (ts.isRegularExpressionLiteral(re)) {
+        const subject = term(n.arguments[0]!);
+        if (subject.sort !== "Str") throw new AssumptionError(`${n.getText(sf)}: strings only`);
+        const slash = re.text.lastIndexOf("/");
+        const flags = [...re.text.slice(slash + 1)].reduce((a, c) => a | (FLAG_BITS[c] ?? LRE_FLAG.GLOBAL), 0);
+        try {
+          return { s: regexTestTerm(subject.s, re.text.slice(1, slash), flags), sort: "Bool" };
+        } catch (e) {
+          throw new AssumptionError(`${re.text}: ${(e as Error).message}`);
+        }
+      }
     }
     if (ts.isCallExpression(n)) {
       const methods = ["startsWith", "endsWith", "includes"];

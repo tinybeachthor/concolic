@@ -11,6 +11,7 @@ import {
   type Finding,
   type RunInput,
   type RunRecord,
+  type SeedReport,
   type SessionOptions,
   type SourceLoc,
   type Strategy,
@@ -33,6 +34,14 @@ Steering tools:
 - frontier + explore_branch: list unexplored branch sides and try a specific one.
 - coverage: branch points in a file and which sides runs have reached.
 - explain: the conditions a run took; export_test: write a vitest repro.
+- seed_from_tests: run the project's passing tests and start from the inputs
+  they call the target with, so exploration goes on where they stop; throws the
+  tests assert are marked expected. Mismatches usually mean a test mocks a
+  dependency: mock it too.
+- suggestions: input conditions that tests and validation schemas suggest;
+  apply one with assume if it is a real precondition.
+Validation schemas (zod and similar) of the target's parameters are used
+automatically: they shape any/unknown parameters and give accepted inputs.
 Every new finding is replayed on Node (V8): "v8": "divergent" marks engine or
 shim artifacts (reported apart as engine_divergent), not bugs in the target.
 Node built-ins: path, buffer, events, util, assert, os, timers, url are shims;
@@ -67,6 +76,7 @@ function findingView(f: Finding, s: Session): Json {
     id: f.id,
     triage: f.triage,
     ...(f.note ? { note: f.note } : {}),
+    ...(f.expectedBy ? { expected_by: f.expectedBy } : {}),
     kind: f.kind,
     error: f.name ? `${f.name}: ${f.message ?? ""}` : f.message,
     at: loc(f.location),
@@ -92,6 +102,29 @@ function runView(r: RunRecord, s: Session): Json {
   };
 }
 
+function seedView(r: SeedReport, s: Session): Json {
+  const skipped = Object.entries(r.skipped).sort((a, b) => b[1] - a[1]);
+  const mocks = [...new Set(r.mismatches.flatMap((m) => m.mocks ?? []))];
+  return {
+    runs: r.runs,
+    branch_sides: { by_tests: r.sidesByTests, beyond_tests: r.sidesBeyondTests },
+    expected_findings: r.expected,
+    ...(skipped.length ? { skipped: Object.fromEntries(skipped.slice(0, 10)) } : {}),
+    ...(r.mismatches.length
+      ? {
+          mismatches: r.mismatches.slice(0, 5).map((m) => ({
+            from: m.source,
+            input: inputText(m.input, s),
+            there: m.expected.status === "return" ? "returned" : `threw ${m.expected.name}`,
+            here: m.got.status === "return" ? "returned" : `threw ${m.got.name}: ${m.got.message ?? ""}`,
+          })),
+          mismatch_count: r.mismatches.length,
+          ...(mocks.length ? { hint: `these tests mock ${mocks.join(", ")}: mock the ones the target needs, then seed again` } : {}),
+        }
+      : {}),
+  };
+}
+
 function reportView(rep: ExploreReport, s: Session): Json {
   return {
     runs: rep.runs,
@@ -104,6 +137,7 @@ function reportView(rep: ExploreReport, s: Session): Json {
       : {}),
     coverage: `${rep.coverage.sidesCovered}/${rep.coverage.sidesTotal} branch sides at ${rep.coverage.sites} symbolic branch sites`,
     frontier: rep.frontier,
+    ...(rep.seeds ? { seeds: seedView(rep.seeds, s) } : {}),
     ...(rep.focus
       ? { focus: { ...rep.focus, focus: { ...rep.focus.focus, file: rel(rep.focus.focus.file) } } }
       : {}),
@@ -187,6 +221,10 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
           .enum(["auto", "on", "off"])
           .optional()
           .describe("resume solved inputs from suspended states instead of re-running (default auto: on while it is faster)"),
+        validators: z
+          .boolean()
+          .optional()
+          .describe("use the validation schemas of the parameters (default true; loading them imports their modules on Node)"),
       },
     },
     handle(async (a) => {
@@ -201,12 +239,16 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         maxArrayLength: a.max_array_length,
         runTimeoutMs: a.run_timeout_ms,
         resume: a.resume === "on" ? true : a.resume === "off" ? false : "auto",
+        validators: a.validators,
       });
       const s = session;
+      const schemas = s.validatorSummary();
       return {
         target: `${rel(s.opts.file)}#${s.opts.exportName}`,
         params: s.schema.params.map((p) => ({ name: p.name, type: p.tsType, modeled_as: p.node })),
         known_findings: s.findings().map((f) => findingView(f, s)),
+        ...(schemas.length ? { validation_schemas: schemas } : {}),
+        ...(s.validatorErrors.length ? { validation_schema_errors: s.validatorErrors } : {}),
       };
     }),
   );
@@ -473,6 +515,59 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
       const { path: p, code } = await need().exportTest(a.finding_id, a.out_file && path.resolve(a.out_file));
       return { path: rel(p), code };
     }),
+  );
+
+  server.registerTool(
+    "seed_from_tests",
+    {
+      description:
+        "Run the project's Vitest and node:test tests that import the target (this executes the project's test code), and run the inputs passing tests called it with as seeds. Explore afterwards to go beyond them.",
+      inputSchema: {
+        root: z.string().optional().describe("project directory (default: the working directory, else the target's package)"),
+        runner: z.enum(["vitest", "node"]).optional().describe("only this runner"),
+        timeout_ms: z.number().int().positive().optional().describe("per runner, default 60000"),
+        node_args: z.array(z.string()).optional().describe("extra Node arguments for node:test, e.g. --import tsx"),
+        from_file: z.string().optional().describe("seed from calls to another function (by argument position): its file"),
+        from_export: z.string().optional(),
+      },
+    },
+    handle(async (a) => {
+      const s = need();
+      if (!a.from_file !== !a.from_export) throw new Error("give from_file and from_export together");
+      const r = await s.seedFromTests({
+        root: a.root && path.resolve(a.root),
+        runner: a.runner,
+        timeoutMs: a.timeout_ms,
+        nodeArgs: a.node_args,
+        from: a.from_file ? { file: path.resolve(a.from_file), exportName: a.from_export! } : undefined,
+      });
+      const cov = s.coverageSummary();
+      return {
+        capture: {
+          runners: r.capture.runners,
+          tests: r.capture.tests,
+          test_files: r.capture.testFiles.map(rel),
+          calls_of_passing_tests: r.capture.calls,
+          ms: Math.round(r.capture.ms),
+          ...(r.capture.errors.length ? { errors: r.capture.errors } : {}),
+        },
+        seeds_run: r.run,
+        seeds: seedView(r.seeds, s),
+        new_findings: r.newFindings.map((f) => findingView(f, s)),
+        ...(r.engineDivergent.length ? { engine_divergent: r.engineDivergent.map((f) => findingView(f, s)) } : {}),
+        coverage: `${cov.sidesCovered}/${cov.sidesTotal} branch sides at ${cov.sites} symbolic branch sites`,
+        params: s.schema.params.map((p) => ({ name: p.name, modeled_as: p.node })),
+      };
+    }),
+  );
+
+  server.registerTool(
+    "suggestions",
+    {
+      description:
+        "Input conditions suggested by asserted throws, the values passing tests use, fast-check generators and validation schemas. None applies until passed to assume.",
+    },
+    handle(async () => await need().suggestions()),
   );
 
   server.registerTool(

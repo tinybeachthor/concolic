@@ -612,7 +612,7 @@ export interface RefineOutcome {
   /** solver calls of the lazy stage */
   rounds: number;
   /** which kind of candidate the guess stage found */
-  candidate?: "witness" | "cached";
+  candidate?: "witness" | "cached" | "seed";
   precise: number;
   /** the root op of each "?" atom */
   unknownOps: number[];
@@ -632,6 +632,8 @@ export interface RefineOptions {
   rounds: number;
   /** recent solver models to try as candidates, newest last */
   models: readonly ReadonlyMap<string, ModelValue>[];
+  /** values of seed inputs, tried after the models */
+  seeds?: readonly ReadonlyMap<string, ModelValue>[];
 }
 
 type Precise = { atom: Atom; c: string; pin: boolean };
@@ -826,13 +828,18 @@ export async function refineSolve(
       out.candidate = "witness";
       return done("guess", merged({ fresh: first }));
     }
-    for (let i = opts.models.length - 1; i >= 0; i--) {
-      const m = opts.models[i]!;
-      if (!names.every((n) => m.has(n))) continue;
-      const found = attempt((name) => m.get(name));
-      if (found) {
-        out.candidate = "cached";
-        return done("guess", merged({ fresh: found }));
+    const sources = [
+      { candidate: "cached", models: [...opts.models].reverse() },
+      { candidate: "seed", models: opts.seeds ?? [] },
+    ] as const;
+    for (const { candidate, models } of sources) {
+      for (const m of models) {
+        if (!names.every((n) => m.has(n))) continue;
+        const found = attempt((name) => m.get(name));
+        if (found) {
+          out.candidate = candidate;
+          return done("guess", merged({ fresh: found }));
+        }
       }
     }
   }
@@ -941,7 +948,7 @@ export interface RefineStats {
   /** unsat proven on a subset of the query */
   lazyUnsat: number;
   /** which candidate source answered in the guess stage */
-  candidateHits: { witness: number; cached: number };
+  candidateHits: { witness: number; cached: number; seed: number };
   /** candidate checks the evaluator could not decide */
   evalInconclusive: number;
   /** precise atoms never sent to the solver */
@@ -965,7 +972,7 @@ export interface RefineStats {
 export function emptyRefineStats(): RefineStats {
   return {
     queries: 0, ms: 0, decided: { unsat: 0, sat: 0 }, byStage: { refine: 0, relate: 0, guess: 0, lazy: 0, repair: 0, fallback: 0 },
-    lazyRounds: [], lazyUnsat: 0, candidateHits: { witness: 0, cached: 0 }, evalInconclusive: 0, withheld: 0, roundsK: 0,
+    lazyRounds: [], lazyUnsat: 0, candidateHits: { witness: 0, cached: 0, seed: 0 }, evalInconclusive: 0, withheld: 0, roundsK: 0,
     solverMsAvoided: 0, staticVars: 0, witnessFailed: 0, atoms: { precise: 0, unknown: 0 }, atomsDropped: 0, unknownByOp: {},
   };
 }

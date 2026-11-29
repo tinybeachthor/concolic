@@ -3,7 +3,17 @@
 // the inputs that added coverage, and report findings.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { pushMetrics, refineSummary, Session, writeMetricsFile, type Finding, type V8Verdict } from "../../core/src/index.ts";
+import {
+  captureTests,
+  pushMetrics,
+  refineSummary,
+  Session,
+  writeMetricsFile,
+  type CaptureReport,
+  type Finding,
+  type TestRunner,
+  type V8Verdict,
+} from "../../core/src/index.ts";
 import { corpusFile, loadCorpus, minimizeCorpus, saveCorpus } from "./corpus.ts";
 import { changedLines, mergeRanges, type ChangedLines } from "./diff.ts";
 
@@ -18,6 +28,11 @@ export interface CiConfig {
   workers?: number | "auto";
   /** V8 verdicts that fail the job (default confirmed, message-differs) */
   failOn?: V8Verdict[];
+  /**
+   * run the project's tests once and seed every target with the calls passing
+   * tests make to it (default false)
+   */
+  tests?: boolean | { runner?: TestRunner; timeoutSeconds?: number; nodeArgs?: string[] };
 }
 
 export interface CiOptions {
@@ -49,6 +64,8 @@ export interface TargetReport {
   error?: string;
   /** how much solving the refinement pass spared (see core's refine.ts) */
   refinement?: string;
+  /** what seeds from tests and schemas contributed */
+  seeds?: string;
 }
 
 export interface CiReport {
@@ -87,9 +104,26 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
     log(`git diff failed (${(e as Error).message.split("\n")[0]}): exploring every target in full`);
   }
 
-  // open every target and replay its corpus first, so the budget can go to
-  // the targets that need exploring
+  // open every target, run its seeds and replay its corpus first, so the
+  // budget can go to the targets that need exploring
   const targets = o.config.targets.map((t) => parseTarget(t, o.root));
+  let capture: CaptureReport | undefined;
+  if (o.config.tests) {
+    const opts = o.config.tests === true ? {} : o.config.tests;
+    try {
+      capture = await captureTests({
+        root: o.root,
+        targets,
+        runner: opts.runner,
+        timeoutMs: opts.timeoutSeconds ? opts.timeoutSeconds * 1000 : undefined,
+        nodeArgs: opts.nodeArgs,
+      });
+      for (const e of capture.errors) log(`tests: ${e}`);
+      log(`tests: ${capture.tests.passed} passed, ${capture.tests.failed} failed, in ${(capture.ms / 1000).toFixed(1)} s`);
+    } catch (e) {
+      log(`tests: ${(e as Error).message}; going on without them`);
+    }
+  }
   const work: { s?: Session; report: TargetReport; ranges: { file: string; startLine: number; endLine: number }[]; corpus: string }[] = [];
   for (const t of targets) {
     const name = `${path.relative(o.root, t.file)}#${t.exportName}`;
@@ -115,6 +149,13 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
         cacheDir: path.join(dot, "cache"),
         workers: o.config.workers ?? "auto",
       });
+      if (capture) {
+        try {
+          await s.seedFromTests({ capture });
+        } catch (e) {
+          log(`${name}: seeding from tests: ${(e as Error).message}`);
+        }
+      }
       const inputs = loadCorpus(corpus);
       report.corpusIn = inputs.length;
       for (const inp of inputs) await s.runInput(inp);
@@ -122,7 +163,9 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
       for (const f of s.sources()) {
         for (const [a, b] of mergeRanges(changed?.get(f) ?? [])) ranges.push({ file: f, startLine: a, endLine: b });
       }
-      report.mode = !inputs.length || !changed ? "new" : ranges.length ? "changed" : "unchanged";
+      // with seeds, a corpus can be empty: they cover all it would
+      const known = inputs.length > 0 || (!!capture && existsSync(corpus));
+      report.mode = !known || !changed ? "new" : ranges.length ? "changed" : "unchanged";
       report.focus = ranges.map((r) => `${path.relative(o.root, r.file)}:${r.startLine}-${r.endLine}`);
       work.push({ s, report, ranges, corpus });
     } catch (e) {
@@ -165,6 +208,14 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
       w.report.corpusOut = kept.length;
       w.report.runs = s.runs.length;
       w.report.coverage = s.coverageSummary();
+      const seeds = s.seedReport();
+      if (seeds) {
+        const skipped = Object.values(seeds.skipped).reduce((a, b) => a + b, 0);
+        w.report.seeds =
+          `seeds: ${seeds.runs.test} from tests, ${seeds.runs.schema} from schemas (${skipped} skipped, ${seeds.mismatches.length} behaved differently); ` +
+          `tests reach ${seeds.sidesByTests} branch sides, ${seeds.sidesBeyondTests} more covered; ${seeds.expected} findings expected`;
+        log(`${w.report.target}: ${w.report.seeds}`);
+      }
       if (s.solverStats.refine.queries) {
         w.report.refinement = refineSummary(s.solverStats.refine);
         log(`${w.report.target}: ${w.report.refinement}`);
