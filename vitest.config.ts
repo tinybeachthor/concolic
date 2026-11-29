@@ -6,7 +6,8 @@ export default defineConfig({
     testTimeout: 60_000,
     // exported finding repros fail by design; run them with
     //   npx vitest run --root .concolic/tests
-    // .claude/worktrees: other sessions' checkouts (their own builds)
-    exclude: [...configDefaults.exclude, "**/.concolic/**", ".claude/**"],
+    // .claude/worktrees: other sessions' checkouts (their own builds);
+    // fixtures hold the test projects that capture tests run
+    exclude: [...configDefaults.exclude, "**/.concolic/**", ".claude/**", "**/fixtures/**"],
   },
 });

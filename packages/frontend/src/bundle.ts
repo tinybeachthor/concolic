@@ -38,6 +38,15 @@ const __altOf = (node, v) => node.alts.findIndex((a) =>
   a.kind === "boolean" ? typeof v === "boolean"
   : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
 const __dflt = (a) => a.kind === "boolean" ? false : a.example !== undefined ? a.example : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
+// a value outside the schema, passed through as it is
+const __raw = (v) => {
+  if (__isU(v)) return undefined;
+  if (Array.isArray(v)) return v.map(__raw);
+  if (v === null || typeof v !== "object") return v;
+  const o = {};
+  for (const k of Object.keys(v)) if (k !== "__proto__") o[k] = __raw(v[k]);
+  return o;
+};
 // inputs the controller runs concrete (not traced): variable names
 let __concrete = null;
 const __c = (name) => __concrete !== null && __concrete.has(name);
@@ -49,6 +58,14 @@ function __sym(node, path, v) {
     case "object": {
       const src = v !== null && typeof v === "object" ? v : {};
       const o = {};
+      if (node.open) {
+        for (const k of Object.keys(src)) {
+          if (k === "__proto__") continue;
+          const f = node.fields.find((x) => x.name === k);
+          o[k] = f ? __sym(f.node, path + "." + k, src[k]) : __raw(src[k]);
+        }
+        return o;
+      }
       for (const f of node.fields) o[f.name] = __sym(f.node, path + "." + f.name, src[f.name]);
       return o;
     }
@@ -76,7 +93,7 @@ function __sym(node, path, v) {
       }
       return __c(path + "$present") ? __sym(node.inner, path, v) : __cc.symPresent(path + "$present", __sym(node.inner, path, v));
     default:
-      return __isU(v) ? undefined : v;
+      return __raw(v);
   }
 }
 `;
@@ -137,6 +154,9 @@ export async function bundleTarget(target: Target, opts: BundleOptions = {}): Pr
     },
     bundle: true,
     format: "iife",
+    // zod would compile parsers with new Function, whose branches have no
+    // source position; its interpreting parser behaves the same
+    banner: { js: "globalThis.__zod_globalConfig ??= { jitless: true };" },
     platform: "neutral",
     mainFields: ["module", "main"],
     target: "es2023",
@@ -253,6 +273,15 @@ const __altOf = (node, v) => node.alts.findIndex((a) =>
   a.kind === "boolean" ? typeof v === "boolean"
   : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
 const __dflt = (a) => a.kind === "boolean" ? false : a.example !== undefined ? a.example : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
+// a value outside the schema, passed through as it is
+const __raw = (v) => {
+  if (__isU(v)) return undefined;
+  if (Array.isArray(v)) return v.map(__raw);
+  if (v === null || typeof v !== "object") return v;
+  const o = {};
+  for (const k of Object.keys(v)) if (k !== "__proto__") o[k] = __raw(v[k]);
+  return o;
+};
 function __val(node, v) {
   switch (node.kind) {
     case "number": return typeof v === "number" ? v : node.example ?? 0;
@@ -261,6 +290,14 @@ function __val(node, v) {
     case "object": {
       const src = v !== null && typeof v === "object" ? v : {};
       const o = {};
+      if (node.open) {
+        for (const k of Object.keys(src)) {
+          if (k === "__proto__") continue;
+          const f = node.fields.find((x) => x.name === k);
+          o[k] = f ? __val(f.node, src[k]) : __raw(src[k]);
+        }
+        return o;
+      }
       for (const f of node.fields) o[f.name] = __val(f.node, src[f.name]);
       return o;
     }
@@ -278,7 +315,7 @@ function __val(node, v) {
       if (v === null || v === undefined || __isU(v)) return node.absent === "null" ? null : undefined;
       return __val(node.inner, v);
     default:
-      return __isU(v) ? undefined : v;
+      return __raw(v);
   }
 }
 const __realSetImmediate = globalThis.setImmediate;
@@ -391,6 +428,54 @@ export async function bundleReplay(schema: TargetSchema, opts: { outDir?: string
     write: false,
     logLevel: "silent",
     // CommonJS shims and dependencies need require() in an ES module
+    banner: { js: 'import { createRequire as __ccCreateRequire } from "node:module"; const require = __ccCreateRequire(import.meta.url);' },
+  });
+  await writeOutputs(result.outputFiles);
+  return out;
+}
+
+// ---- validation schemas ---------------------------------------------------
+
+/**
+ * Bundles a Node module exporting `s<k>`: the value of refs[k].expr at the
+ * end of refs[k].module (an `{ __ccError }` object if evaluating it threw).
+ */
+export async function bundleSchemas(refs: { module: string; expr: string }[], opts: { outDir?: string } = {}): Promise<string> {
+  const outDir = path.resolve(opts.outDir ?? path.join(process.cwd(), ".concolic", "build"));
+  await mkdir(outDir, { recursive: true });
+  const entry = refs.map((r, k) => `export { __ccSchema${k} as s${k} } from ${JSON.stringify(r.module)};`).join("\n");
+  const key = createHash("sha256").update(JSON.stringify(refs.map((r) => [r.module, r.expr]))).digest("hex").slice(0, 12);
+  const out = path.join(outDir, `schemas.${key}.mjs`);
+  const modules = new Set(refs.map((r) => r.module));
+  const plugin: Plugin = {
+    name: "concolic-schemas",
+    setup(b) {
+      b.onLoad({ filter: /.*/, namespace: "file" }, async (args) => {
+        if (!modules.has(args.path)) return undefined;
+        const added = refs.flatMap((r, k) =>
+          r.module === args.path
+            ? [`export const __ccSchema${k} = (() => { try { return (${r.expr}); } catch (e) { return { __ccError: String(e) }; } })();`]
+            : [],
+        );
+        return {
+          contents: [await readFile(args.path, "utf8"), ...added].join("\n"),
+          loader: /\.[cm]?tsx?$/.test(args.path) ? (args.path.endsWith("x") ? "tsx" : "ts") : "js",
+          resolveDir: path.dirname(args.path),
+        };
+      });
+    },
+  };
+  const result = await build({
+    plugins: [plugin, nodeBuiltinsPlugin("replay")],
+    inject: [path.join(SHIMS_DIR, "replay-globals.mjs")],
+    stdin: { contents: entry, resolveDir: path.dirname(refs[0]!.module), sourcefile: "<schemas>", loader: "js" },
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "node22",
+    outfile: out,
+    write: false,
+    logLevel: "silent",
     banner: { js: 'import { createRequire as __ccCreateRequire } from "node:module"; const require = __ccCreateRequire(import.meta.url);' },
   });
   await writeOutputs(result.outputFiles);

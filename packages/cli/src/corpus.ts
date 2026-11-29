@@ -31,12 +31,14 @@ export function minimizeCorpus(s: Session): RunInput[] {
   const covered = new Set<string>();
   const out: RunInput[] = [];
   for (const r of s.runs) {
-    let adds = firsts.has(r.id);
+    // a seed's input lives in the tests or the schema: its coverage counts,
+    // but it is not stored
+    let adds = !r.seed && firsts.has(r.id);
     for (const [site, taken] of r.decisions) {
       const k = `${site}|${taken}`;
       if (!covered.has(k)) {
         covered.add(k);
-        adds = true;
+        adds ||= !r.seed;
       }
     }
     if (adds) out.push(r.input);

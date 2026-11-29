@@ -4,6 +4,7 @@
 import path from "node:path";
 import ts from "typescript";
 import type { Target } from "./bundle.ts";
+import { findValidators, type ValidatorRef } from "./validators.ts";
 
 export type Literal = string | number | boolean;
 
@@ -15,6 +16,13 @@ export interface FieldSchema {
 export interface ObjectSchema {
   kind: "object";
   fields: FieldSchema[];
+  /**
+   * accepts other keys (an index signature, or a shape inferred from values):
+   * the harness builds only the keys a value has
+   */
+  open?: boolean;
+  /** open objects: the declared type of the other keys' values */
+  index?: SchemaNode;
 }
 
 /** a predicate a declared type puts on a value, as TypeScript over `subject` */
@@ -49,7 +57,8 @@ export type SchemaNode =
   | { kind: "alts"; alts: PrimitiveSchema[] }
   /** T | undefined (absent: "undefined") or T | null (absent: "null") */
   | { kind: "optional"; inner: SchemaNode; absent: "undefined" | "null" }
-  | { kind: "unsupported"; tsType: string };
+  /** opaque: any, unknown or object, whose shape other sources may supply */
+  | { kind: "unsupported"; tsType: string; opaque?: boolean };
 
 export type PrimitiveSchema = Extract<SchemaNode, { kind: "number" | "boolean" | "string" }>;
 
@@ -112,6 +121,8 @@ export interface TargetSchema {
   line: number;
   /** mocked dependencies; call k of mock m is input variable mock.<exportName>#k */
   mocks?: MockSchema[];
+  /** validation schemas describing parameters (see validators.ts) */
+  validators?: ValidatorRef[];
 }
 
 export interface SchemaOptions {
@@ -129,7 +140,7 @@ export function isUndefinedMarker(v: unknown): boolean {
   return v !== null && typeof v === "object" && (v as { $undefined?: unknown }).$undefined === true;
 }
 
-function loadCompilerOptions(file: string, tsconfig?: string): ts.CompilerOptions {
+export function loadCompilerOptions(file: string, tsconfig?: string): ts.CompilerOptions {
   const configPath = tsconfig ?? ts.findConfigFile(path.dirname(file), ts.sys.fileExists);
   if (!configPath) return { strict: true, target: ts.ScriptTarget.ES2022, allowImportingTsExtensions: true, noEmit: true };
   const cfg = ts.readConfigFile(configPath, ts.sys.readFile);
@@ -172,7 +183,7 @@ function branded(t: ts.Type): Branded | undefined {
   return bases.length === 1 && markers.length === t.types.length - 1 ? { base: bases[0]!, markers } : undefined;
 }
 
-class SchemaBuilder {
+export class SchemaBuilder {
   readonly checker: ts.TypeChecker;
   readonly maxArrayLength: number;
   readonly maxDepth: number;
@@ -186,7 +197,8 @@ class SchemaBuilder {
   }
 
   unsupported(t: ts.Type): SchemaNode {
-    return { kind: "unsupported", tsType: this.checker.typeToString(t) };
+    const opaque = !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.NonPrimitive));
+    return { kind: "unsupported", tsType: this.checker.typeToString(t), ...(opaque ? { opaque } : {}) };
   }
 
   literalOf(t: ts.Type): Literal | undefined {
@@ -256,6 +268,8 @@ class SchemaBuilder {
       }
       fields.push({ name: prop.name, node });
     }
+    const index = this.checker.getIndexInfoOfType(t, ts.IndexKind.String);
+    if (index) return { kind: "object", fields, open: true, index: this.build(index.type, depth + 1) };
     return { kind: "object", fields };
   }
 
@@ -471,7 +485,8 @@ export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetS
     };
   });
   const line = decl.getSourceFile().getLineAndCharacterOfPosition(decl.getStart()).line + 1;
-  return { file, exportName: target.exportName, params, line };
+  const validators = sig.declaration && !ts.isJSDocSignature(sig.declaration) ? findValidators(checker, sig.declaration) : [];
+  return { file, exportName: target.exportName, params, line, ...(validators.length ? { validators } : {}) };
 }
 
 /** the schema without declared refinements: base types only */
@@ -482,7 +497,11 @@ export function stripRefinements(node: SchemaNode): SchemaNode {
     case "string":
       return { kind: "string", ...(node.literals ? { literals: node.literals } : {}) };
     case "object":
-      return { kind: "object", fields: node.fields.map((f) => ({ name: f.name, node: stripRefinements(f.node) })) };
+      return {
+        ...node,
+        fields: node.fields.map((f) => ({ name: f.name, node: stripRefinements(f.node) })),
+        ...(node.index ? { index: stripRefinements(node.index) } : {}),
+      };
     case "array":
       return { ...node, element: stripRefinements(node.element) };
     case "union":
@@ -506,7 +525,7 @@ export function defaultValue(node: SchemaNode): unknown {
     case "string":
       return node.example ?? node.literals?.[0] ?? "";
     case "object":
-      return Object.fromEntries(node.fields.map((f) => [f.name, defaultValue(f.node)]));
+      return node.open ? {} : Object.fromEntries(node.fields.map((f) => [f.name, defaultValue(f.node)]));
     case "array":
       return [];
     case "union":
