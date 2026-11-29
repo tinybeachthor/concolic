@@ -259,6 +259,28 @@ describe("bit-vector encoding", () => {
     expect(size(48)).toBeLessThan(1_000_000);
   });
 
+  // each of these grows without limit as its numbers do
+  it("gives up on an encoding too large to hold", () => {
+    const queries = [
+      // every position of a long concatenation picks among its parts
+      [`(<= (str.len |x|) 24)`, `(<= (str.len |y|) 1)`, `(str.contains (str.++ ${"|x| ".repeat(200)}) "m")`],
+      // a search compares at every position, in terms that get no name
+      [`(<= (str.len |x|) 2000)`, `(<= (str.len |y|) 2000)`, `(= (str.indexof |x| |y| 0) 7)`],
+      // a bound this wide is a constant per code unit
+      [`(<= (str.len |x|) 10000000)`, `(<= (str.len |y|) 1)`],
+    ];
+    for (const asserts of queries) {
+      expect(() => encodeBv(DECLS.slice(0, 2), [asserts], [])).toThrow(new BvUnsupported("encoding too large"));
+    }
+  });
+
+  it("encodes more definitions than a call takes arguments", () => {
+    // a regex defines a few short terms per position
+    const asserts = [`(<= (str.len |x|) 60000)`, `(str.in_re |x| (re.* (re.range "a" "b")))`];
+    const q = encodeBv(DECLS.slice(0, 1), [asserts], []);
+    expect(q.declarations.length).toBeGreaterThan(150_000);
+  });
+
   it("agrees with the string theory on logged queries", async () => {
     const file = fileURLToPath(new URL("./fixtures/queries/corpus.smt2", import.meta.url));
     const queries = parseLog(readFileSync(file, "utf8"));

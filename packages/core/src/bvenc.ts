@@ -134,6 +134,15 @@ const MAX_LEN = 2 ** 30;
 const PREFIX = 4;
 /** automaton states over an open string (bounded repetitions are unrolled) */
 const MAX_OPEN_STATES = 20_000;
+/**
+ * Characters of terms one encoding may generate, which bounds the memory it
+ * takes: reads from nested concatenations need terms per level, so a few
+ * hundred constraints can ask for gigabytes, and the process dies. The
+ * largest encoding on the benchmarks is about 1 million; on a target that
+ * builds strings one character at a time, none beyond 5.4 million was seen
+ * short of tens of millions.
+ */
+const MAX_ENCODING = 8_000_000;
 
 /** a string term: its length and the code unit at each position */
 interface StrT {
@@ -319,6 +328,8 @@ class Encoder {
   shifters = new Map<string, Map<string, string>>();
   strs = new Map<string, StrT>();
   nextId = 0;
+  /** characters of terms generated so far (see spend) */
+  size = 0;
   /** lambda parameters in scope */
   env = new Map<string, Value>();
   /** units of a string variable computed from its own (Infinity: all of them) */
@@ -328,6 +339,15 @@ class Encoder {
 
   constructor(prefix = Infinity) {
     this.prefix = prefix;
+  }
+
+  /**
+   * Counts a generated term towards MAX_ENCODING. Whatever loops over a
+   * string's positions must pass its terms through here.
+   */
+  spend(term: string): string {
+    if ((this.size += term.length) > MAX_ENCODING) unsupported("encoding too large");
+    return term;
   }
 
   /**
@@ -359,7 +379,7 @@ class Encoder {
     const hit = this.defined.get(key);
     if (hit) return hit;
     const name = `|$b${this.defined.size}|`;
-    this.out.push(`(define-fun ${name} () ${sort} ${body})`);
+    this.out.push(`(define-fun ${name} () ${sort} ${this.spend(body)})`);
     this.defined.set(key, name);
     return name;
   }
@@ -535,10 +555,11 @@ class Encoder {
   /** does t occur in s at position p (p constant) */
   occursAt(s: StrT, t: StrT, p: number): string {
     if (p + Number(t.len.lo) > Number(s.len.hi) && t.max > 0) return "false";
-    const conds = [cmp("bvsle", arith("bvadd", konst(BigInt(p)), t.len), s.len)];
+    // (searches build these for every position without naming them)
+    const conds = [this.spend(cmp("bvsle", arith("bvadd", konst(BigInt(p)), t.len), s.len))];
     for (let k = 0; k < t.max && p + k < Number(s.len.hi); k++) {
       const eq = `(= ${s.at(p + k)} ${t.at(k)})`;
-      conds.push(t.lit !== undefined ? eq : implies(cmp("bvslt", konst(BigInt(k)), t.len), eq));
+      conds.push(this.spend(t.lit !== undefined ? eq : implies(cmp("bvslt", konst(BigInt(k)), t.len), eq)));
     }
     if (isOpen(t)) conds.push(this.tail(t, `occurs ${s.id} ${t.id} ${p}`));
     return and(...conds);
@@ -583,7 +604,7 @@ class Encoder {
     const start = off.lo >= 0n ? off : iteInt(fits, { ...off, lo: 0n, hi: maxB(0n, off.hi) }, konst(0n));
     const at = this.shifted(s, this.nameInt(start), 1);
     const conds = [fits];
-    for (let k = 0; k < t.max; k++) conds.push(implies(cmp("bvslt", konst(BigInt(k)), t.len), `(= ${at(k)} ${t.at(k)})`));
+    for (let k = 0; k < t.max; k++) conds.push(this.spend(implies(cmp("bvslt", konst(BigInt(k)), t.len), `(= ${at(k)} ${t.at(k)})`)));
     if (isOpen(t)) conds.push(this.tail(t, `suffix ${s.id} ${t.id}`));
     return and(...conds);
   }
@@ -607,7 +628,7 @@ class Encoder {
     // the units both may have, as far as either side computes them
     const longest = Number(minB(a.len.hi, b.len.hi));
     const n = Math.min(longest, Math.max(a.max, b.max));
-    for (let k = 0; k < n; k++) conds.push(implies(cmp("bvslt", konst(BigInt(k)), a.len), `(= ${a.at(k)} ${b.at(k)})`));
+    for (let k = 0; k < n; k++) conds.push(this.spend(implies(cmp("bvslt", konst(BigInt(k)), a.len), `(= ${a.at(k)} ${b.at(k)})`)));
     if (n < longest) {
       const [x, y] = a.id < b.id ? [a.id, b.id] : [b.id, a.id];
       conds.push(implies(cmp("bvslt", konst(BigInt(n)), a.len), this.unknown(`equal ${x} ${y}`, "Bool")));
@@ -1135,7 +1156,7 @@ const AUX_INT = /^\|\$a/;
  * of assertions) as QF_BV. `vars` are the names whose values are wanted.
  * With `prefix`, in the open-tail form of proveBv: strings need no bound, and
  * only unsat means anything. Throws BvUnsupported when some part has no
- * encoding.
+ * encoding, or the encoding would be too large (see MAX_ENCODING).
  */
 export function encodeBv(declarations: string[], layers: string[][], vars: string[], opts: { prefix?: number } = {}): BvQuery {
   const open = opts.prefix !== undefined;
@@ -1209,7 +1230,7 @@ export function encodeBv(declarations: string[], layers: string[][], vars: strin
       const lw = bitsFor(0n, BigInt(v.max!));
       decls.push(`(declare-const ${lenName(v.name)} (_ BitVec ${lw}))`);
       decls.push(`(assert (and (bvsle ${bvLit(BigInt(minLen(v)), lw)} ${lenName(v.name)}) (bvsle ${lenName(v.name)} ${bvLit(BigInt(v.max!), lw)})))`);
-      for (let k = 0; k < enc.units(v); k++) decls.push(`(declare-const ${charName(v.name, k)} ${CHAR_SORT})`);
+      for (let k = 0; k < enc.units(v); k++) decls.push(enc.spend(`(declare-const ${charName(v.name, k)} ${CHAR_SORT})`));
     }
   }
   for (const n of vars) {
@@ -1218,7 +1239,8 @@ export function encodeBv(declarations: string[], layers: string[][], vars: strin
     if (v.sort === "String") getVars.push(lenName(n), ...Array.from({ length: enc.units(v) }, (_, k) => charName(n, k)));
     else getVars.push(n);
   }
-  decls.push(...enc.out);
+  // one by one: spread arguments overflow the stack past some 100,000
+  for (const line of enc.out) decls.push(line);
 
   // encoded assertion text -> originals, for the checks up to each layer
   // (cores come back as sent; when two originals encode alike, e.g. both to
