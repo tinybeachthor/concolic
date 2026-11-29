@@ -13,8 +13,8 @@ const ex = (f: string) => nodePath.join(root, "examples", f);
 const tmp = () => mkdtempSync(nodePath.join(tmpdir(), "concolic-"));
 const shim = createRequire(import.meta.url);
 
-async function explore(file: string, exportName: string) {
-  const s = await Session.create({ file: ex(file), exportName, ledgerDir: tmp() });
+async function explore(file: string, exportName: string, options: { mutate?: boolean } = {}) {
+  const s = await Session.create({ file: ex(file), exportName, ledgerDir: tmp(), ...options });
   const rep = await s.explore({ maxRuns: 300, timeMs: 30_000 });
   return { s, rep };
 }
@@ -47,6 +47,37 @@ describe("Node shims and symbolic sources", () => {
       expect(bug.input.mocks.env).toEqual(["trace", "production"]);
       expect(bug.v8?.verdict).toBe("confirmed");
       expect(s.explain(bug.firstRun).steps.at(-1)!.condition).toBe('process.env.NODE_ENV === "production"');
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("solves for whether a process.env key is set, as `in` tests it", async () => {
+    // mutation off: only the solver can reach the throw
+    const { s, rep } = await explore("node/flags.ts", "colorLevel", { mutate: false });
+    try {
+      const bug = planted(rep.newFindings)!;
+      expect(bug.envKeys).toEqual(["FORCE_COLOR", "CI"]);
+      expect(bug.input.mocks.env).toEqual(["3", expect.any(String)]);
+      expect(bug.v8?.verdict).toBe("confirmed");
+      expect(s.explain(bug.firstRun).steps.map((x) => x.condition)).toEqual([
+        "(process.env.FORCE_COLOR !== undefined)",
+        'process.env.FORCE_COLOR === "3"',
+        "(process.env.CI !== undefined)",
+      ]);
+      expect(rep.coverage).toMatchObject({ sidesCovered: 6, sidesTotal: 6 });
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("follows what a Proxy `has` trap answers, boolean or not", async () => {
+    const { s, rep } = await explore("node/flags.ts", "parity", { mutate: false });
+    try {
+      const bug = planted(rep.newFindings)!;
+      const n = bug.args[0] as number;
+      expect(n > 100 && n % 2 === 0).toBe(true);
+      expect(bug.v8?.verdict).toBe("confirmed");
     } finally {
       await s.close();
     }

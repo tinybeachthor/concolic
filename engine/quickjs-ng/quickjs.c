@@ -379,6 +379,9 @@ struct JSRuntime {
     bool in_free;
 
     struct JSStackFrame *current_stack_frame;
+    /* CONCOLIC: shadow of what the last `has` trap answered, for
+       sym_has_property */
+    uint32_t sym_has;
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
@@ -16428,10 +16431,23 @@ static no_inline int js_strict_eq_slow(JSContext *ctx, JSValue *sp,
     return 0;
 }
 
+/* CONCOLIC: JS_HasProperty, with the shadow of its answer in *psym: a Proxy
+   `has` trap may compute it from the inputs (process.env) */
+static int sym_has_property(JSContext *ctx, JSValueConst obj, JSAtom prop,
+                            uint32_t *psym)
+{
+    int ret;
+    ctx->rt->sym_has = 0;
+    ret = JS_HasProperty(ctx, obj, prop);
+    *psym = ctx->rt->sym_has;
+    return ret;
+}
+
 static __exception int js_operator_in(JSContext *ctx, JSValue *sp)
 {
     JSValue op1, op2;
     JSAtom atom;
+    uint32_t sym;
     int ret;
 
     op1 = sp[-2];
@@ -16444,13 +16460,14 @@ static __exception int js_operator_in(JSContext *ctx, JSValue *sp)
     atom = JS_ValueToAtom(ctx, op1);
     if (unlikely(atom == JS_ATOM_NULL))
         return -1;
-    ret = JS_HasProperty(ctx, op2, atom);
+    ret = sym_has_property(ctx, op2, atom, &sym);
     JS_FreeAtom(ctx, atom);
     if (ret < 0)
         return -1;
     JS_FreeValue(ctx, op1);
     JS_FreeValue(ctx, op2);
     sp[-2] = js_bool(ret);
+    sp[-2].sym = sym; /* CONCOLIC */
     return 0;
 }
 
@@ -18105,6 +18122,17 @@ static const char *sym_opname(int op)
 static inline bool sym_tag_is_string(uint32_t tag)
 {
     return tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE;
+}
+
+/* shadow of whether v is truthy (what a branch on v depends on), as a
+   boolean, or 0; objects are always truthy unless optional */
+static uint32_t sym_truth(JSValueConst v)
+{
+    if (!v.sym || (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && sym_kind(v.sym) != SK_BOOL))
+        return 0;
+    if (sym_kind(v.sym) == SK_BOOL)
+        return v.sym;
+    return sym_node(S_LNOT, SK_BOOL, sym_node(S_LNOT, SK_BOOL, v.sym, 0), 0);
 }
 
 /* values whose shadow denotes the value itself */
@@ -52936,7 +52964,9 @@ static JSValue js_reflect_has(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
     JSValueConst obj, prop;
+    JSValue val;
     JSAtom atom;
+    uint32_t sym;
     int ret;
 
     obj = argv[0];
@@ -52946,12 +52976,17 @@ static JSValue js_reflect_has(JSContext *ctx, JSValueConst this_val,
     atom = JS_ValueToAtom(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
-    ret = JS_HasProperty(ctx, obj, atom);
+    ret = sym_has_property(ctx, obj, atom, &sym);
     JS_FreeAtom(ctx, atom);
     if (ret < 0)
         return JS_EXCEPTION;
-    else
-        return js_bool(ret);
+    val = js_bool(ret);
+    if (sym) { /* CONCOLIC: the answer keeps its shadow */
+        sym_pin_value(ctx, prop);
+        val.sym = sym;
+        sym_keep_ret = true;
+    }
+    return val;
 }
 
 static JSValue js_reflect_set(JSContext *ctx, JSValueConst this_val,
@@ -53223,13 +53258,16 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
     int res;
     JSObject *p;
     JSValueConst args[2];
+    uint32_t sym; /* CONCOLIC */
     bool ret;
 
     s = get_proxy_method(ctx, &method, obj, JS_ATOM_has);
     if (!s)
         return -1;
-    if (JS_IsUndefined(method))
+    if (JS_IsUndefined(method)) {
+        ctx->rt->sym_has = 0; /* CONCOLIC: the target answers */
         return JS_HasProperty(ctx, s->target, atom);
+    }
     atom_val = JS_AtomToValue(ctx, atom);
     if (JS_IsException(atom_val)) {
         JS_FreeValue(ctx, method);
@@ -53241,6 +53279,7 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
     JS_FreeValue(ctx, atom_val);
     if (JS_IsException(ret1))
         return -1;
+    sym = sym_truth(ret1); /* CONCOLIC */
     ret = JS_ToBoolFree(ctx, ret1);
     if (!ret) {
         int desc_flags;
@@ -53263,6 +53302,7 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
             }
         }
     }
+    ctx->rt->sym_has = sym; /* CONCOLIC: last, the checks may run traps */
     return ret;
 }
 
