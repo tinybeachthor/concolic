@@ -80,3 +80,48 @@ export function readConstant(s: string): string {
   if (e === "c") r += "c";
   return r;
 }
+
+/*
+ * Reads that give their result no shadow: with a string for a key, or by
+ * destructuring. Each follows a branch, whose state can be resumed.
+ */
+
+export function readKey(s: string): string {
+  if (s === "q") return "q";
+  const k: any = "1";
+  const c = s[k as number];
+  if (s.length > 3) return "long";
+  let r = "";
+  if (s.length === 2) r += "two";
+  if (c === "x") r += "x";
+  return r + c;
+}
+
+export function readLengthKey(s: string): string {
+  if (s === "q") return "q";
+  const k: any = "length";
+  const n: unknown = s[k as number];
+  if (s.charCodeAt(0) !== 97) return "other";
+  let r = "";
+  if (s.length === 2) r += "two";
+  if (n === 5) r += "five";
+  return r + n;
+}
+
+export function readDestructured(s: string): string {
+  if (s === "q") return "q";
+  const { 1: c, length: n } = s;
+  if (s.length > 3) return "long";
+  let r = "";
+  if (s.length === 2) r += "two";
+  if (c === "x") r += "x";
+  return r + c + n;
+}
+
+/** Method lookups read nothing of the string, and s[1] keeps a shadow. */
+export function lookUp(s: string): boolean {
+  const k: any = "toUpperCase";
+  const method: unknown = s[k as number];
+  const missing: unknown = s["missing" as any];
+  return s[1] === "b" && method !== missing;
+}

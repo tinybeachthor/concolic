@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { bundleTarget, extractSchema } from "../../frontend/src/index.ts";
-import { Session, Zygote, type SessionOptions } from "../src/index.ts";
+import { Session, SymOp, Zygote, type SessionOptions } from "../src/index.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const ex = (f: string) => path.join(root, "examples", f);
@@ -147,6 +147,31 @@ describe("resume", () => {
       expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
     });
   }
+
+  // no resumed run may change a string after a read of it that has no shadow
+  for (const exp of ["readKey", "readLengthKey", "readDestructured"]) {
+    it(`matches re-running on ${exp}, reading a string without a shadow`, async () => {
+      const o: Partial<SessionOptions> = { resume: true, verifyResumes: 1, checkpointInterval: 1, mutate: false };
+      const { rep, mismatches } = await explore("resume.ts", exp, o, undefined, ["abcd"]);
+      expect(mismatches).toEqual([]);
+      expect(rep.resume!.resumed).toBeGreaterThan(0);
+      expect(rep.resume!.errors).toBe(0);
+      expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
+    });
+  }
+
+  it("pins no whole string for a method lookup or a read that keeps a shadow", async () => {
+    const s = await Session.create({ file: ex("resume.ts"), exportName: "lookUp", ledgerDir: tmp() });
+    try {
+      const run = await s.runInput(["ab"]);
+      expect(run.value).toBe(true);
+      // the one pin keeps s[1] inside the string
+      const { pins = [], nodes } = run.sym!;
+      expect(pins.map(([, node]) => (nodes[node] || undefined)?.[0])).toEqual([SymOp.SNE]);
+    } finally {
+      await s.close();
+    }
+  });
 
   it("is faster with an expensive prefix, and auto mode keeps it on", async () => {
     // mutants always run from the start: leave their time out of the comparison
