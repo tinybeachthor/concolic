@@ -95,8 +95,9 @@ describe("resume", () => {
   }
 
   it("is faster with an expensive prefix, and auto mode keeps it on", async () => {
-    const off = await explore("deep.ts", "pipeline", { resume: false });
-    const on = await explore("deep.ts", "pipeline", { resume: "auto" });
+    // mutants always run from the start: leave their time out of the comparison
+    const off = await explore("deep.ts", "pipeline", { resume: false, mutate: false });
+    const on = await explore("deep.ts", "pipeline", { resume: "auto", mutate: false });
     expect(on.findings).toEqual(["planted: deep"]);
     expect(on.rep.resume!.active).toBe(true);
     expect(on.rep.runMs).toBeLessThan(off.rep.runMs * 0.6);

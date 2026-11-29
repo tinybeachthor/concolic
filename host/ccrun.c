@@ -229,6 +229,14 @@ static JSValue js_cc_sym_present(JSContext *ctx, JSValueConst this_val,
     return v;
 }
 
+/* __cc.symCover(on): the harness leaves its own branches out of coverage */
+static JSValue js_cc_sym_cover(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    sym_cov_on = argc > 0 && JS_ToBool(ctx, argv[0]) > 0;
+    return JS_UNDEFINED;
+}
+
 static void install_natives(JSContext *ctx)
 {
     JSValue global = JS_GetGlobalObject(ctx);
@@ -239,6 +247,7 @@ static void install_natives(JSContext *ctx)
     JS_SetPropertyStr(ctx, cc, "symArray", JS_NewCFunction(ctx, js_cc_sym_array, "symArray", 2));
     JS_SetPropertyStr(ctx, cc, "symAbsent", JS_NewCFunction(ctx, js_cc_sym_absent, "symAbsent", 2));
     JS_SetPropertyStr(ctx, cc, "symPresent", JS_NewCFunction(ctx, js_cc_sym_present, "symPresent", 2));
+    JS_SetPropertyStr(ctx, cc, "symCover", JS_NewCFunction(ctx, js_cc_sym_cover, "symCover", 1));
     JS_FreeValue(ctx, cc);
     JS_FreeValue(ctx, global);
 }
@@ -312,6 +321,7 @@ static void child_run(JSContext *ctx, const char *input, size_t input_len, long 
 {
     JSRuntime *rt = JS_GetRuntime(ctx);
     set_deadline(timeout_ms);
+    sym_cov_on = true; /* states and resumed runs inherit it */
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue cc = JS_GetPropertyStr(ctx, global, "__cc");

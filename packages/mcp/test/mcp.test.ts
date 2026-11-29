@@ -2,7 +2,7 @@
 // the report, steer (triage, mock, assume, focus), explore again.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,6 +44,23 @@ describe("MCP server", () => {
       expect(names).toContain(n);
     }
     expect(client.getInstructions()).toMatch(/open_target -> explore/);
+  });
+
+  it("opens a target with mutation turned off", async () => {
+    // split is not modeled: only a mutated input gets past it
+    const file = path.join(work, "split.ts");
+    writeFileSync(file, `export function run(line: string): number {
+  if (line.split(":").length > 1) throw new Error("planted: split");
+  return 0;
+}
+`);
+    const errors = async (extra: Record<string, unknown>) => {
+      await call("open_target", { file, export: "run", ...extra });
+      const rep = await call("explore", { until: "plateau" });
+      return rep.new_findings.map((f: { error: string }) => f.error);
+    };
+    expect(await errors({ mutate: false })).toEqual([]);
+    expect(await errors({})).toEqual(["Error: planted: split"]);
   });
 
   it("is steered to a bug behind a dependency", async () => {

@@ -24,14 +24,22 @@ export function loadCorpus(file: string): RunInput[] {
 
 /**
  * Greedy minimization over the session's runs in order: a run is kept if it
- * covered a branch side no earlier kept run did, or first hit a finding.
+ * covered a branch side no earlier kept run did, or first hit a finding. With
+ * mutation, sides taken on data that is not an input count too.
  */
 export function minimizeCorpus(s: Session): RunInput[] {
   const firsts = new Set(s.findings().map((f) => f.firstRun));
   const covered = new Set<string>();
   const out: RunInput[] = [];
+  const edges = new Set<number>();
   for (const r of s.runs) {
     let adds = firsts.has(r.id);
+    for (const e of (s.opts.mutate && r.sym?.cov) || []) {
+      if (!edges.has(e)) {
+        edges.add(e);
+        adds = true;
+      }
+    }
     for (const [site, taken] of r.decisions) {
       const k = `${site}|${taken}`;
       if (!covered.has(k)) {

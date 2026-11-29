@@ -18242,6 +18242,24 @@ static no_inline void sym_record_branch(JSContext *ctx, JSFunctionBytecode *b,
     sym_branch(line, col, pc, v.sym, taken);
 }
 
+/* Counts a branch side for coverage, symbolic condition or not. The key must
+   agree between zygotes of one bundle, so it names the function by where it
+   is defined rather than by its address, and it must be cheap: no line
+   lookup. */
+static no_inline void sym_cover_branch(JSFunctionBytecode *b,
+                                       const uint8_t *insn, int taken)
+{
+    uint32_t h;
+    if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
+        return;
+    h = (uint32_t)b->line_num * 0x9e3779b1u ^ (uint32_t)b->col_num * 0x85ebca77u;
+    h ^= (uint32_t)(insn - b->byte_code_buf) << 1 | (taken != 0);
+    /* fmix32 (MurmurHash3) */
+    h = (h ^ h >> 16) * 0x85ebca6bu;
+    h = (h ^ h >> 13) * 0xc2b2ae35u;
+    sym_cover(h ^ h >> 16);
+}
+
 /* Calls a non-bytecode function while symbolic inputs exist. Known string
    and Math builtins are modeled (sym_model_native); for any other C
    function, symbolic arguments are reported and the result is concrete. */
@@ -19472,6 +19490,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp--;
+                if (unlikely(sym_cov_on)) /* CONCOLIC */
+                    sym_cover_branch(b, pc - 5, res);
                 if (unlikely(op1.sym)) /* CONCOLIC */
                     sym_record_branch(ctx, b, pc - 5, op1, res);
                 if (res) {
@@ -19499,6 +19519,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp--;
+                if (unlikely(sym_cov_on)) /* CONCOLIC */
+                    sym_cover_branch(b, pc - 5, res);
                 if (unlikely(op1.sym)) /* CONCOLIC */
                     sym_record_branch(ctx, b, pc - 5, op1, res);
                 if (!res) {
@@ -19526,6 +19548,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp--;
+                if (unlikely(sym_cov_on)) /* CONCOLIC */
+                    sym_cover_branch(b, pc - 2, res);
                 if (unlikely(op1.sym)) /* CONCOLIC */
                     sym_record_branch(ctx, b, pc - 2, op1, res);
                 if (res) {
@@ -19553,6 +19577,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp--;
+                if (unlikely(sym_cov_on)) /* CONCOLIC */
+                    sym_cover_branch(b, pc - 2, res);
                 if (unlikely(op1.sym)) /* CONCOLIC */
                     sym_record_branch(ctx, b, pc - 2, op1, res);
                 if (!res) {

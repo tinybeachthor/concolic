@@ -103,21 +103,33 @@ describe("parallel workers", () => {
 });
 
 describe("plateau stop", () => {
-  it("stops once runs stop adding coverage, with every side covered", async () => {
+  const plateau = async (mutate: boolean) => {
     const s = await Session.create({
       file: nodePath.join(root, "examples/real/cookie/harness.ts"),
       exportName: "parseSetCookieTarget",
       ledgerDir: tmp(),
       replayOnV8: false,
+      mutate,
     });
     try {
       const rep = await s.explore({ stopWhen: "plateau", plateauRuns: 40, maxRuns: 5000, timeMs: 60_000 });
       expect(rep.stopped).toBe("plateau");
-      expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
       expect(rep.runs).toBeLessThan(1000);
+      return rep.coverage;
     } finally {
       await s.close();
     }
+  };
+
+  it("stops once runs stop adding coverage, with every side covered", async () => {
+    const solved = await plateau(false);
+    expect(solved.sidesCovered).toBe(solved.sidesTotal);
+  });
+
+  it("goes further with mutation, past what solving alone discovers", async () => {
+    const solved = await plateau(false);
+    const mutated = await plateau(true);
+    expect(mutated.sidesCovered).toBeGreaterThan(solved.sidesTotal);
   });
 });
 

@@ -227,7 +227,8 @@ The repo's `.mcp.json` registers it as `concolic` for Claude Code. Tools:
 `open_target`, `explore`, `status`, `findings`, `triage`, `replay`,
 `frontier`, `explore_branch`, `run_input`, `assume`, `retract`, `mock`,
 `unmock`, `focus`, `coverage`, `explain`, `export_test`, `unmodeled`. File paths are relative to
-the server's working directory. Exported tests run with:
+the server's working directory. `open_target` with `mutate: false` leaves out
+[mutation](#mutation). Exported tests run with:
 
 ```bash
 npx vitest run --root .concolic/tests
@@ -263,7 +264,8 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   branches the side guards; a side that failed 4 times (infeasible,
   unknown, diverged) ranks last; `explore({ stopWhen: "plateau" })` stops
   when runs stop adding coverage (or, regardless, after many items in a row
-  fail without adding any). The directed strategy ranks by call
+  fail without adding any) and mutation finds nothing more (see "Mutation").
+  The directed strategy ranks by call
   distance to the focus (a name-based call graph of the bundled sources),
   then by line distance.
 - **Workers**: `workers: n` solves and runs `n` items at once, each with its
@@ -393,7 +395,8 @@ nothing measurable.
 `concretize`, `bv`, `optimistic`, `refine`, `refineHints`,
 `quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
-on the examples and jshttp/cookie (`--loop-free` turns that attempt on), and
+on the examples and jshttp/cookie (`--loop-free` turns that attempt on,
+`--no-mutate` turns off mutation and `--seed N` picks its sequence, `--no-resume` turns off resuming), and
 `--compare` prints the difference to an earlier run. `scripts/bench-queries.ts` replays logged queries
 (`CONCOLIC_SMT_LOG`) through the string theory and the bit-vector encoding
 (`--bv-solver` picks who solves the latter) and reports time per outcome and
@@ -401,13 +404,86 @@ any disagreement (a bit-vector model that fails the original query, or
 bit-vector unsat where the string theory finds a model);
 `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
 
+## Mutation
+
+The frontier only holds branches on symbolic data. Where that is lost (an
+unmodeled call, a symbolic key), or where code branches on values it derived
+from the input (a parser over token kinds), no condition leads further. So once
+solving alone stalls, exploration also runs random changes of earlier inputs
+(`packages/core/src/mutate.ts`). It is on by default; `mutate: false` turns it
+off and `mutateSeed` picks the sequence.
+
+- **Coverage**: the engine counts every conditional jump it executes, symbolic
+  or not (`cov` in the trace). Building the inputs does not count.
+- **Changes** stay inside the schema: strings gain, lose and splice text,
+  mostly the program's own literals (`dictionary.ts`), those near untaken
+  branches first; numbers move to boundaries and literals; lengths, optional
+  values and union variants change. Variables an assumption names keep their
+  value, and declared refinements and templates are left alone.
+- **Seeds** are runs that executed something first, preferred by what their
+  untaken sides guard and by how few mutants they have had.
+- Mutants run untraced (about 0.8 ms, mostly the fork). One that executes a
+  new branch side, or fails in a new way, is run again traced and joins the
+  tree like any other run, so the solver continues from it.
+- **Schedule**: nothing is mutated until the plateau condition first holds (see
+  "Search" above; also when the frontier runs out), so up to there the search
+  is the same as without mutation. From then on 32 mutants run after every 16
+  solver items, sooner (down to 2) while rounds find things and later (up to
+  256) while they do not. Where exploration would stop, a round follows every
+  item until mutants stop finding anything: `plateauRuns` in a row (50) if
+  none has found anything yet, five times that once one has.
+
+**Measured** against commit 1ff2802 with `CONCOLIC_SOLVERS=z3` and resume off,
+to the plateau and for 30 s. The schedule was chosen with seeds 1-3 and then
+checked with seeds 4-6, on the same targets. jsonc-parser is
+microsoft/node-jsonc-parser with oracle wrappers, not yet in this repository.
+
+| Branch sides covered | without | seeds 4, 5, 6 |
+| --- | --- | --- |
+| cookie `parseSetCookieTarget`, to plateau | 48 | 65, 65, 65 |
+| config loader, to plateau | 35 | 47, 43, 42 |
+| jsonc-parser, 9 targets summed, to plateau | 1318 | 1616, 1656, 1593 |
+| jsonc-parser, 9 targets summed, 30 s each | 1505 | 1704, 1738, 1708 |
+| cookie `roundTripSetCookie`, 30 s | 108 | 110, 110, 110 |
+
+- **Findings** the runs without it did not make: unterminated block comments in
+  jsonc-parser breaking the comment oracles, a cookie `Path` with a trailing
+  space not surviving the round trip, and, with some seeds, the planted bug of
+  `examples/tokens-mini.ts`.
+- **No losses**: no target covered fewer sides or lost a finding, except
+  `roundTripSetCookie` to plateau, which hits the 30 s limit before mutation
+  starts: one run without it got 110 sides and a finding, the others 108.
+- **Time to coverage**: on all 24 targets the inputs were the same, in the
+  same order, up to where the run without mutation stopped. Twelve quick
+  targets timed nine times each, alternating, took 0.94-1.03 of the time
+  (medians; 1.00 summed).
+- **Stopping comes later**. Where mutants find nothing: under 0.25 s on small
+  targets, about 1 s on `examples/deep.ts`, whose runs are slow. Some targets
+  spend longer without covering more sides (`parseCookieTarget` 1.0 to 2.3 s,
+  `roundTripCookie` 16 to 22 s, `tokens-mini` 0.15 to 2.4 s). Where finds keep
+  coming, exploration uses its time budget: the config loader 1.6 to 22 s,
+  `parseSetCookieTarget` 1.7 to 28 s, jsonc-parser targets from under 2 s to
+  as much as 30 s. `concolic ci` keeps inputs that execute new sides too, so
+  its corpora are larger.
+- **Run limits**: at 200 runs and 20 s (the MCP server's defaults) no target
+  lost sides or findings, neither with resume off and Z3 alone nor with the
+  default settings (the two round trips left out of the latter). Where mutation
+  finds things, such explorations take longer: `parseSetCookieTarget` 14-20 s
+  instead of 2 s, jsonc-parser targets up to 12 s instead of under 3 s.
+- Starting rounds from the first item was tried before: it delayed full
+  coverage on easy targets and lost sides on two others.
+- **Limits**: a branch that needs several particular edits at once, with
+  nothing new executed in between, is as unlikely as that sounds (`===`
+  between strings gives no partial credit). Not measured: focused exploration,
+  `concolic ci` itself, and several workers.
+
 ## Metrics
 
 `packages/core/src/metrics.ts` keeps Prometheus metrics for the process,
 labeled by target (`file#export`): runs and run durations, solver queries by
 solver/outcome/tier and their durations, cache hits, watchdog restarts,
 portfolio wins, findings, V8 replay verdicts, resume results, unmodeled
-operations, loop-free attempts, query sizes before slicing, after it and
+operations, mutants run and kept, loop-free attempts, query sizes before slicing, after it and
 after refinement, the refinement loop (`concolic_refine_*`: queries by resolving stage, queries
 decided without a solver, time in the pass, atoms by class, "?" atoms and
 undecided checks by op, lazy rounds), explore durations, and
@@ -430,9 +506,13 @@ node packages/cli/src/main.ts ci --base origin/main --junit concolic.xml
   "targets": ["src/parse.ts#parse", { "file": "src/limits.ts", "export": "limit" }],
   "budgetSeconds": 300,
   "base": "origin/main",
-  "workers": "auto"
+  "workers": "auto",
+  "mutate": true
 }
 ```
+
+`"mutate": false`, or `--no-mutate` on the command line, leaves out
+[mutation](#mutation): targets stop sooner and keep smaller corpora.
 
 For each target the job replays its corpus (`.concolic/corpus/`: inputs that
 added coverage or findings, kept between runs), then explores within a share
@@ -472,7 +552,8 @@ npm run bench
 
 stdin text lines: `run <id> <timeoutMs> <checkpoints> <input-json>`,
 `resume <id> <state> <timeoutMs> <checkpoints> <payload-json>`, `drop <state>`,
-`ping`, `exit` (`<checkpoints>` is `-` or comma-separated branch depths).
+`ping`, `exit` (`<checkpoints>` is `-` or comma-separated branch depths; `"concrete": true` in
+the input runs it untraced).
 stdout JSON lines: `ready`, `fatal`, `pong`,
 `{"event":"checkpoint","state":…,"run":…,"depth":…}` (before the run's result) and
 `{"event":"result","id":…,"ms":…,"exit":{…},"body":{"status":"return|throw|timeout|hang|crash|error",…},"sym":{…}}`.

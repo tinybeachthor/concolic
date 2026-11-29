@@ -21,9 +21,12 @@ import {
   bundleReplay,
   bundleTarget,
   callDistances,
+  constants,
+  type Constant,
   functionAt,
   type FunctionInfo,
   defaultArgs,
+  defaultValue,
   extractMockSchema,
   extractSchema,
   isUndefinedMarker,
@@ -38,9 +41,10 @@ import {
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
 import { declaredFor, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
-import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
+import { applyModel, isStructuralVar, nodeForVar, parseVarName, valueOfVar, type RunInput } from "./inputs.ts";
 import { findLoops, loopEntries, loopsAt, type LoopAt } from "./loops.ts";
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
+import { mutate, seededRng, type Dictionary, type MutateContext, type Rng } from "./mutate.ts";
 import { openQueryCache, queryKey, type QueryCache } from "./qcache.ts";
 import {
   createRef,
@@ -66,7 +70,19 @@ import { prettyBranch } from "./pretty.ts";
 import { replayOnNode, type ReplayOutcome } from "./replay.ts";
 import { BvUnsupported, checkBv } from "./bvenc.ts";
 import { createBvSolver, createSolver, type ModelValue, type SmtSolver, type SolverKind, type SolveResult } from "./solver.ts";
-import { numLit, SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace, type SymVar } from "./sym.ts";
+import {
+  numLit,
+  SmtTranslator,
+  smtVarName,
+  strLit,
+  SymKind,
+  SymOp,
+  toNumber,
+  usesBitwise,
+  type NumberSort,
+  type SymTrace,
+  type SymVar,
+} from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
 
 export type Strategy = "coverage" | "directed" | "dfs" | "bfs";
@@ -176,6 +192,15 @@ export interface SessionOptions {
   refineRounds?: number;
   /** recent solver models tried as candidate answers (default 8) */
   refineCandidates?: number;
+  /**
+   * once solving alone stalls, also run random changes of earlier inputs
+   * between solver items, and keep those that execute a branch side no run has
+   * (on input data or not) or hit a new finding (see mutate.ts). Exploration
+   * then goes on for as long as they keep finding things. Default true.
+   */
+  mutate?: boolean;
+  /** seed of the mutator (default 1) */
+  mutateSeed?: number;
   /** cache solver answers and unsat cores (default true) */
   cache?: boolean;
   /**
@@ -399,6 +424,8 @@ export interface RunRecord {
   /** SMT translators by number encoding, created on demand */
   translators: Map<NumberSort, SmtTranslator>;
   sym?: SymTrace;
+  /** branch sides (see SymTrace.cov) no earlier run had executed */
+  newEdges: number;
 }
 
 export type TriageStatus = "new" | "bug" | "expected" | "ignored";
@@ -453,7 +480,9 @@ export interface ExploreOptions {
    * side and no finding, and no uncovered side has an item left that is not
    * capped (see sideAttempts); or after four times as many runs, or ten
    * times as many frontier items tried (a failed item costs solver time but
-   * adds no run), without progress regardless. Default "budget".
+   * adds no run), without progress regardless. With mutation, the first such
+   * point starts it, and exploration stops once its mutants find nothing more
+   * either. Default "budget".
    */
   stopWhen?: "budget" | "plateau";
   /** default 50 */
@@ -469,6 +498,37 @@ export interface ExploreOptions {
 
 /** failed attempts (infeasible, unknown, diverged) after which a side ranks last */
 const SIDE_ATTEMPTS = 4;
+
+export interface MutationStats {
+  /** mutated inputs run */
+  run: number;
+  /** of those, run again traced: they did something new */
+  kept: number;
+  /** branch sides (see SymTrace.cov) all runs have executed so far */
+  edges: number;
+}
+
+/** mutated inputs in one round, and per seed within it */
+const MUTANTS_PER_ROUND = 32;
+const MUTANTS_PER_SEED = 8;
+/** a seed's weight halves after this many mutants of it */
+const SEED_HALF_LIFE = 32;
+/** solver items between rounds: at first, at least, at most */
+const ITEMS_PER_ROUND = 16;
+const MIN_ITEMS_PER_ROUND = 2;
+const MAX_ITEMS_PER_ROUND = 256;
+/**
+ * Mutants without a find after which mutation stops putting off the end, per
+ * run of `plateauRuns`: while none of the call's mutants has found anything,
+ * and once one has. On 23 benchmark targets, three seeds each, mutation found
+ * its first new branch side within 12 mutants or not at all in 3000.
+ */
+const DRY_BEFORE_A_FIND = 1;
+const DRY_AFTER_A_FIND = 5;
+/** hung mutants after which a round ends: each costs a whole run timeout */
+const MAX_HUNG_MUTANTS = 3;
+/** constants this many lines from an untaken branch side count as near it */
+const NEAR_LINES = 3;
 
 export interface FocusReport {
   focus: Focus;
@@ -494,6 +554,8 @@ export interface ExploreReport {
   /** solver use during this call */
   solver: SolverStats;
   coverage: { sites: number; sidesCovered: number; sidesTotal: number };
+  /** with mutation: what this call's mutated inputs did */
+  mutation?: MutationStats;
   frontier: Record<SideStatus, number>;
   focus?: FocusReport;
 }
@@ -669,6 +731,16 @@ export class Session {
   #concreteStale = true;
   // search
   #coveredSides = 0;
+  /** branch sides executed by some run (see SymTrace.cov) */
+  #edges = new Set<number>();
+  // mutation
+  readonly mutationStats: MutationStats = { run: 0, kept: 0, edges: 0 };
+  #rng: Rng | undefined;
+  /** mutants made of each seed run */
+  #mutantsOf = new Map<number, number>();
+  /** the first run that may be a seed: earlier ones predate an assumption */
+  #seedsFrom = 0;
+  #constantsByFile = new Map<string, Constant[]>();
   /** failed attempts per "site|dir" */
   readonly sideAttempts = new Map<string, number>();
   /** attempts without the loops per "site|dir" */
@@ -749,6 +821,8 @@ export class Session {
       refineRounds: o.refineRounds ?? 0,
       refineHints: o.refineHints ?? true,
       refineCandidates: o.refineCandidates ?? 8,
+      mutate: o.mutate ?? true,
+      mutateSeed: o.mutateSeed ?? 1,
       cache: o.cache ?? true,
       cacheDir: path.resolve(
         o.cacheDir ?? (o.ledgerDir ? path.join(o.ledgerDir, "cache") : path.join(process.cwd(), ".concolic", "cache")),
@@ -861,6 +935,9 @@ export class Session {
     this.#map = map;
     this.#mapDir = mapDir;
     this.#siteKeys.clear();
+    // coverage keys name places in the old bundle
+    this.#edges.clear();
+    this.#constantsByFile.clear();
     this.schema = schema;
     this.#replayBundle = undefined;
     // items that failed under the old bundle may be reachable now
@@ -892,7 +969,11 @@ export class Session {
       this.assumptions.pop();
       throw new AssumptionError(`unsatisfiable together with the current assumptions: ${expr}`);
     }
-    return { assumption: a, seed: await this.runInput(seed) };
+    const run = await this.runInput(seed);
+    // mutants keep the variables assumptions speak about, so only runs that
+    // satisfy them may be mutated
+    this.#seedsFrom = run.id;
+    return { assumption: a, seed: run };
   }
 
   /** Drops an assumption and reopens frontier items it had blocked. */
@@ -972,7 +1053,14 @@ export class Session {
       t: performance.now() - this.#created,
       sym,
       translators: new Map(),
+      newEdges: 0,
     };
+    for (const k of sym?.cov ?? []) {
+      if (this.#edges.has(k)) continue;
+      this.#edges.add(k);
+      rec.newEdges++;
+    }
+    this.mutationStats.edges = this.#edges.size;
     this.runs.push(rec);
     if (sym) {
       for (const [site, taken] of rec.decisions) this.#noteSite(site, taken);
@@ -1260,15 +1348,21 @@ export class Session {
     return !!at && at[0] === item.site && at[1] === item.dir;
   }
 
-  #noteFinding(rec: RunRecord): void {
-    if (rec.status === "return") return;
-    const loc = this.#errorLocation(rec.error?.stack);
-    const msg = rec.error?.message?.replace(/-?\d+(\.\d+)?/g, "N");
+  /** what tells findings apart, and where the failure was */
+  #findingKey(status: string, error: RunResult["error"]): { key: string; loc: SourceLoc | undefined } {
+    const loc = this.#errorLocation(error?.stack);
+    const msg = error?.message?.replace(/-?\d+(\.\d+)?/g, "N");
     const where = loc ? `${path.relative(process.cwd(), loc.file)}:${loc.line}:${loc.column}` : "";
     // same error type thrown at the same place is one finding, whatever the
     // message says (messages often embed input values); without a location
     // the normalized message tells findings apart
-    const key = where ? `${rec.status}|${rec.error?.name ?? ""}|${where}` : `${rec.status}|${rec.error?.name ?? ""}|${msg ?? ""}`;
+    const key = where ? `${status}|${error?.name ?? ""}|${where}` : `${status}|${error?.name ?? ""}|${msg ?? ""}`;
+    return { key, loc };
+  }
+
+  #noteFinding(rec: RunRecord): void {
+    if (rec.status === "return") return;
+    const { key, loc } = this.#findingKey(rec.status, rec.error);
     const f = this.findingsByKey.get(key);
     if (f) {
       f.count++;
@@ -2330,6 +2424,148 @@ export class Session {
     return true;
   }
 
+  // ---- mutation ----------------------------------------------------------
+
+  /** executed something first, or is where seeds start */
+  #isSeed(r: RunRecord): boolean {
+    return !!r.sym && (r.newEdges > 0 || r.id === this.#seedsFrom);
+  }
+
+  /**
+   * The run to mutate next, among those that executed something first: the
+   * more untaken sides its path passes (and the more those guard) and the
+   * fewer mutants it had, the better; the newest among equals.
+   */
+  #pickSeed(): RunRecord | undefined {
+    let best: RunRecord | undefined;
+    let bestWeight = 0;
+    for (let i = this.#seedsFrom; i < this.runs.length; i++) {
+      const r = this.runs[i]!;
+      if (!this.#isSeed(r)) continue;
+      const untaken = new Set<string>();
+      let gain = 0;
+      for (const [site, taken] of r.decisions) {
+        if (this.sites.get(site)?.covered[taken ? 0 : 1] || untaken.has(`${site}|${!taken}`)) continue;
+        untaken.add(`${site}|${!taken}`);
+        gain += 1 + this.#gain(site, !taken);
+      }
+      const weight = (1 + gain) / (1 + (this.#mutantsOf.get(r.id) ?? 0) / SEED_HALF_LIFE);
+      if (weight >= bestWeight) {
+        best = r;
+        bestWeight = weight;
+      }
+    }
+    return best;
+  }
+
+  #constants(file: string): Constant[] {
+    let list = this.#constantsByFile.get(file);
+    if (!list) {
+      try {
+        list = file.includes("/node_modules/") || file.startsWith(SHIMS_DIR) ? [] : constants(file);
+      } catch {
+        list = [];
+      }
+      this.#constantsByFile.set(file, list);
+    }
+    return list;
+  }
+
+  /** constants to mutate `seed` with: those near what it ran into, and all */
+  #dictionaries(seed: RunRecord): { near: Dictionary; all: Dictionary } {
+    const dictionary = (values: Iterable<string | number>): Dictionary => {
+      const unique = [...new Set(values)];
+      return {
+        strings: unique.filter((v): v is string => typeof v === "string" && v !== ""),
+        numbers: unique.filter((v): v is number => typeof v === "number" && Number.isFinite(v)),
+      };
+    };
+    // what its branches compared the input with
+    const near: (string | number)[] = [...(seed.sym?.strs ?? [])];
+    for (const n of seed.sym?.nodes ?? []) if (n && n[0] === SymOp.NUM) near.push(toNumber(n[4]));
+    // and what is written next to the sides it did not take
+    for (const [site, taken] of seed.decisions) {
+      const s = this.sites.get(site);
+      if (!s?.source || s.covered[taken ? 0 : 1]) continue;
+      for (const c of this.#constants(s.source.file)) {
+        if (Math.abs(c.line - s.source.line) <= NEAR_LINES) near.push(c.value);
+      }
+    }
+    const all = this.sources().flatMap((f) => this.#constants(f).map((c) => c.value));
+    return { near: dictionary(near), all: dictionary(all) };
+  }
+
+  /** the seed's input, with a slot for every mocked value its run read */
+  #mutationBase(seed: RunRecord): RunInput {
+    const base = structuredClone(seed.input);
+    for (const v of seed.sym?.vars ?? []) {
+      const root = parseVarName(v.name)?.root;
+      if (root?.kind !== "mock") continue;
+      const mock = this.schema.mocks?.find((m) => m.exportName === root.name);
+      if (!mock) continue;
+      const calls = (base.mocks[root.name] ??= []);
+      while (calls.length <= root.call) calls.push(defaultValue(mock.returns));
+    }
+    return base;
+  }
+
+  /**
+   * Runs one round of mutated inputs, untraced. One that executes a new
+   * branch side or fails in a new way is run again traced, which adds it to
+   * the tree like any other run. Returns how many mutants ran and how many
+   * were kept. Which inputs a round runs depends on its size and the seed, not
+   * on timing.
+   */
+  async #mutateRound(deadline: number, maxRuns: number): Promise<{ ran: number; kept: number }> {
+    this.#rng ??= seededRng(this.opts.mutateSeed);
+    const frozen = new Set(this.assumptions.flatMap((a) => a.compiled.vars.map((v) => v.name)));
+    let ran = 0;
+    let kept = 0;
+    let hung = 0;
+    for (let done = 0; done < MUTANTS_PER_ROUND; done += MUTANTS_PER_SEED) {
+      if (hung >= MAX_HUNG_MUTANTS || performance.now() >= deadline || this.runs.length >= maxRuns) break;
+      const seed = this.#pickSeed();
+      if (!seed) break;
+      this.#mutantsOf.set(seed.id, (this.#mutantsOf.get(seed.id) ?? 0) + MUTANTS_PER_SEED);
+      const ctx: MutateContext = {
+        schema: this.schema,
+        ...this.#dictionaries(seed),
+        others: this.runs.slice(this.#seedsFrom).filter((r) => this.#isSeed(r)).map((r) => r.input),
+        frozen,
+        rng: this.#rng,
+      };
+      const base = this.#mutationBase(seed);
+      const batch: RunInput[] = [];
+      for (let k = 0; k < MUTANTS_PER_SEED; k++) {
+        const m = mutate(base, ctx);
+        if (m) batch.push(m);
+      }
+      const results = await Promise.all(
+        batch.map((m) => this.#pool.run({ ...m, concrete: true } as RunInput, { timeoutMs: this.opts.runTimeoutMs, checkpoints: [] })),
+      );
+      for (const [k, r] of results.entries()) {
+        this.runMs += r.ms;
+        this.mutationStats.run++;
+        ran++;
+        if (r.status === "timeout" || r.status === "hang") hung++;
+        const fresh = (r.sym?.cov ?? []).filter((e) => !this.#edges.has(e));
+        const failure = r.status !== "return" && !this.findingsByKey.has(this.#findingKey(r.status, r.error).key);
+        const keep = (fresh.length > 0 || failure) && this.runs.length < maxRuns;
+        metrics.mutants.inc({ target: this.target, result: keep ? "kept" : "dropped" });
+        if (!keep) continue;
+        kept++;
+        this.mutationStats.kept++;
+        await this.runInput(batch[k]!);
+        // seen, even if the traced run went another way
+        for (const e of fresh) this.#edges.add(e);
+        this.mutationStats.edges = this.#edges.size;
+      }
+    }
+    return { ran, kept };
+  }
+
+  // ---- exploring ---------------------------------------------------------
+
   /** Explores until the frontier is exhausted or a budget runs out. */
   async explore(o: ExploreOptions = {}): Promise<ExploreReport> {
     const strategy = o.strategy ?? (this.focus ? "directed" : "coverage");
@@ -2352,6 +2588,33 @@ export class Session {
     let tried = 0;
     let progressAt = 0;
     let progressRun = this.runs.length;
+    // Mutation starts once solving alone has stalled (see #plateaued), so
+    // until then exploration is the same as without it. From there a round
+    // comes every `every` solver items: sooner while rounds find things, later
+    // while they do not. Where exploration would stop, one comes after every
+    // item, until `idle` mutants in a row found nothing.
+    const mutating = this.opts.mutate;
+    const mutation0 = { ...this.mutationStats };
+    let started = false;
+    let every = ITEMS_PER_ROUND;
+    let roundAt = 0;
+    let found = false;
+    let idle = 0;
+    const start = () => {
+      started = true;
+      // the first round is due at once
+      roundAt = tried - every;
+    };
+    const spent = () => idle >= (found ? DRY_AFTER_A_FIND : DRY_BEFORE_A_FIND) * plateauRuns;
+    /** false when there was nothing to run */
+    const round = async (): Promise<boolean> => {
+      const { ran, kept } = await this.#mutateRound(t0 + timeMs, runs0 + maxRuns);
+      every = kept ? Math.max(MIN_ITEMS_PER_ROUND, every >> 1) : Math.min(MAX_ITEMS_PER_ROUND, every * 2);
+      roundAt = tried;
+      found ||= kept > 0;
+      idle = kept ? 0 : idle + ran;
+      return ran > 0;
+    };
     while (true) {
       if (this.runs.length - runs0 >= maxRuns) {
         stopped = "maxRuns";
@@ -2367,13 +2630,21 @@ export class Session {
         progressAt = tried;
         progressRun = this.runs.length;
       }
-      if (o.stopWhen === "plateau" && this.#plateaued(this.runs.length - progressRun, tried - progressAt, plateauRuns, hardPass)) {
+      const plateaued =
+        (o.stopWhen === "plateau" || (mutating && !started)) &&
+        this.#plateaued(this.runs.length - progressRun, tried - progressAt, plateauRuns, hardPass);
+      /** only mutation may keep exploration going */
+      const ending = plateaued && o.stopWhen === "plateau";
+      if (ending) {
         const fr = this.focusReport();
         if (fr && fr.fullyCovered < fr.branches && (await this.#relax())) {
           progressAt = tried;
           progressRun = this.runs.length;
           continue;
         }
+      }
+      if (plateaued && mutating && !started) start();
+      else if (ending && (!started || spent())) {
         stopped = "plateau";
         break;
       }
@@ -2406,6 +2677,8 @@ export class Session {
       if (!batch.size) {
         const fr = this.focusReport();
         if (fr && fr.fullyCovered < fr.branches && (await this.#relax())) continue;
+        if (mutating && !started) start();
+        if (started && !spent() && (await round())) continue;
         break;
       }
       const items = [...batch];
@@ -2429,6 +2702,13 @@ export class Session {
         const k = `${item.site}|${item.dir}`;
         this.sideAttempts.set(k, (this.sideAttempts.get(k) ?? 0) + 1);
       }
+      if (started && (ending || tried - roundAt >= every) && this.runs.length - runs0 < maxRuns) {
+        // nothing left to mutate: the solver's plateau stands
+        if (!(await round()) && ending) {
+          stopped = "plateau";
+          break;
+        }
+      }
     }
 
     const fresh = [...this.findingsByKey.values()].filter(
@@ -2450,6 +2730,15 @@ export class Session {
       engineDivergent: fresh.filter((f) => f.v8?.verdict === "divergent"),
       solver: statsDelta(this.solverStats, stats0),
       coverage: this.coverageSummary(),
+      ...(mutating
+        ? {
+            mutation: {
+              run: this.mutationStats.run - mutation0.run,
+              kept: this.mutationStats.kept - mutation0.kept,
+              edges: this.#edges.size,
+            },
+          }
+        : {}),
       frontier: this.frontierSummary(),
       focus: this.focusReport(),
     };

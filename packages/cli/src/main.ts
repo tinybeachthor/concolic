@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // concolic ci [--config concolic.config.json] [--base origin/main] [--budget seconds]
-//             [--junit file.xml] [--metrics file.prom] [--workers n|auto]
+//             [--junit file.xml] [--metrics file.prom] [--workers n|auto] [--no-mutate]
 import { appendFileSync, writeFileSync } from "node:fs";
 import { configPath, loadConfig, runCi } from "./ci.ts";
 import { junit, markdown } from "./report.ts";
@@ -12,7 +12,7 @@ const flag = (name: string) => {
 };
 
 if (cmd !== "ci") {
-  console.error("usage: concolic ci [--config file] [--base ref] [--budget seconds] [--junit file] [--metrics file] [--workers n|auto]");
+  console.error("usage: concolic ci [--config file] [--base ref] [--budget seconds] [--junit file] [--metrics file] [--workers n|auto] [--no-mutate]");
   process.exit(2);
 }
 
@@ -21,6 +21,7 @@ try {
   const config = loadConfig(configPath(root, flag("--config")));
   const workers = flag("--workers");
   if (workers) config.workers = workers === "auto" ? "auto" : Number(workers);
+  if (rest.includes("--no-mutate")) config.mutate = false;
   const report = await runCi({
     config,
     root,

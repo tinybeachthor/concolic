@@ -38,8 +38,10 @@ const __altOf = (node, v) => node.alts.findIndex((a) =>
   a.kind === "boolean" ? typeof v === "boolean"
   : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
 const __dflt = (a) => a.kind === "boolean" ? false : a.example !== undefined ? a.example : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
-// inputs the controller runs concrete (not traced): variable names
+// inputs the controller runs concrete (not traced): variable names, or all
 let __concrete = null;
+const __ALL = { has: () => true };
+const __concreteOf = (c) => c === true ? __ALL : c ? new Set(c) : null;
 const __c = (name) => __concrete !== null && __concrete.has(name);
 function __sym(node, path, v) {
   switch (node.kind) {
@@ -98,19 +100,24 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     lines.push(`const __mocks = ${JSON.stringify(mocks)};`);
     lines.push(`let __mockInput = {};`);
     lines.push(`const __mockCalls = {};`);
-    lines.push(`globalThis.__ccMock = (name) => {
+    // building inputs is not the target's doing: its branches stay out of coverage
+    lines.push(`const __quiet = (make) => { __cc.symCover(false); const v = make(); __cc.symCover(true); return v; };`);
+    lines.push(`globalThis.__ccMock = (name) => __quiet(() => {
   const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
   const m = __mocks[name];
   // a resumed run gets the new input here (see sym_resume in the engine)
   const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
-  if (__cc.resumeInput) __concrete = __cc.resumeInput.concrete ? new Set(__cc.resumeInput.concrete) : null;
+  if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
   const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
   return m.async ? Promise.resolve(v) : v;
-};`);
+});`);
     lines.push(`__cc.entry = (input) => {
-  __mockInput = input.mocks ?? {};
-  __concrete = input.concrete ? new Set(input.concrete) : null;
-  return f(...__params.map((p, i) => __sym(p.node, p.varName, input.args[i])));
+  const args = __quiet(() => {
+    __mockInput = input.mocks ?? {};
+    __concrete = __concreteOf(input.concrete);
+    return __params.map((p, i) => __sym(p.node, p.varName, input.args[i]));
+  });
+  return f(...args);
 };`);
   } else {
     lines.push(`__cc.entry = (input) => f(...input.args.map((v) => (v !== null && typeof v === "object" && v.$undefined === true ? undefined : v)));`);

@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { runCi, type CiConfig } from "../src/ci.ts";
 import { parseUnifiedDiff } from "../src/diff.ts";
@@ -28,6 +29,21 @@ const PARSE_V2 = `export function parse(s: string, n: number): number {
   return n;
 }
 `;
+
+// split is not modeled: only a mutated input gets past it
+const SPLIT = `export function run(line: string): number {
+  if (line.split(":").length > 1) throw new Error("planted: split");
+  return 0;
+}
+`;
+
+/** a project with one target and no corpus yet */
+function project(config: CiConfig): string {
+  const root = mkdtempSync(path.join(tmpdir(), "concolic-ci-"));
+  writeFileSync(path.join(root, "split.ts"), SPLIT);
+  writeFileSync(path.join(root, "concolic.config.json"), JSON.stringify(config));
+  return root;
+}
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
@@ -87,5 +103,23 @@ describe("concolic ci", () => {
 
     expect(markdown(second)).toContain("planted: boom");
     expect(junit(second)).toMatch(/<testsuite name="concolic" tests="2" failures="1"/);
+  });
+
+  const split: CiConfig = { targets: ["split.ts#run"], budgetSeconds: 20 };
+
+  it("mutates inputs unless the config says not to", async () => {
+    const messages = async (config: CiConfig) => {
+      const report = await runCi({ config, root: project(config) });
+      return report.targets[0]!.failing.map((f) => f.message);
+    };
+    expect(await messages(split)).toEqual(["planted: split"]);
+    expect(await messages({ ...split, mutate: false })).toEqual([]);
+  });
+
+  it("takes --no-mutate on the command line", () => {
+    const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+    const status = (...flags: string[]) => spawnSync(process.execPath, [main, "ci", ...flags], { cwd: project(split), encoding: "utf8" }).status;
+    expect(status()).toBe(1);
+    expect(status("--no-mutate")).toBe(0);
   });
 });

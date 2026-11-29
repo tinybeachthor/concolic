@@ -87,6 +87,16 @@ uint32_t sym_presence(uint32_t id);
 
 /* condition `e` evaluated to `taken` at bundle position line:col (pc in fn) */
 void sym_branch(int line, int col, uint32_t pc, uint32_t e, int taken);
+/* ---- coverage of every conditional jump, symbolic condition or not ------ */
+/* The trace only has branches on symbolic data. Where symbolic tracking is
+   lost, or code branches on values derived from the input, this is what tells
+   the controller that a run got somewhere new. */
+#define SYM_COV_SIZE (1u << 16)
+/* on while a run executes the target (not while it builds the inputs) */
+extern bool sym_cov_on;
+/* counts one execution of the branch side hashed to `key` */
+void sym_cover(uint32_t key);
+
 /* informational: symbolic data was lost or not modeled at line:col */
 void sym_event(const char *kind, const char *detail, int line, int col);
 
@@ -125,7 +135,8 @@ typedef struct SymHostHooks {
 void JS_SymSetHostHooks(const SymHostHooks *hooks);
 
 /* {"vars":[..],"nodes":[..],"strs":[..],"trace":[..],"events":[..],
-    "truncated":b} */
+    "cov":[..],"truncated":b}; each cov entry is slot * 8 + hit class
+    (1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+ executions) */
 void sym_dump_json(FILE *f);
 
 /* Functions from the file `name` (the JS prelude) are not traced: branches
