@@ -8,6 +8,7 @@ import { compare, parseLog } from "../../../scripts/bench-queries.ts";
 import { BvUnsupported, checkBv, encodeBv } from "../src/bvenc.ts";
 import { Solver } from "../src/solver.ts";
 import { strLit } from "../src/sym.ts";
+import { random } from "./traces.ts";
 
 let z3: Solver;
 let bv: Solver;
@@ -51,6 +52,19 @@ const FORMULAS = [
   `(= (str.++ |x| |y|) (str.++ |y| |x|))`,
   `(= (str.from_code (+ |n| 95)) (str.at |x| 0))`,
   `(< (str.len (str.++ |x| (str.substr |y| 1 |n|))) |n|)`,
+  // loops: nested, of a nullable body, with a lower bound, beyond the length
+  `(str.in_re |x| ((_ re.loop 0 3) ((_ re.loop 1 2) (str.to_re "a"))))`,
+  `(str.in_re |x| ((_ re.loop 3 5) (re.opt (str.to_re "ab"))))`,
+  `(str.in_re |x| ((_ re.loop 2 4) (re.range "a" "b")))`,
+  `(str.in_re |x| ((_ re.loop 9 12) (re.opt (str.to_re "a"))))`,
+  `(str.in_re |x| (re.++ ((_ re.loop 1 2) (re.range "a" "b")) (str.to_re "18")))`,
+  // slices that start before or past the string, of concatenations
+  `(= (str.substr |x| (- |n| 2) 3) |y|)`,
+  `(= (str.len (str.substr |x| (+ |n| 20) 2)) 0)`,
+  `(= (str.substr (str.++ |x| "-" |y|) |n| 3) "a-b")`,
+  `(= (str.at (str.++ |y| |x| |y|) (+ |n| (str.len |y|))) "b")`,
+  `(str.suffixof (str.++ |y| "b") (str.++ |x| |y| "b"))`,
+  `(str.suffixof (str.++ |x| |y|) (str.++ |y| |x|))`,
 ];
 
 const ALPHABET = ["", "a", "b", "ab", "ba", "aab", "1", "18", "2", "b18a", "abab", "bab"];
@@ -129,6 +143,61 @@ describe("bit-vector encoding", () => {
     expect(() => encodeBv(["(declare-const |s| String)"], [["(= |s| \"a\")"]], [])).toThrow(BvUnsupported);
     expect(() => encodeBv(["(declare-const |r| Real)"], [["(> |r| 0.5)"]], [])).toThrow(BvUnsupported);
     expect(() => encodeBv(DECLS, [[...BOUNDS, `(= (str.replace |x| "a" "b") |y|)`]], [])).toThrow(BvUnsupported);
+  });
+
+  // offsets and lengths on both sides of the shifter's stage boundaries
+  it("reads long strings at any offset as the string theory does", async () => {
+    const sizes = [0, 1, 7, 8, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 49, 63, 64, 65];
+    const r = random(7);
+    const int = (n: number) => (n < 0 ? `(- ${-n})` : `${n}`);
+    const text = (len: number) => Array.from({ length: len }, () => r.pick(["a", "b", "-"])).join("");
+    const terms: [string, "String" | "Int" | "Bool"][] = [
+      [`(str.substr (str.++ |x| |y|) |n| |m|)`, "String"],
+      [`(str.substr |x| (- |n| |m|) 5)`, "String"],
+      [`(str.at (str.++ |y| "-" |x| |y|) |n|)`, "String"],
+      [`(str.substr (str.++ |x| |y|) (str.indexof |x| "-" |m|) 4)`, "String"],
+      [`(str.indexof (str.++ |x| |y| |x|) (str.substr |y| |m| 2) |n|)`, "Int"],
+      [`(str.suffixof (str.substr |x| |n| |m|) (str.++ |y| |x|))`, "Bool"],
+      [`(str.suffixof |y| (str.++ |x| (str.substr |y| 0 |n|)))`, "Bool"],
+      [`(str.in_re (str.++ |x| |y|) ((_ re.loop 0 61) (re.union (str.to_re "a") (str.to_re "-"))))`, "Bool"],
+    ];
+    for (let i = 0; i < 60; i++) {
+      const [term, sort] = terms[i % terms.length]!;
+      const x = text(r.pick(sizes));
+      const y = text(r.pick(sizes));
+      const near = () => r.pick([-1, 0, 1, x.length, x.length + y.length, r.pick(sizes)]) + r.int(-1, 1);
+      const [n, m] = [near(), near()];
+      const decls = [...DECLS, "(declare-const |m| Int)"];
+      // the bounds leave room beyond the values, which are then pinned
+      const pins = [
+        `(<= (str.len |x|) ${x.length + r.int(0, 9)})`,
+        `(<= (str.len |y|) ${y.length + r.int(0, 9)})`,
+        "(and (<= (- 3) |n|) (<= |n| 200))",
+        "(and (<= (- 3) |m|) (<= |m| 200))",
+        `(= |x| ${strLit(x)})`,
+        `(= |y| ${strLit(y)})`,
+        `(= |n| ${int(n)})`,
+        `(= |m| ${int(m)})`,
+      ];
+      const value = (await z3.check([...decls, `(declare-const |v| ${sort})`], [...pins, `(= |v| ${term})`], ["|v|"], { cores: false }))
+        .model.get("|v|")!;
+      const lit = typeof value === "string" ? strLit(value) : typeof value === "boolean" ? String(value) : int(value);
+      for (const [f, want] of [[`(= ${term} ${lit})`, "sat"], [`(not (= ${term} ${lit}))`, "unsat"]] as const) {
+        const got = (await checkBv(bv, decls, [[...pins, f]], [], { cores: false }))[0]!.status;
+        expect(`${f} x=${x} y=${y} n=${n} m=${m}: ${got}`).toBe(`${f} x=${x} y=${y} n=${n} m=${m}: ${want}`);
+      }
+    }
+  }, 120_000);
+
+  it("encodes a bounded repetition in space linear in its count", () => {
+    // a domain label: letters, then up to 61 letters or dashes, then a letter
+    const letter = `(re.range "a" "z")`;
+    const re = `(re.++ ${letter} (re.opt (re.++ ((_ re.loop 0 61) (re.union ${letter} (str.to_re "-"))) ${letter})))`;
+    const size = (max: number) => {
+      const q = encodeBv(["(declare-const |s| String)"], [[`(<= (str.len |s|) ${max})`, `(str.in_re |s| ${re})`]], []);
+      return [...q.declarations, ...q.layers[0]!].reduce((n, x) => n + x.length, 0);
+    };
+    expect(size(48)).toBeLessThan(1_000_000);
   });
 
   it("agrees with the string theory on logged queries", async () => {

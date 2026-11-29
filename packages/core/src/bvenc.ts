@@ -118,6 +118,7 @@ const implies = (a: string, b: string): string => or(not(a), b);
 // ---- strings ---------------------------------------------------------------
 
 const CHAR_W = 16;
+const CHAR_SORT = `(_ BitVec ${CHAR_W})`;
 const ZERO_CHAR = bvLit(0n, CHAR_W);
 const charLit = (c: number) => bvLit(BigInt(c), CHAR_W);
 
@@ -131,21 +132,6 @@ interface StrT {
   at(k: number): string;
   /** the literal value, when constant */
   lit?: string;
-}
-
-/** code unit at symbolic position p (junk at or past len) */
-function atSym(enc: Encoder, s: StrT, p: IntT): string {
-  if (isConst(p)) return p.lo >= 0n && p.lo < BigInt(s.max) ? s.at(Number(p.lo)) : ZERO_CHAR;
-  const key = `${s.id}@${p.t}`;
-  const hit = enc.symMemo.get(key);
-  if (hit) return hit;
-  const from = Math.max(0, Number(maxB(p.lo, 0n)));
-  const to = Math.min(s.max - 1, Number(minB(p.hi, BigInt(s.max - 1))));
-  let body = ZERO_CHAR;
-  for (let k = to; k >= from; k--) body = ite(cmp("=", p, konst(BigInt(k))), s.at(k), body);
-  const name = enc.define(body, `(_ BitVec ${CHAR_W})`);
-  enc.symMemo.set(key, name);
-  return name;
 }
 
 function charInt(c: string): IntT {
@@ -244,10 +230,17 @@ class Nfa {
         lo = this.maxLen;
       }
       hi = Math.max(lo, Math.min(hi, this.maxLen));
-      const parts: SExpr[] = [];
-      for (let i = 0; i < lo; i++) parts.push(args[0]!);
-      for (let i = lo; i < hi; i++) parts.push(["re.opt", args[0]!]);
-      seq(parts);
+      // copies in a row, each from the lo-th on with a way out. (A chain of
+      // optional copies would let every state skip to every later copy:
+      // quadratically many moves to encode at each position.)
+      let cur = s;
+      for (let i = 0; i < hi; i++) {
+        const [x, y] = this.build(args[0]!);
+        if (i >= lo) this.eps[cur]!.push(f);
+        this.eps[cur]!.push(x);
+        cur = y;
+      }
+      this.eps[cur]!.push(f);
     } else unsupported(`regex ${JSON.stringify(h)}`);
     return [s, f];
   }
@@ -292,7 +285,8 @@ class Encoder {
   /** generated definitions, in dependency order */
   out: string[] = [];
   defined = new Map<string, string>();
-  symMemo = new Map<string, string>();
+  /** the stages of each shifter (see shifted) */
+  shifters = new Map<string, Map<string, string>>();
   strs = new Map<string, StrT>();
   nextId = 0;
   /** lambda parameters in scope */
@@ -333,7 +327,7 @@ class Encoder {
         if (k >= max) return ZERO_CHAR;
         let c = memo.get(k);
         if (c === undefined) {
-          c = this.define(at(k), `(_ BitVec ${CHAR_W})`);
+          c = this.define(at(k), CHAR_SORT);
           memo.set(k, c);
         }
         return c;
@@ -367,21 +361,60 @@ class Encoder {
     // offsets of each part (constant while every length before is)
     const offs: IntT[] = [konst(0n)];
     for (const p of ps) offs.push(this.nameInt(arith("bvadd", offs[offs.length - 1]!, p.len)));
+    const reads = ps.map((p, i) => this.shifted(p, offs[i]!, -1));
     return this.derived(len, max, (k) => {
       const K = konst(BigInt(k));
       let body = ZERO_CHAR;
       for (let i = ps.length - 1; i >= 0; i--) {
-        const p = ps[i]!;
-        const o = offs[i]!;
         // k lies in part i when o <= k < o + len_i
-        if (o.lo > BigInt(k)) continue;
-        const local = arith("bvsub", K, o);
-        const c = atSym(this, p, local);
+        if (offs[i]!.lo > BigInt(k)) continue;
         const inPart = cmp("bvslt", K, offs[i + 1]!);
-        body = ite(inPart, c, body);
+        if (inPart !== "false") body = ite(inPart, reads[i]!(k), body);
       }
       return body;
     });
+  }
+
+  /**
+   * s read at k + off (dir 1) or k - off (dir -1) for constant k, as a barrel
+   * shifter over the bits of off. All k share its stages, so reading n units
+   * takes O(n log(range of off)) terms, not one per unit and offset. Where
+   * the position falls outside s the unit is junk: no caller relies on it.
+   */
+  shifted(s: StrT, off: IntT, dir: 1 | -1): (k: number) => string {
+    const base = Number(off.lo);
+    if (isConst(off)) {
+      return (k) => {
+        const p = k + dir * base;
+        return p >= 0 ? s.at(p) : ZERO_CHAR;
+      };
+    }
+    // reading forward, an offset beyond s.max leaves s whatever k is
+    const top = dir > 0 ? Math.min(Number(off.hi), s.max) : Number(off.hi);
+    const bits = Math.max(0, top - base).toString(2).length;
+    const d = this.nameInt(arith("bvsub", off, konst(off.lo)));
+    const key = `${s.id} ${dir} ${base} ${off.t}`;
+    let stages = this.shifters.get(key);
+    if (!stages) this.shifters.set(key, (stages = new Map()));
+    const bit = (b: number) => this.define(`(= ((_ extract ${b} ${b}) ${d.t}) #b1)`, "Bool");
+    /** the unit at p + dir * (the low `level` bits of d) */
+    const stage = (level: number, p: number): string => {
+      const reach = 2 ** level - 1;
+      const [first, last] = dir > 0 ? [p, p + reach] : [p - reach, p];
+      if (last < 0 || first >= s.max) return ZERO_CHAR;
+      if (level === 0) return s.at(p);
+      const at = `${level} ${p}`;
+      let r = stages.get(at);
+      if (r === undefined) {
+        const b = level - 1;
+        r = stage(b, p);
+        // (d has no bits this high: they are zero)
+        if (b < d.w - 1) r = this.define(ite(bit(b), stage(b, p + dir * 2 ** b), r), CHAR_SORT);
+        stages.set(at, r);
+      }
+      return r;
+    };
+    return (k) => stage(bits, k + dir * base);
   }
 
   substr(s: StrT, i: IntT, n: IntT): StrT {
@@ -393,7 +426,10 @@ class Encoder {
     if (isConst(n)) max = Math.min(max, Math.max(0, Number(n.lo)));
     if (isConst(i)) max = Math.min(max, Math.max(0, s.max - Number(i.lo)));
     const tight: IntT = { ...len, lo: maxB(len.lo, 0n), hi: minB(len.hi, BigInt(max)) };
-    return this.derived(tight, max, (k) => atSym(this, s, arith("bvadd", i, konst(BigInt(k)))));
+    // units matter only in a valid slice, where 0 <= i < len(s)
+    const start =
+      isConst(i) || i.lo >= 0n ? i : iteInt(valid, { ...i, lo: 0n, hi: maxB(0n, minB(i.hi, BigInt(s.max))) }, konst(0n));
+    return this.derived(tight, max, this.shifted(s, this.nameInt(start), 1));
   }
 
   /** does t occur in s at position p (p constant) */
@@ -420,6 +456,18 @@ class Encoder {
     r = iteInt(inRange, r, konst(-1n));
     if (t.len.lo === 0n) r = iteInt(cmp("=", t.len, konst(0n)), iteInt(inRange, i, konst(-1n)), r);
     return this.nameInt(r);
+  }
+
+  suffixOf(t: StrT, s: StrT): string {
+    const fits = cmp("bvsle", t.len, s.len);
+    if (fits === "false") return fits;
+    // where t fits, it starts at a position that is not negative
+    const off = arith("bvsub", s.len, t.len);
+    const start = off.lo >= 0n ? off : iteInt(fits, { ...off, lo: 0n, hi: maxB(0n, off.hi) }, konst(0n));
+    const at = this.shifted(s, this.nameInt(start), 1);
+    const conds = [fits];
+    for (let k = 0; k < t.max; k++) conds.push(implies(cmp("bvslt", konst(BigInt(k)), t.len), `(= ${at(k)} ${t.at(k)})`));
+    return and(...conds);
   }
 
   contains(s: StrT, t: StrT): string {
@@ -471,12 +519,10 @@ class Encoder {
       clo.push([...seen]);
     }
     const accepting = new Set(clo.flatMap((c, q) => (c.includes(final) ? [q] : [])));
-    const movesFrom = new Map<number, { to: number; r: Ranges }[]>();
-    for (let q = 0; q < nfa.n; q++) {
-      const ms: { to: number; r: Ranges }[] = [];
-      for (const x of clo[q]!) for (const m of nfa.moves) if (m.from === x) ms.push({ to: m.to, r: m.r });
-      movesFrom.set(q, ms);
-    }
+    const own: { to: number; r: Ranges }[][] = Array.from({ length: nfa.n }, () => []);
+    for (const m of nfa.moves) own[m.from]!.push(m);
+    /** the moves a state or its epsilon successors make, each once */
+    const movesFrom = clo.map((c) => [...new Map(c.flatMap((x) => own[x]!.map((m) => [`${m.to} ${m.r}`, m] as const))).values()]);
     let cur = new Map<number, string>([[start, "true"]]);
     const accept: string[] = [];
     for (let p = 0; ; p++) {
@@ -486,8 +532,8 @@ class Encoder {
       const c = s.at(p);
       const next = new Map<number, string[]>();
       for (const [q, v] of cur) {
-        for (const m of movesFrom.get(q)!) {
-          const g = and(v, inRanges(c, m.r));
+        for (const m of movesFrom[q]!) {
+          const g = and(v, this.define(inRanges(c, m.r), "Bool"));
           if (g === "false") continue;
           const l = next.get(m.to) ?? [];
           l.push(g);
@@ -515,7 +561,7 @@ class Encoder {
     const digit = (k: number) => {
       const rem = `(bvurem (bvudiv ${N} ${bvLit(10n ** BigInt(k), w)}) ${bvLit(10n, w)})`;
       const unit = w >= CHAR_W ? `((_ extract ${CHAR_W - 1} 0) ${rem})` : `((_ zero_extend ${CHAR_W - w}) ${rem})`;
-      return this.define(`(bvadd ${unit} ${charLit(48)})`, `(_ BitVec ${CHAR_W})`);
+      return this.define(`(bvadd ${unit} ${charLit(48)})`, CHAR_SORT);
     };
     return this.derived(len, digits, (p) => {
       // position p of a len-digit number is digit len-1-p from the right
@@ -650,17 +696,8 @@ class Encoder {
         const s = this.str(a[1]!);
         return { k: "bool", t: this.occursAt(s, t, 0) };
       }
-      case "str.suffixof": {
-        const t = this.str(a[0]!);
-        const s = this.str(a[1]!);
-        const conds = [cmp("bvsle", t.len, s.len)];
-        const off = arith("bvsub", s.len, t.len);
-        for (let k = 0; k < t.max; k++) {
-          const eq = `(= ${atSym(this, s, arith("bvadd", off, konst(BigInt(k))))} ${t.at(k)})`;
-          conds.push(implies(cmp("bvslt", konst(BigInt(k)), t.len), eq));
-        }
-        return { k: "bool", t: and(...conds) };
-      }
+      case "str.suffixof":
+        return { k: "bool", t: this.suffixOf(this.str(a[0]!), this.str(a[1]!)) };
       case "str.<":
       case "str.<=":
         return { k: "bool", t: this.strLess(this.str(a[0]!), this.str(a[1]!), h === "str.<=") };
@@ -989,7 +1026,7 @@ export function encodeBv(declarations: string[], layers: string[][], vars: strin
       const lw = bitsFor(0n, BigInt(v.max!));
       decls.push(`(declare-const ${lenName(v.name)} (_ BitVec ${lw}))`);
       decls.push(`(assert (and (bvsle ${bvLit(BigInt(minLen(v)), lw)} ${lenName(v.name)}) (bvsle ${lenName(v.name)} ${bvLit(BigInt(v.max!), lw)})))`);
-      for (let k = 0; k < v.max!; k++) decls.push(`(declare-const ${charName(v.name, k)} (_ BitVec ${CHAR_W}))`);
+      for (let k = 0; k < v.max!; k++) decls.push(`(declare-const ${charName(v.name, k)} ${CHAR_SORT})`);
     }
   }
   for (const n of vars) {
