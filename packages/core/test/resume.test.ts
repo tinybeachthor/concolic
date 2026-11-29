@@ -149,7 +149,7 @@ describe("resume", () => {
   }
 
   // no resumed run may change a string after a read of it that has no shadow
-  for (const exp of ["readKey", "readLengthKey", "readDestructured"]) {
+  for (const exp of ["readKey", "readLengthKey", "readDestructured", "readForIn"]) {
     it(`matches re-running on ${exp}, reading a string without a shadow`, async () => {
       const o: Partial<SessionOptions> = { resume: true, verifyResumes: 1, checkpointInterval: 1, mutate: false };
       const { rep, mismatches } = await explore("resume.ts", exp, o, undefined, ["abcd"]);

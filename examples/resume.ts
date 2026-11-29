@@ -82,8 +82,9 @@ export function readConstant(s: string): string {
 }
 
 /*
- * Reads that give their result no shadow: with a string for a key, or by
- * destructuring. Each follows a branch, whose state can be resumed.
+ * Reads that give their result no shadow: with a string for a key, by
+ * destructuring, or by enumerating. Each follows a branch, whose state can be
+ * resumed.
  */
 
 export function readKey(s: string): string {
@@ -116,6 +117,16 @@ export function readDestructured(s: string): string {
   if (s.length === 2) r += "two";
   if (c === "x") r += "x";
   return r + c + n;
+}
+
+export function readForIn(s: string): string {
+  if (s === "q") return "q";
+  let keys = "";
+  for (const i in s as any) keys += i;
+  if (s.charCodeAt(0) !== 97) return "other";
+  let r = "";
+  if (s.length === 2) r += "two";
+  return r + keys;
 }
 
 /** Method lookups read nothing of the string, and s[1] keeps a shadow. */
