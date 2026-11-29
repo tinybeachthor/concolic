@@ -460,7 +460,11 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   logged queries the median sat answer drops from 24 ms to 5 ms, and most
   queries the string theories give up on (parsers re-reading what a serializer
   wrote) are decided. What the encoding does not cover (`str.replace`, reals,
-  bit-vector numbers) goes to the string theory. `bv: false` (or
+  bit-vector numbers) goes to the string theory, and so does a query whose
+  encoding passes 8 million characters of terms: reads from nested
+  concatenations take terms per level, so a path that builds strings one
+  character at a time can ask for gigabytes, which used to end the process.
+  On the benchmarks the largest encoding is about 1 million. `bv: false` (or
   `CONCOLIC_BV=0`) turns it off.
 - **No length limit**: the tiers' size bounds are where models are searched,
   not what is claimed. The large tier's strings start at 24 units, or 16 beyond
