@@ -281,6 +281,55 @@ export class SmtTranslator {
     return { decls: [...xs.map((x) => x.decl), ...funs], defs: xs.map((x) => x.def) };
   }
 
+  /**
+   * The constraints of a suspended state's pins, or null when one cannot be
+   * expressed. Pins of reads at constant indexes (see sym_pin_inside in the
+   * engine) only say how long a string is: one constraint per string states
+   * that, in every number sort.
+   */
+  pins(nodes: Iterable<number>): string[] | null {
+    const out: string[] = [];
+    /** string node -> the highest index read inside it */
+    const reads = new Map<number, number>();
+    for (const n of nodes) {
+      const read = this.#constantRead(n);
+      if (read) {
+        reads.set(read.str, Math.max(read.index, reads.get(read.str) ?? 0));
+        continue;
+      }
+      const c = this.branch(n, true);
+      if (c === null) return null;
+      out.push(c);
+    }
+    try {
+      for (const [str, index] of reads) out.push(`(< ${index} (str.len ${this.#str(this.term(str))}))`);
+    } catch (e) {
+      if (e instanceof Unsupported) return null;
+      throw e;
+    }
+    return out;
+  }
+
+  /**
+   * `node` as the pin of a read inside a string at a constant index: the
+   * string, and the index from the start that shows it to be as long (at(-1)
+   * shows what at(0) does).
+   */
+  #constantRead(node: number): { str: number; index: number } | null {
+    const nodes = this.trace.nodes;
+    const pin = nodes[node];
+    if (!pin || pin[0] !== SymOp.SNE) return null;
+    const read = nodes[pin[2]];
+    const empty = nodes[pin[3]];
+    if (!read || !empty || empty[0] !== SymOp.STR || this.trace.strs[toNumber(empty[4])] !== "") return null;
+    if (read[0] !== SymOp.STRAT && read[0] !== SymOp.STRIDX && read[0] !== SymOp.AT) return null;
+    const at = nodes[read[3]];
+    if (!at || at[0] !== SymOp.NUM) return null;
+    const i = toNumber(at[4]);
+    if (!Number.isInteger(i) || (i < 0 && read[0] !== SymOp.AT)) return null;
+    return { str: read[2], index: i < 0 ? -i - 1 : i };
+  }
+
   #sortName(sort: Sort): string {
     return sort === "BV" ? "(_ BitVec 64)" : sort;
   }

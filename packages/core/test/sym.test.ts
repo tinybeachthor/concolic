@@ -73,6 +73,33 @@ describe("SmtTranslator + Z3", () => {
   });
 });
 
+describe("pins", () => {
+  it("states reads inside a string at constant indexes as one length, in every number sort", () => {
+    // pins of s.charAt(2) and s.at(-4) being inside s
+    const t: SymTrace = {
+      vars: [{ name: "s", kind: SymKind.STR, node: 1, concrete: "abcd" }],
+      nodes: [
+        0,
+        [SymOp.VAR, SymKind.STR, 0, 0, 0],
+        [SymOp.NUM, SymKind.NUM, 0, 0, 2],
+        [SymOp.STRAT, SymKind.STR, 1, 2, 0],
+        [SymOp.STR, SymKind.STR, 0, 0, 0],
+        [SymOp.SNE, SymKind.BOOL, 3, 4, 0],
+        [SymOp.NUM, SymKind.NUM, 0, 0, -4],
+        [SymOp.AT, SymKind.STR, 1, 6, 0],
+        [SymOp.SNE, SymKind.BOOL, 7, 4, 0],
+      ],
+      strs: [""],
+      trace: [],
+      events: [],
+      truncated: false,
+    };
+    for (const sort of ["Int", "BV"] as const) {
+      expect(new SmtTranslator(t, sort).pins([5, 8])).toEqual(["(< 3 (str.len |s|))"]);
+    }
+  });
+});
+
 describe("string translation + Z3", () => {
   const solver = new Solver({ timeoutMs: 2000 });
   afterAll(() => solver.close());

@@ -30,3 +30,53 @@ export function viaMap(xs: number[]): number {
   if (xs.length === 0) return -1;
   return xs.map((x): number => (x > 5 ? 1 : 0)).reduce((a, b) => a + b, 0);
 }
+
+/*
+ * Reads of one character. Later branches move the index in or past the end of
+ * the string, where the read is NaN or undefined and depends on no input.
+ */
+
+export function readCharCode(s: string, i: number): string {
+  const c = s.charCodeAt(i);
+  if (s !== "ab") return "other";
+  let r = "";
+  if (c === 97) r += "first";
+  if (i > 5) r += "past";
+  if (c === 98) r += "second";
+  return r;
+}
+
+export function readAt(s: string, i: number): string {
+  const c = s.at(i);
+  if (s !== "ab") return "other";
+  let r = "";
+  if (c === "a") r += "first";
+  if (i > 5) r += "past";
+  if (i < -5) r += "before";
+  if (c === "b") r += "second";
+  return r;
+}
+
+export function readIndex(s: string, i: number): string {
+  const c = s[i];
+  if (s !== "ab") return "other";
+  let r = "";
+  if (c === "a") r += "first";
+  if (i > 5) r += "past";
+  if (c === "b") r += "second";
+  return r;
+}
+
+/** The same reads at constant indexes. */
+export function readConstant(s: string): string {
+  const c = s.charCodeAt(2);
+  const d = s.at(-4);
+  const e = s[1];
+  if (s.length > 5) return "long";
+  let r = "";
+  if (s.length < 2) r += "short";
+  if (c === 97) r += "a";
+  if (d === "b") r += "b";
+  if (e === "c") r += "c";
+  return r;
+}
