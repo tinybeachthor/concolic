@@ -10,10 +10,11 @@ const root = fileURLToPath(new URL("../../../", import.meta.url));
 const ex = (f: string) => path.join(root, "examples", f);
 const tmp = () => mkdtempSync(path.join(tmpdir(), "concolic-"));
 
-async function explore(file: string, exportName: string, o: Partial<SessionOptions>, mock?: [string, string]) {
+async function explore(file: string, exportName: string, o: Partial<SessionOptions>, mock?: [string, string], first?: unknown[]) {
   const s = await Session.create({ file: ex(file), exportName, ledgerDir: tmp(), ...o });
   try {
     if (mock) await s.mock(ex(mock[0]), mock[1]);
+    if (first) await s.runInput(first);
     const rep = await s.explore({ maxRuns: 400 });
     return { rep, findings: s.findings().map((f) => f.message).sort(), mismatches: s.resumeMismatches };
   } finally {
@@ -91,6 +92,25 @@ describe("resume", () => {
       expect(on.rep.resume!.resumed).toBeGreaterThan(0);
       expect(on.mismatches).toEqual([]);
       expect(on.rep.resume!.errors).toBe(0);
+    });
+  }
+
+  // a read has a shadow only inside the string: no resumed run may move one
+  // past the end or back
+  for (const [exp, first] of [
+    ["readCharCode"],
+    ["readAt"],
+    ["readIndex"],
+    // start inside the string, so states hold reads that later inputs shorten
+    ["readConstant", ["abcd"]],
+  ] as [string, unknown[]?][]) {
+    it(`matches re-running on ${exp}, reading past the end of a string`, async () => {
+      const o: Partial<SessionOptions> = { resume: true, verifyResumes: 1, checkpointInterval: 1, mutate: false };
+      const { rep, mismatches } = await explore("resume.ts", exp, o, undefined, first);
+      expect(mismatches).toEqual([]);
+      expect(rep.resume!.resumed).toBeGreaterThan(0);
+      expect(rep.resume!.errors).toBe(0);
+      expect(rep.coverage.sidesCovered).toBe(rep.coverage.sidesTotal);
     });
   }
 

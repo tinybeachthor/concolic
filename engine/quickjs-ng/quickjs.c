@@ -18217,6 +18217,15 @@ static void sym_checkpoint(JSContext *ctx, JSFunctionBytecode *b,
 /* records that v's symbolic value was used concretely (see sym_pin) */
 static void sym_pin_value(JSContext *ctx, JSValueConst v);
 
+/* charCodeAt(), at() and s[i] have a shadow only for a read inside the
+   string: past either end the result is NaN or undefined, which gets none (the
+   operands are pinned instead). So a read inside pins that a resumed run's
+   stays inside: `chr`, the read as a string, is "" past the end. */
+static void sym_pin_inside(uint32_t chr)
+{
+    sym_pin(sym_node(S_SNE, SK_BOOL, chr, sym_str("", 0)));
+}
+
 /* the function the harness is about to call with its rest arguments spread,
    how many there are, and the shadow of that count: OP_rest gives it to the
    array the function collects them in */
@@ -21425,6 +21434,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSValue val;
                 uint32_t node = 0;
+                JSValue operands[2]; /* the string and index, if node */
                 uint32_t otag = JS_VALUE_GET_TAG(sp[-2]);
                 bool two = opcode == OP_get_array_el2;
                 sf->cur_pc = pc;
@@ -21435,6 +21445,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     uint32_t si = sym_operand(ctx, sp[-1]);
                     if (ss && si)
                         node = sym_node(S_STRIDX, SK_STR, ss, si);
+                    if (node) {
+                        operands[0] = js_dup(sp[-2]);
+                        operands[1] = js_dup(sp[-1]);
+                    }
                 } else if (sym_value(sp[-1])) {
                     sym_record_event(ctx, otag == JS_TAG_OBJECT ? "symbolic-index" : "symbolic-key",
                                      sym_tag_is_string(JS_VALUE_GET_TAG(sp[-1])) ? "string key" : "number index");
@@ -21448,10 +21462,19 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = val;
                     sp--;
                 }
+                if (node) {
+                    if (sym_tag_is_string(JS_VALUE_GET_TAG(val))) {
+                        sym_pin_inside(node);
+                        sp[-1].sym = node;
+                    } else {
+                        sym_pin_value(ctx, operands[0]);
+                        sym_pin_value(ctx, operands[1]);
+                    }
+                    JS_FreeValue(ctx, operands[0]);
+                    JS_FreeValue(ctx, operands[1]);
+                }
                 if (unlikely(JS_IsException(val)))
                     goto exception;
-                if (node && sym_tag_is_string(JS_VALUE_GET_TAG(val)))
-                    sp[-1].sym = node;
             }
             BREAK;
         sym_post:
@@ -66279,11 +66302,14 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
             a = sym_index_arg(ctx, argc, argv, 0, sym_num(0));
             if (!s || !a)
                 return 0;
-            if (fn == (void *)js_string_charCodeAt)
-                return ret_int ? sym_node(S_CHARCODE, SK_NUM, s, a) : 0;
-            if (!ret_str)
-                return 0; /* at() out of range gives undefined */
-            return sym_node(fn == (void *)js_string_at ? S_AT : S_STRAT, SK_STR, s, a);
+            if (fn == (void *)js_string_charAt) /* "" past the end */
+                return ret_str ? sym_node(S_STRAT, SK_STR, s, a) : 0;
+            bool code = fn == (void *)js_string_charCodeAt;
+            if (!(code ? ret_int : ret_str))
+                return 0; /* past the end: the caller pins the operands */
+            uint32_t chr = sym_node(code ? S_STRAT : S_AT, SK_STR, s, a);
+            sym_pin_inside(chr);
+            return code ? sym_node(S_CHARCODE, SK_NUM, s, a) : chr;
         }
         if (fn == (void *)js_string_indexOf) {
             *modeled = true;

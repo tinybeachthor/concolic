@@ -2454,20 +2454,12 @@ export class Session {
     const before = ssym && st ? ssym.vars.filter((v) => (v.at ?? 0) <= st.depth) : [];
     if (st && stRun && ssym) {
       const trS = this.#translator(stRun, sort);
-      const extra: string[] = [];
-      let ok = true;
-      for (const n of pins) {
-        const c = trS.branch(n, true);
-        if (!c) {
-          ok = false; // a pin we cannot express: resuming would be unsound
-          break;
+      // null: a pin we cannot express, so resuming would be unsound
+      const extra = trS.pins(pins);
+      if (extra) {
+        for (const v of before) {
+          if (isStructuralVar(this.schema, v.name)) extra.push(`(= ${smtVarName(v.name)} ${literalFor(v.kind, v.concrete, sort)})`);
         }
-        extra.push(c);
-      }
-      for (const v of before) {
-        if (isStructuralVar(this.schema, v.name)) extra.push(`(= ${smtVarName(v.name)} ${literalFor(v.kind, v.concrete, sort)})`);
-      }
-      if (ok) {
         resumeExtra = extra;
         resumeTr = trS;
         const declared = new Set(vars.map((v) => v.name));
