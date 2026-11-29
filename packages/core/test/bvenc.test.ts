@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compare, parseLog } from "../../../scripts/bench-queries.ts";
-import { BvUnsupported, checkBv, encodeBv } from "../src/bvenc.ts";
-import { Solver } from "../src/solver.ts";
+import { BvUnsupported, checkBv, encodeBv, proveBv } from "../src/bvenc.ts";
+import { createBvSolver, Solver, type SmtSolver } from "../src/solver.ts";
 import { strLit } from "../src/sym.ts";
 import { random } from "./traces.ts";
 
@@ -215,4 +215,131 @@ describe("bit-vector encoding", () => {
     expect(problems).toEqual([]);
     expect(decided).toBeGreaterThan(queries.length * 0.9);
   }, 120_000);
+});
+
+describe("open-tail proofs", () => {
+  // the portfolio sessions use: it matters for the many checks below
+  let fast: SmtSolver;
+  beforeAll(() => {
+    fast = createBvSolver({ timeoutMs: 1000 });
+  });
+  afterAll(() => fast.close());
+
+  const STRINGS = ["(declare-const |x| String)", "(declare-const |y| String)", "(declare-const |n| Int)", "(declare-const |m| Int)"];
+  const RANGE = ["(and (<= (- 3) |n|) (<= |n| 2000))", "(and (<= (- 3) |m|) (<= |m| 2000))"];
+  const int = (n: number) => (n < 0 ? `(- ${-n})` : `${n}`);
+  const TERMS: [string, "String" | "Int" | "Bool"][] = [
+    [`(str.len (str.++ |x| |y| |x|))`, "Int"],
+    [`(str.substr (str.++ |x| |y|) |n| |m|)`, "String"],
+    [`(str.substr (str.substr |x| |n| 400) |m| 6)`, "String"],
+    [`(str.at (str.++ |y| "-" |x| |y|) |n|)`, "String"],
+    [`(str.to_code (str.at |x| |n|))`, "Int"],
+    [`(str.indexof |x| "-" |n|)`, "Int"],
+    [`(str.indexof (str.++ |x| |y| |x|) (str.substr |y| |m| 2) |n|)`, "Int"],
+    [`(str.indexof (str.++ "k=" |x|) |y| 0)`, "Int"],
+    [`(str.substr |x| (str.indexof |x| "-" |m|) 4)`, "String"],
+    [`(str.contains |x| "a-b")`, "Bool"],
+    [`(str.contains (str.++ |x| ";" |y|) |y|)`, "Bool"],
+    [`(str.prefixof |y| |x|)`, "Bool"],
+    [`(str.suffixof "ab" |x|)`, "Bool"],
+    [`(str.suffixof (str.substr |x| |n| |m|) (str.++ |y| |x|))`, "Bool"],
+    [`(str.suffixof |y| (str.++ |x| (str.substr |y| 0 |n|)))`, "Bool"],
+    [`(= |x| |y|)`, "Bool"],
+    [`(= (str.++ |x| |y|) (str.++ |y| |x|))`, "Bool"],
+    [`(= (str.++ |x| "-") (str.++ |y| "-"))`, "Bool"],
+    [`(str.< (str.++ |x| "-") |y|)`, "Bool"],
+    [`(str.<= |y| |x|)`, "Bool"],
+    [`(str.< |x| |y|)`, "Bool"],
+    [`(str.<= (str.++ |y| "a") (str.substr |x| 0 |n|))`, "Bool"],
+    [`(str.in_re |x| (re.* (re.union (str.to_re "a") (str.to_re "-"))))`, "Bool"],
+    [`(str.in_re |x| (re.++ (re.* re.allchar) (str.to_re "b") (re.* re.allchar)))`, "Bool"],
+    [`(str.in_re |x| (re.++ (str.to_re "a") re.all))`, "Bool"],
+    [`(str.in_re (str.++ |x| |y|) (re.++ (re.+ (re.range "a" "b")) (re.opt (str.to_re "-")) (re.* (re.range "-" "a"))))`, "Bool"],
+    [`(str.in_re |x| ((_ re.loop 2 30) (re.union (str.to_re "a") (str.to_re "ab"))))`, "Bool"],
+    [`(ite (> |n| 2) (str.++ |x| |y|) |y|)`, "String"],
+    [`(str.from_int (str.len |x|))`, "String"],
+    [`(str.from_code (+ (mod (str.len |y|) 30) 60))`, "String"],
+    [`(mod (- (str.len |x|) |n|) 7)`, "Int"],
+  ];
+
+  it("never refutes what some long strings satisfy", async () => {
+    const sizes = [0, 1, 2, 3, 4, 5, 11, 12, 13, 24, 33, 65];
+    const r = random(11);
+    const text = (len: number) => {
+      // runs of one unit make matches and equal prefixes likely; without
+      // them, a read at the wrong position shows
+      const unit = () => r.pick(["a", "a", "b", "-", "A"]);
+      const run = unit();
+      const runs = r.pick([0, 0.7, 0.95]);
+      return Array.from({ length: len }, () => (r.chance(runs) ? run : unit())).join("");
+    };
+    /** the second string: often equal to the first for a long way */
+    const other = (x: string) =>
+      r.pick([
+        () => x,
+        () => x + text(r.pick([1, 5, 20])),
+        () => x.slice(r.int(0, 3), r.int(3, 40)),
+        () => x.slice(0, -1) + "b",
+        () => text(r.pick(sizes)),
+        () => text(r.pick(sizes)),
+      ])();
+    let checked = 0;
+    for (let i = 0; i < 5 * TERMS.length; i++) {
+      const [term, sort] = TERMS[i % TERMS.length]!;
+      const x = text(r.pick(sizes));
+      const y = other(x);
+      const near = () => r.pick([-1, 0, 1, x.length, x.length + y.length, r.pick(sizes)]) + r.int(-1, 1);
+      const literals = [strLit(x), strLit(y), int(near()), int(near())];
+      const names = ["|x|", "|y|", "|n|", "|m|"];
+      const pins = names.map((v, k) => `(= ${v} ${literals[k]})`);
+      // the term over literals, which Z3 evaluates at once
+      const ground = names.reduce((t, v, k) => t.replaceAll(v, literals[k]!), term);
+      const value = (await z3.check([`(declare-const |v| ${sort})`], [`(= |v| ${ground})`], ["|v|"], { cores: false })).model.get("|v|");
+      if (value === undefined) continue;
+      const lit = typeof value === "string" ? strLit(value) : typeof value === "boolean" ? String(value) : int(value);
+      const f = `(= ${term} ${lit})`;
+      // all pinned, one string free but its length, and nothing but lengths
+      const lengths = [`(= (str.len |x|) ${x.length})`, `(= (str.len |y|) ${y.length})`];
+      for (const known of [pins, [pins[0]!, lengths[1]!, pins[2]!, pins[3]!], [...lengths, pins[2]!, pins[3]!], []]) {
+        for (const prefix of [1, 4, 12]) {
+          const got = await proveBv(fast, STRINGS, [...RANGE, ...known, f], { prefix, cores: false });
+          expect(`${f} ${known.join(" ").slice(0, 400)} prefix ${prefix}: ${got.status}`).not.toContain("unsat");
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(1000);
+  }, 300_000);
+
+  it("refutes for every length", async () => {
+    const refuted = [
+      [`(str.prefixof "ab" |x|)`, `(= (str.at |x| 0) "c")`],
+      [`(< 100000 (str.len |x|))`, `(str.contains |x| "k")`, `(= (str.indexof |x| "k" 0) (- 1))`],
+      [`(= |y| (str.++ "n=" |x|))`, `(= (str.indexof |y| "=" 0) (- 1))`],
+      [`(str.in_re |x| (re.* (re.range "a" "z")))`, `(= (str.at |x| 0) "1")`],
+      [`(str.suffixof ".js" |x|)`, `(str.suffixof ".ts" |x|)`],
+      [`(= (str.len |x|) 1000)`, `(= (str.len (str.substr |x| 990 20)) 15)`],
+      [`(< (str.len (str.++ |x| |y|)) (str.len |x|))`],
+      [`(< 5000 (str.len |x|))`, `(< (str.len |x|) 3000)`],
+      [`(= (str.substr |x| 2000 3) "abc")`, `(= (str.substr |x| 2000 3) "abd")`],
+      [`(str.in_re |x| (re.++ (str.to_re "id:") (re.* re.allchar)))`, `(= |x| "ix:1234567")`],
+    ];
+    for (const f of refuted) {
+      const r = await proveBv(bv, STRINGS, [...RANGE, ...f], { cores: true });
+      expect(`${f.join(" ")}: ${r.status}`).toBe(`${f.join(" ")}: unsat`);
+      for (const c of r.core!) expect([...RANGE, ...f]).toContain(c);
+    }
+  });
+
+  it("says nothing about what it cannot refute", async () => {
+    const r = await proveBv(bv, STRINGS, [...RANGE, `(< 100000 (str.len |x|))`, `(str.contains |x| "ab")`]);
+    expect(r.status).toBe("unknown");
+    expect(r.model.size).toBe(0);
+  });
+
+  it("refuses what it cannot leave open", () => {
+    expect(() => encodeBv(STRINGS, [[`(= (str.to_int |x|) 3)`]], [], { prefix: 4 })).toThrow(BvUnsupported);
+    const huge = `(str.in_re |x| ((_ re.loop 0 1000000) (str.to_re "a")))`;
+    expect(() => encodeBv(STRINGS, [[huge]], [], { prefix: 4 })).toThrow(BvUnsupported);
+  });
 });

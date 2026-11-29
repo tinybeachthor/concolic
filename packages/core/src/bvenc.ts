@@ -10,6 +10,12 @@
 // for every value their interval (derived from the input ranges) allows, so
 // arithmetic never wraps. Anything outside the supported subset throws
 // BvUnsupported and the caller uses the string theory instead.
+//
+// With a `prefix` (see proveBv) strings need no length bound: the first units
+// of each stay exact, its length is any a JavaScript string can have, and what
+// lies further out is open: a unit there, or whether a match, comparison or
+// regex succeeds there, is a fresh unknown. Every real string fits this, so
+// unsat proves the query for all lengths; a model means nothing.
 import { decodeStrLit, parseSExprs, type CheckOptions, type SExpr, type SmtSolver, type SolveResult } from "./solver.ts";
 
 export class BvUnsupported extends Error {}
@@ -122,17 +128,28 @@ const CHAR_SORT = `(_ BitVec ${CHAR_W})`;
 const ZERO_CHAR = bvLit(0n, CHAR_W);
 const charLit = (c: number) => bvLit(BigInt(c), CHAR_W);
 
-/** a string term: its length and the code unit at each position below max */
+/** longer than any string a JavaScript engine builds (QuickJS stops short of 2^30) */
+const MAX_LEN = 2 ** 30;
+/** units of each string an open-tail encoding computes exactly by default */
+const PREFIX = 4;
+/** automaton states over an open string (bounded repetitions are unrolled) */
+const MAX_OPEN_STATES = 20_000;
+
+/** a string term: its length and the code unit at each position */
 interface StrT {
   id: number;
   len: IntT;
-  /** no value is longer */
+  /** units computed from the query's terms; no value is longer, unless open */
   max: number;
   /** code unit at constant position k (junk at or past len) */
   at(k: number): string;
   /** the literal value, when constant */
   lit?: string;
 }
+
+/** may s be longer than its computed units (open-tail encodings only) */
+const isOpen = (s: StrT) => s.len.hi > BigInt(s.max);
+const bitLength = (n: number) => n.toString(2).length;
 
 function charInt(c: string): IntT {
   return { t: `((_ zero_extend 1) ${c})`, w: CHAR_W + 1, lo: 0n, hi: 0xffffn };
@@ -160,13 +177,16 @@ function nullable(r: SExpr): boolean {
 class Nfa {
   /** matched strings are at most this long: loop counts beyond it add nothing */
   readonly maxLen: number;
-  constructor(maxLen: number) {
+  readonly maxStates: number;
+  constructor(maxLen: number, maxStates = Infinity) {
     this.maxLen = maxLen;
+    this.maxStates = maxStates;
   }
   n = 0;
   eps: number[][] = [];
   moves: { from: number; to: number; r: Ranges }[] = [];
   state(): number {
+    if (this.n >= this.maxStates) unsupported("regex too large");
     this.eps.push([]);
     return this.n++;
   }
@@ -246,6 +266,16 @@ class Nfa {
   }
 }
 
+/** do the ranges together hold every code unit */
+function coversAll(r: Ranges): boolean {
+  let next = 0;
+  for (const [lo, hi] of [...r].sort((a, b) => a[0] - b[0])) {
+    if (lo > next) return false;
+    next = Math.max(next, hi + 1);
+  }
+  return next > 0xffff;
+}
+
 function strLit(e: SExpr): string {
   if (typeof e !== "string" || !e.startsWith('"')) return unsupported("non-literal in regex");
   const v = decodeStrLit(e);
@@ -291,6 +321,35 @@ class Encoder {
   nextId = 0;
   /** lambda parameters in scope */
   env = new Map<string, Value>();
+  /** units of a string variable computed from its own (Infinity: all of them) */
+  readonly prefix: number;
+  /** the unknowns of an open-tail encoding, by what each stands for */
+  unknowns = new Map<string, string>();
+
+  constructor(prefix = Infinity) {
+    this.prefix = prefix;
+  }
+
+  /**
+   * An unconstrained constant standing for something past the computed units.
+   * A key must determine the real value it stands for: sharing one between two
+   * different values would make proofs wrong.
+   */
+  unknown(key: string, sort: string): string {
+    let name = this.unknowns.get(key);
+    if (!name) {
+      this.unknowns.set(key, (name = `|$open${this.unknowns.size}|`));
+      this.out.push(`(declare-const ${name} ${sort})`);
+    }
+    return name;
+  }
+
+  /** the string `build` makes, once per key, so equal terms share their unknowns */
+  strOnce(key: string, build: () => StrT): StrT {
+    let s = this.strs.get(key);
+    if (!s) this.strs.set(key, (s = build()));
+    return s;
+  }
 
   /** a short name for `body` (shared when the same body comes up again) */
   define(body: string, sort: string): string {
@@ -306,25 +365,35 @@ class Encoder {
   }
 
   strVar(v: VarInfo): StrT {
-    const max = v.max!;
-    const lenW = bitsFor(0n, BigInt(max));
+    const max = this.units(v);
+    const lenW = bitsFor(0n, BigInt(v.max!));
+    const id = this.nextId++;
     return {
-      id: this.nextId++,
-      len: { t: lenName(v.name), w: lenW, lo: BigInt(minLen(v)), hi: BigInt(max) },
+      id,
+      len: { t: lenName(v.name), w: lenW, lo: BigInt(minLen(v)), hi: BigInt(v.max!) },
       max,
-      at: (k) => (k < max ? charName(v.name, k) : ZERO_CHAR),
+      at: (k) => (k < max ? charName(v.name, k) : k < v.max! ? this.unknown(`${id} at ${k}`, CHAR_SORT) : ZERO_CHAR),
     };
   }
 
-  /** a derived string whose code units are defined once per position */
+  /** code units of a string variable that get a constant each */
+  units(v: VarInfo): number {
+    return Math.min(v.max!, this.prefix);
+  }
+
+  /**
+   * A derived string whose code units are defined once per position. When it is
+   * open, `at` must also answer for positions from max on.
+   */
   derived(len: IntT, max: number, at: (k: number) => string): StrT {
     const memo = new Map<number, string>();
+    const open = len.hi > BigInt(max);
     return {
       id: this.nextId++,
       len: this.nameInt(len),
       max,
       at: (k) => {
-        if (k >= max) return ZERO_CHAR;
+        if (k >= max && !(open && BigInt(k) < len.hi)) return ZERO_CHAR;
         let c = memo.get(k);
         if (c === undefined) {
           c = this.define(at(k), CHAR_SORT);
@@ -355,6 +424,10 @@ class Encoder {
     }
     if (ps.length === 0) return this.literal("");
     if (ps.length === 1) return ps[0]!;
+    return this.strOnce(`cat ${ps.map((p) => p.id).join(" ")}`, () => this.join(ps));
+  }
+
+  join(ps: StrT[]): StrT {
     let len = ps[0]!.len;
     for (const p of ps.slice(1)) len = arith("bvadd", len, p.len);
     const max = ps.reduce((a, p) => a + p.max, 0);
@@ -380,6 +453,7 @@ class Encoder {
    * shifter over the bits of off. All k share its stages, so reading n units
    * takes O(n log(range of off)) terms, not one per unit and offset. Where
    * the position falls outside s the unit is junk: no caller relies on it.
+   * Reading backwards, it also is junk where off > k.
    */
   shifted(s: StrT, off: IntT, dir: 1 | -1): (k: number) => string {
     const base = Number(off.lo);
@@ -389,9 +463,7 @@ class Encoder {
         return p >= 0 ? s.at(p) : ZERO_CHAR;
       };
     }
-    // reading forward, an offset beyond s.max leaves s whatever k is
-    const top = dir > 0 ? Math.min(Number(off.hi), s.max) : Number(off.hi);
-    const bits = Math.max(0, top - base).toString(2).length;
+    const open = isOpen(s);
     const d = this.nameInt(arith("bvsub", off, konst(off.lo)));
     const key = `${s.id} ${dir} ${base} ${off.t}`;
     let stages = this.shifters.get(key);
@@ -401,8 +473,10 @@ class Encoder {
     const stage = (level: number, p: number): string => {
       const reach = 2 ** level - 1;
       const [first, last] = dir > 0 ? [p, p + reach] : [p - reach, p];
-      if (last < 0 || first >= s.max) return ZERO_CHAR;
+      if (last < 0) return ZERO_CHAR;
       if (level === 0) return s.at(p);
+      // wholly past the computed units: some unit of an open string
+      if (first >= s.max) return open ? this.unknown(`${key} stage ${level} ${p}`, CHAR_SORT) : ZERO_CHAR;
       const at = `${level} ${p}`;
       let r = stages.get(at);
       if (r === undefined) {
@@ -414,40 +488,73 @@ class Encoder {
       }
       return r;
     };
-    return (k) => stage(bits, k + dir * base);
+    if (dir < 0) {
+      // bits enough for offsets up to k
+      return (k) => {
+        const top = Math.min(Number(off.hi), k);
+        return top < base ? ZERO_CHAR : stage(bitLength(top - base), k - base);
+      };
+    }
+    // an offset beyond s.max leaves the computed units whatever k is
+    const bits = bitLength(Math.max(0, Math.min(Number(off.hi), s.max) - base));
+    return (k) => {
+      const c = stage(bits, k + base);
+      if (!open) return c;
+      const far = cmp("bvslt", konst(BigInt(2 ** bits - 1)), d);
+      if (far === "false") return c;
+      return this.define(ite(far, this.unknown(`${key} far ${k}`, CHAR_SORT), c), CHAR_SORT);
+    };
   }
 
   substr(s: StrT, i: IntT, n: IntT): StrT {
+    const key = (x: IntT) => (isConst(x) ? `${x.lo}` : x.t);
+    return this.strOnce(`sub ${s.id} ${key(i)} ${key(n)}`, () => this.slice(s, i, n));
+  }
+
+  slice(s: StrT, i: IntT, n: IntT): StrT {
     const valid = and(cmp("bvsle", konst(0n), i), cmp("bvslt", i, s.len), cmp("bvslt", konst(0n), n));
     const rest = arith("bvsub", s.len, i);
     const take = iteInt(cmp("bvslt", n, rest), n, rest);
     const len = iteInt(valid, take, konst(0n));
     let max = s.max;
-    if (isConst(n)) max = Math.min(max, Math.max(0, Number(n.lo)));
-    if (isConst(i)) max = Math.min(max, Math.max(0, s.max - Number(i.lo)));
-    const tight: IntT = { ...len, lo: maxB(len.lo, 0n), hi: minB(len.hi, BigInt(max)) };
+    let longest = s.len.hi;
+    if (isConst(n)) {
+      max = Math.min(max, Math.max(0, Number(n.lo)));
+      longest = minB(longest, maxB(0n, n.lo));
+    }
+    if (isConst(i)) {
+      max = Math.min(max, Math.max(0, s.max - Number(i.lo)));
+      longest = minB(longest, maxB(0n, s.len.hi - i.lo));
+    }
+    const tight: IntT = { ...len, lo: maxB(len.lo, 0n), hi: minB(len.hi, longest) };
     // units matter only in a valid slice, where 0 <= i < len(s)
-    const start =
-      isConst(i) || i.lo >= 0n ? i : iteInt(valid, { ...i, lo: 0n, hi: maxB(0n, minB(i.hi, BigInt(s.max))) }, konst(0n));
+    const start = isConst(i) || i.lo >= 0n ? i : iteInt(valid, { ...i, lo: 0n, hi: maxB(0n, minB(i.hi, s.len.hi)) }, konst(0n));
     return this.derived(tight, max, this.shifted(s, this.nameInt(start), 1));
   }
 
   /** does t occur in s at position p (p constant) */
   occursAt(s: StrT, t: StrT, p: number): string {
+    if (p + Number(t.len.lo) > Number(s.len.hi) && t.max > 0) return "false";
     const conds = [cmp("bvsle", arith("bvadd", konst(BigInt(p)), t.len), s.len)];
-    for (let k = 0; k < t.max && p + k < s.max; k++) {
+    for (let k = 0; k < t.max && p + k < Number(s.len.hi); k++) {
       const eq = `(= ${s.at(p + k)} ${t.at(k)})`;
       conds.push(t.lit !== undefined ? eq : implies(cmp("bvslt", konst(BigInt(k)), t.len), eq));
     }
-    if (t.max > 0 && p + Number(t.len.lo) > s.max) return "false";
+    if (isOpen(t)) conds.push(this.tail(t, `occurs ${s.id} ${t.id} ${p}`));
     return and(...conds);
+  }
+
+  /** an unknown that must hold where t is longer than its computed units */
+  tail(t: StrT, key: string): string {
+    return implies(cmp("bvslt", konst(BigInt(t.max)), t.len), this.unknown(key, "Bool"));
   }
 
   indexOf(s: StrT, t: StrT, i: IntT): IntT {
     const inRange = and(cmp("bvsle", konst(0n), i), cmp("bvsle", i, s.len));
-    const minT = Number(t.len.lo);
-    let r: IntT = konst(-1n);
-    for (let p = s.max - minT; p >= 0; p--) {
+    // matches at positions up to `last` lie within the computed units
+    const last = Math.max(-1, s.max - Number(t.len.lo));
+    let r: IntT = isOpen(s) ? this.matchBeyond(s, t, i, last) : konst(-1n);
+    for (let p = last; p >= 0; p--) {
       const at = konst(BigInt(p));
       const m = and(cmp("bvsle", i, at), this.occursAt(s, t, p));
       if (m === "false") continue;
@@ -456,6 +563,16 @@ class Encoder {
     r = iteInt(inRange, r, konst(-1n));
     if (t.len.lo === 0n) r = iteInt(cmp("=", t.len, konst(0n)), iteInt(inRange, i, konst(-1n)), r);
     return this.nameInt(r);
+  }
+
+  /** an open s may first match past `last`: at an unknown position, or -1 */
+  matchBeyond(s: StrT, t: StrT, i: IntT, last: number): IntT {
+    const w = bitsFor(-1n, s.len.hi);
+    const name = this.unknown(`index ${s.id} ${t.id} ${isConst(i) ? i.lo : i.t}`, `(_ BitVec ${w})`);
+    // any value of the width, until the conditions confine it
+    const any: IntT = { t: name, w, lo: -(1n << BigInt(w - 1)), hi: (1n << BigInt(w - 1)) - 1n };
+    const ok = and(cmp("bvslt", konst(BigInt(last)), any), cmp("bvsle", i, any), cmp("bvsle", arith("bvadd", any, t.len), s.len));
+    return iteInt(ok, { ...any, lo: BigInt(last + 1), hi: s.len.hi }, konst(-1n));
   }
 
   suffixOf(t: StrT, s: StrT): string {
@@ -467,10 +584,13 @@ class Encoder {
     const at = this.shifted(s, this.nameInt(start), 1);
     const conds = [fits];
     for (let k = 0; k < t.max; k++) conds.push(implies(cmp("bvslt", konst(BigInt(k)), t.len), `(= ${at(k)} ${t.at(k)})`));
+    if (isOpen(t)) conds.push(this.tail(t, `suffix ${s.id} ${t.id}`));
     return and(...conds);
   }
 
   contains(s: StrT, t: StrT): string {
+    // (which agrees with indexOf on the unknown position of a far match)
+    if (isOpen(s)) return cmp("bvsge", this.indexOf(s, t, konst(0n)), konst(0n));
     const ms: string[] = [];
     for (let p = 0; p + Number(t.len.lo) <= s.max; p++) ms.push(this.occursAt(s, t, p));
     return or(cmp("=", t.len, konst(0n)), ...ms);
@@ -482,15 +602,23 @@ class Encoder {
   }
 
   strEq(a: StrT, b: StrT): string {
+    if (a === b) return "true";
     const conds = [cmp("=", a.len, b.len)];
-    const n = Math.min(a.max, b.max);
+    // the units both may have, as far as either side computes them
+    const longest = Number(minB(a.len.hi, b.len.hi));
+    const n = Math.min(longest, Math.max(a.max, b.max));
     for (let k = 0; k < n; k++) conds.push(implies(cmp("bvslt", konst(BigInt(k)), a.len), `(= ${a.at(k)} ${b.at(k)})`));
+    if (n < longest) {
+      const [x, y] = a.id < b.id ? [a.id, b.id] : [b.id, a.id];
+      conds.push(implies(cmp("bvslt", konst(BigInt(n)), a.len), this.unknown(`equal ${x} ${y}`, "Bool")));
+    }
     return and(...conds);
   }
 
   /** str.< (strict) or str.<= : lexicographic by code unit */
   strLess(a: StrT, b: StrT, orEqual: boolean): string {
-    const n = Math.min(a.max, b.max);
+    const longest = Number(minB(a.len.hi, b.len.hi));
+    const n = Math.min(longest, Math.max(a.max, b.max));
     const outs: string[] = [];
     let samePrefix = "true";
     for (let k = 0; k <= n; k++) {
@@ -498,17 +626,21 @@ class Encoder {
       const aEnds = cmp("=", a.len, K);
       const bLonger = cmp("bvslt", K, b.len);
       outs.push(and(samePrefix, aEnds, orEqual ? "true" : bLonger));
+      const both = and(cmp("bvslt", K, a.len), bLonger);
       if (k < n) {
-        const both = and(cmp("bvslt", K, a.len), bLonger);
         outs.push(and(samePrefix, both, `(bvult ${a.at(k)} ${b.at(k)})`));
         samePrefix = this.define(and(samePrefix, both, `(= ${a.at(k)} ${b.at(k)})`), "Bool");
+      } else if (n < longest) {
+        // both go on past the computed units: unknown
+        outs.push(and(samePrefix, both, this.unknown(`${orEqual ? "<=" : "<"} ${a.id} ${b.id}`, "Bool")));
       }
     }
     return or(...outs);
   }
 
   inRe(s: StrT, r: SExpr): string {
-    const nfa = new Nfa(s.max);
+    const open = isOpen(s);
+    const nfa = new Nfa(Number(s.len.hi), open ? MAX_OPEN_STATES : Infinity);
     const [start, final] = nfa.build(r);
     // epsilon closures
     const clo: number[][] = [];
@@ -528,6 +660,7 @@ class Encoder {
     for (let p = 0; ; p++) {
       const acc = or(...[...cur].filter(([q]) => accepting.has(q)).map(([, v]) => v));
       if (acc !== "false") accept.push(and(cmp("=", s.len, konst(BigInt(p))), acc));
+      if (p >= s.max && open && cur.size) accept.push(this.beyond(s, r, p, cur, accepting, movesFrom, final, nfa));
       if (p >= s.max || cur.size === 0) break;
       const c = s.at(p);
       const next = new Map<number, string[]>();
@@ -544,6 +677,43 @@ class Encoder {
       for (const [q, gs] of next) cur.set(q, this.define(or(...gs), "Bool"));
     }
     return or(...accept);
+  }
+
+  /**
+   * Acceptance of a string longer than the p units read, which left the
+   * automaton in the states `cur`: certain in a state that accepts everything,
+   * impossible in states that cannot reach the end, unknown otherwise.
+   */
+  beyond(
+    s: StrT,
+    r: SExpr,
+    p: number,
+    cur: Map<number, string>,
+    accepting: Set<number>,
+    movesFrom: { to: number; r: Ranges }[][],
+    final: number,
+    nfa: Nfa,
+  ): string {
+    // the largest set of accepting states that has, on every unit, a move back into it
+    const all = new Set(accepting);
+    for (let shrunk = true; shrunk; ) {
+      shrunk = false;
+      for (const q of all) {
+        const ranges = movesFrom[q]!.filter((m) => all.has(m.to)).flatMap((m) => m.r);
+        if (!coversAll(ranges)) (all.delete(q), (shrunk = true));
+      }
+    }
+    // states from which the final one can be reached
+    const into: number[][] = Array.from({ length: nfa.n }, () => []);
+    nfa.eps.forEach((to, from) => to.forEach((q) => into[q]!.push(from)));
+    for (const m of nfa.moves) if (m.r.length) into[m.to]!.push(m.from);
+    const alive = new Set([final]);
+    for (const q of alive) for (const x of into[q]!) alive.add(x);
+    const sure = or(...[...cur].filter(([q]) => all.has(q)).map(([, v]) => v));
+    const may = or(...[...cur].filter(([q]) => alive.has(q)).map(([, v]) => v));
+    if (may === "false") return may;
+    const unknown = this.unknown(`matches ${s.id} ${JSON.stringify(r)}`, "Bool");
+    return and(cmp("bvslt", konst(BigInt(p)), s.len), or(sure, and(may, unknown)));
   }
 
   fromInt(n: IntT): StrT {
@@ -572,6 +742,7 @@ class Encoder {
   }
 
   toInt(s: StrT): IntT {
+    if (isOpen(s)) unsupported("str.to_int of an open string");
     if (s.max > 18) unsupported("str.to_int of a long string");
     const hi = 10n ** BigInt(Math.max(1, s.max)) - 1n;
     const w = Math.max(bitsFor(-1n, hi), CHAR_W + 1);
@@ -632,7 +803,8 @@ class Encoder {
           const ys = y.v;
           if (c === "true") return x;
           if (c === "false") return y;
-          return { k: "str", v: this.derived(iteInt(c, xs.len, ys.len), Math.max(xs.max, ys.max), (k) => ite(c, xs.at(k), ys.at(k))) };
+          const pick = () => this.derived(iteInt(c, xs.len, ys.len), Math.max(xs.max, ys.max), (k) => ite(c, xs.at(k), ys.at(k)));
+          return { k: "str", v: this.strOnce(`ite ${c} ${xs.id} ${ys.id}`, pick) };
         }
         return unsupported("ite over mixed sorts");
       }
@@ -744,11 +916,15 @@ class Encoder {
     const param = f[1][0];
     if (!Array.isArray(param) || typeof param[0] !== "string") return unsupported("seq.map parameter");
     const pname = param[0];
+    return this.strOnce(`map ${s.id} ${JSON.stringify(f)}`, () => this.mapped(pname, f[2]!, s));
+  }
+
+  mapped(pname: string, body: SExpr, s: StrT): StrT {
     return this.derived(s.len, s.max, (k) => {
       const prev = this.env.get(pname);
       this.env.set(pname, { k: "bool", t: `char:${s.at(k)}` });
       try {
-        return this.char(f[2]!);
+        return this.char(body);
       } finally {
         if (prev) this.env.set(pname, prev);
         else this.env.delete(pname);
@@ -956,10 +1132,13 @@ const AUX_INT = /^\|\$a/;
 /**
  * Encodes a query (declarations: declare-const and define-fun lines; layers
  * of assertions) as QF_BV. `vars` are the names whose values are wanted.
- * Throws BvUnsupported when some part has no bounded encoding.
+ * With `prefix`, in the open-tail form of proveBv: strings need no bound, and
+ * only unsat means anything. Throws BvUnsupported when some part has no
+ * encoding.
  */
-export function encodeBv(declarations: string[], layers: string[][], vars: string[]): BvQuery {
-  const enc = new Encoder();
+export function encodeBv(declarations: string[], layers: string[][], vars: string[], opts: { prefix?: number } = {}): BvQuery {
+  const open = opts.prefix !== undefined;
+  const enc = new Encoder(opts.prefix);
   for (const d of declarations) {
     const [e] = parseSExprs(d);
     if (!Array.isArray(e)) return unsupported("declaration");
@@ -1000,7 +1179,10 @@ export function encodeBv(declarations: string[], layers: string[][], vars: strin
     return out;
   };
   // positions in any string the query builds stay below this
-  const strMax = [...enc.vars.values()].reduce((a, v) => a + (v.sort === "String" ? (v.max ?? 0) : 0), 0) + 4096;
+  // (an open string is shorter than MAX_LEN, as is any string built of them)
+  if (open) for (const v of enc.vars.values()) if (v.sort === "String") v.max = Math.min(v.max ?? MAX_LEN, MAX_LEN);
+  const total = [...enc.vars.values()].reduce((a, v) => a + (v.sort === "String" ? (v.max ?? 0) : 0), 0);
+  const strMax = (open ? Math.max(total, 4 * MAX_LEN) : total) + 4096;
   for (const v of enc.vars.values()) {
     if (v.sort === "String" && v.max === undefined) return unsupported(`no length bound for ${v.name}`);
     if (v.sort === "Int") {
@@ -1026,13 +1208,13 @@ export function encodeBv(declarations: string[], layers: string[][], vars: strin
       const lw = bitsFor(0n, BigInt(v.max!));
       decls.push(`(declare-const ${lenName(v.name)} (_ BitVec ${lw}))`);
       decls.push(`(assert (and (bvsle ${bvLit(BigInt(minLen(v)), lw)} ${lenName(v.name)}) (bvsle ${lenName(v.name)} ${bvLit(BigInt(v.max!), lw)})))`);
-      for (let k = 0; k < v.max!; k++) decls.push(`(declare-const ${charName(v.name, k)} ${CHAR_SORT})`);
+      for (let k = 0; k < enc.units(v); k++) decls.push(`(declare-const ${charName(v.name, k)} ${CHAR_SORT})`);
     }
   }
   for (const n of vars) {
     const v = enc.vars.get(n);
     if (!v) continue;
-    if (v.sort === "String") getVars.push(lenName(n), ...Array.from({ length: v.max! }, (_, k) => charName(n, k)));
+    if (v.sort === "String") getVars.push(lenName(n), ...Array.from({ length: enc.units(v) }, (_, k) => charName(n, k)));
     else getVars.push(n);
   }
   decls.push(...enc.out);
@@ -1109,4 +1291,22 @@ export async function checkBv(
 ): Promise<SolveResult[]> {
   const q = encodeBv(declarations, layers, vars);
   return q.decode(await solver.checkLayers(q.declarations, q.layers, q.vars, { ...opts, logic: "QF_BV", incremental: q.layers.length > 1 }));
+}
+
+/**
+ * Is a query unsat for strings of every length? Checks it with the first
+ * `prefix` units of each string exact and the rest open (see the top), which
+ * admits every real model and more: "unsat" is a proof, with its core as for
+ * checkBv; anything else comes back "unknown".
+ */
+export async function proveBv(
+  solver: SmtSolver,
+  declarations: string[],
+  assertions: string[],
+  opts: CheckOptions & { prefix?: number } = {},
+): Promise<SolveResult> {
+  const { prefix = PREFIX, ...check } = opts;
+  const q = encodeBv(declarations, [assertions], [], { prefix });
+  const r = q.decode(await solver.checkLayers(q.declarations, q.layers, q.vars, { ...check, logic: "QF_BV", incremental: false }))[0]!;
+  return r.status === "sat" ? { ...r, status: "unknown", model: new Map() } : r;
 }
