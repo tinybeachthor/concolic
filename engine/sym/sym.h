@@ -87,14 +87,21 @@ uint32_t sym_presence(uint32_t id);
 
 /* condition `e` evaluated to `taken` at bundle position line:col (pc in fn) */
 void sym_branch(int line, int col, uint32_t pc, uint32_t e, int taken);
+/* ---- coverage of every conditional jump, symbolic condition or not ------ */
+/* The trace only has branches on symbolic data. Where symbolic tracking is
+   lost, or code branches on values derived from the input, this is what tells
+   the controller that a run got somewhere new. */
+#define SYM_COV_SIZE (1u << 16)
+/* on while a run executes the target (not while it builds the inputs) */
+extern bool sym_cov_on;
+/* counts one execution of the branch side hashed to `key` */
+void sym_cover(uint32_t key);
 
 /* ---- shape: which way a run went where no input is in sight ------------- */
-/* The trace only has branches on symbolic data. A parser branches on token
-   kinds: concrete values, picked by earlier symbolic branches. The shape is a
-   fingerprint of those other branches, in order, so the controller can tell
-   inputs the program treats alike from ones that took it somewhere new. */
-/* set by the host while a run executes */
-extern bool sym_shape_on;
+/* A parser branches on token kinds: concrete values, picked by earlier
+   symbolic branches. The shape is a fingerprint of the branches on concrete
+   values, in order, taken while sym_cov_on, so the controller can tell inputs
+   the program treats alike from ones that took it somewhere new. */
 /* mixes in one branch side, hashed to `key` */
 void sym_shape_add(uint32_t key);
 
@@ -136,7 +143,9 @@ typedef struct SymHostHooks {
 void JS_SymSetHostHooks(const SymHostHooks *hooks);
 
 /* {"vars":[..],"nodes":[..],"strs":[..],"trace":[..],"events":[..],
-    "shape":n,"truncated":b} */
+    "cov":[..],"shape":n,"truncated":b}; each cov entry is
+    slot * 8 + hit class (1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+
+    executions) */
 void sym_dump_json(FILE *f);
 
 /* The next time the function object `func` collects its rest arguments,

@@ -26,6 +26,11 @@ export interface CiConfig {
   base?: string;
   /** per session (default "auto") */
   workers?: number | "auto";
+  /**
+   * once solving stalls, also explore with random changes of earlier inputs
+   * (default true); false stops sooner and keeps smaller corpora
+   */
+  mutate?: boolean;
   /** V8 verdicts that fail the job (default confirmed, message-differs) */
   failOn?: V8Verdict[];
   /**
@@ -148,6 +153,7 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
         ledgerDir: path.join(dot, "ledger"),
         cacheDir: path.join(dot, "cache"),
         workers: o.config.workers ?? "auto",
+        mutate: o.config.mutate,
       });
       if (capture) {
         try {

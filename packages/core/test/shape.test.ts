@@ -46,9 +46,10 @@ describe("run shapes", () => {
   });
 });
 
+// mutation off: it is another way past a parser, and these are about the order
 describe("shape guidance", () => {
   const planted = async (shapeGuidance: boolean) => {
-    const s = await open("tokens.ts", "parseList", { shapeGuidance, resume: false });
+    const s = await open("tokens.ts", "parseList", { shapeGuidance, resume: false, mutate: false });
     try {
       await s.explore({ maxRuns: 1500, timeMs: 50_000 });
       return s.findings().some((f) => f.message === "planted: a nested pair");
@@ -69,7 +70,7 @@ describe("shape guidance", () => {
     // one solver, so that equal queries get equal models
     vi.stubEnv("CONCOLIC_SOLVERS", "z3");
     const inputs = async (shapeGuidance: boolean) => {
-      const s = await open("text.ts", "parseFlag", { shapeGuidance, resume: false });
+      const s = await open("text.ts", "parseFlag", { shapeGuidance, resume: false, mutate: false });
       try {
         await s.explore({ maxRuns: 150, timeMs: 50_000 });
         expect(new Set(s.runs.map((r) => r.sym?.shape)).size).toBe(1);

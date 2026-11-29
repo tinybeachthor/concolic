@@ -67,7 +67,10 @@ static uint32_t n_pins, cap_pins;
 static uint32_t *cps;   /* requested checkpoint depths, ascending */
 static uint32_t n_cps, cp_next;
 static bool truncated;
-bool sym_shape_on = false;
+bool sym_cov_on = false;
+static uint8_t cov_hits[SYM_COV_SIZE];  /* saturating counts by slot */
+static uint16_t cov_used[SYM_COV_SIZE]; /* slots hit, in order of first hit */
+static uint32_t n_cov;
 static uint32_t shape = 0x811c9dc5u; /* FNV-1a over the keys */
 
 static uint32_t push_node(SymOp op, SymKind kind, uint32_t a, uint32_t b, double c)
@@ -217,6 +220,25 @@ void sym_branch(int line, int col, uint32_t pc, uint32_t e, int taken)
 void sym_shape_add(uint32_t key)
 {
     shape = (shape ^ key) * 0x01000193u;
+}
+
+void sym_cover(uint32_t key)
+{
+    uint32_t i = key & (SYM_COV_SIZE - 1);
+    if (!cov_hits[i])
+        cov_used[n_cov++] = (uint16_t)i;
+    if (cov_hits[i] < UINT8_MAX)
+        cov_hits[i]++;
+}
+
+/* coarse classes, so a loop that runs once more is not news every time */
+static int cov_class(uint8_t n)
+{
+    if (n <= 3) return n - 1;
+    if (n <= 7) return 3;
+    if (n <= 15) return 4;
+    if (n <= 31) return 5;
+    return n <= 127 ? 6 : 7;
 }
 
 void sym_event(const char *kind, const char *detail, int line, int col)
@@ -411,6 +433,11 @@ void sym_dump_json(FILE *f)
         fputs(",\"detail\":", f);
         put_str(f, ev->detail);
         fprintf(f, ",\"line\":%d,\"col\":%d,\"count\":%u}", ev->line, ev->col, ev->count);
+    }
+    fputs("],\"cov\":[", f);
+    for (uint32_t i = 0; i < n_cov; i++) {
+        uint32_t slot = cov_used[i];
+        fprintf(f, "%s%u", i ? "," : "", slot * 8 + cov_class(cov_hits[slot]));
     }
     fprintf(f, "],\"shape\":%u,\"truncated\":%s}", shape,
             truncated ? "true" : "false");

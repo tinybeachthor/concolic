@@ -289,7 +289,7 @@ export function presentValue(node: SchemaNode): unknown {
 }
 
 /** a key that differs from those in `taken`, or undefined if the type has none */
-function freshKey(node: SchemaNode, taken: Set<unknown>): unknown {
+export function freshKey(node: SchemaNode, taken: Set<unknown>): unknown {
   if (node.kind === "alts") {
     for (const a of node.alts) {
       const key = freshKey(a, taken);

@@ -54,8 +54,10 @@ const __raw = (v) => {
 const __elements = (node, v) => (Array.isArray(v) ? v : __dflt(node));
 // the contents of a $map or $set input
 const __items = (node, v) => v !== null && typeof v === "object" && Array.isArray(v["$" + node.kind]) ? v["$" + node.kind] : [];
-// inputs the controller runs concrete (not traced): variable names
+// inputs the controller runs concrete (not traced): variable names, or all
 let __concrete = null;
+const __ALL = { has: () => true };
+const __concreteOf = (c) => c === true ? __ALL : c ? new Set(c) : null;
 const __c = (name) => __concrete !== null && __concrete.has(name);
 function __sym(node, path, v) {
   switch (node.kind) {
@@ -148,15 +150,16 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     lines.push(`const __mocks = ${JSON.stringify(mocks)};`);
     lines.push(`let __mockInput = {};`);
     lines.push(`const __mockCalls = {};`);
-    // making inputs is not the target's doing: its branches stay out of the
-    // run's shape (and a resumed run takes other ones here than a fresh run)
-    lines.push(`const __quiet = (make) => { __cc.symShape(false); const v = make(); __cc.symShape(true); return v; };`);
+    // building inputs is not the target's doing: its branches stay out of
+    // coverage and the run's shape (and a resumed run takes other ones here
+    // than a fresh run)
+    lines.push(`const __quiet = (make) => { __cc.symCover(false); const v = make(); __cc.symCover(true); return v; };`);
     lines.push(`globalThis.__ccMock = (name) => __quiet(() => {
   const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
   const m = __mocks[name];
   // a resumed run gets the new input here (see sym_resume in the engine)
   const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
-  if (__cc.resumeInput) __concrete = __cc.resumeInput.concrete ? new Set(__cc.resumeInput.concrete) : null;
+  if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
   const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
   return m.async ? Promise.resolve(v) : v;
 });`);
@@ -173,13 +176,13 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
   return xs;
 };`);
     lines.push(`__cc.entry = (input) => {
+  // what the target is called with: its arguments, a rest parameter's one by one
   const args = __quiet(() => {
     __mockInput = input.mocks ?? {};
-    __concrete = input.concrete ? new Set(input.concrete) : null;
+    __concrete = __concreteOf(input.concrete);
     const args = [];
     for (let i = 0; i < __params.length; i++) {
       const p = __params[i];
-      // a rest parameter is the last one
       if (p.rest) return [...args, ...__spread(p, input.args[i])];
       args[i] = __sym(p.node, p.varName, input.args[i]);
     }
