@@ -295,11 +295,13 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
 - **Core lifting**: a bit-vector unsat core includes the size bounds of its
   variables (the encoding relies on them). Without them it is small, and the
   string theory often proves it unsat for every size at once, which settles
-  the item without the bigger tiers. Z3 gets 50 ms (it proves one at once or
-  not at all), cvc5 100 ms. On 474 logged lifts this took 19% less time than
-  100 ms for both and proved 161 instead of 162; 250 ms for cvc5 proved 205
-  but took 56% longer. A core that did not lift is remembered in the cache,
-  since the same cores come back.
+  the item without the bigger tiers. Z3 gets 25 ms (it proves most of what
+  it can almost at once), cvc5 100 ms. On 442 logged lifts this took 24% less
+  time than 50 ms for Z3 and proved 196 instead of 197; without cvc5 it took
+  about half the time and proved 149 instead of 153. In an earlier comparison
+  on 474 lifts, 250 ms for cvc5 proved 205 instead of 161 but took 56%
+  longer. A core that did not lift is remembered in the cache, since the same
+  cores come back.
 - **Budgets by likelihood of sat**: items are first solved with a short
   budget (150 ms, `quickTimeoutMs`) and only the tiny and small tiers. One
   whose query gives up, or is unsat only within those bounds, is `deferred`
