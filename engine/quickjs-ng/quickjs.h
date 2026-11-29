@@ -1515,6 +1515,12 @@ JS_EXTERN const char* JS_GetVersion(void);
 /* Integration point for quickjs-libc.c, not for public use. */
 JS_EXTERN uintptr_t js_std_cmd(int cmd, ...);
 
+
+/* CONCOLIC: a Map (or Set) holding `entries` ([key, value] pairs, or
+   elements), built without recording lookups; and the shadow of its size */
+JS_EXTERN JSValue JS_SymNewCollection(JSContext *ctx, bool is_set, JSValueConst entries);
+JS_EXTERN void JS_SymSetSize(JSValueConst collection, uint32_t sym);
+
 #ifdef __cplusplus
 } /* extern "C" { */
 #endif

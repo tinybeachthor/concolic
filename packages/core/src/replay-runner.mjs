@@ -7,7 +7,15 @@ const describe = (e) =>
 
 function encode(v) {
   try {
-    const s = JSON.stringify(v, (_k, x) => {
+    const s = JSON.stringify(v, function (k, x) {
+      // the value before toJSON, which turns a Date into a string
+      const raw = this[k];
+      if (raw instanceof Date) {
+        const time = raw.getTime();
+        return { $date: time === time ? time : null };
+      }
+      if (raw instanceof Map) return { $map: Array.from(raw) };
+      if (raw instanceof Set) return { $set: Array.from(raw) };
       if (typeof x === "bigint") return { $bigint: String(x) };
       if (x === undefined) return { $undefined: true };
       if (typeof x === "number" && !Number.isFinite(x)) return { $number: String(x) };

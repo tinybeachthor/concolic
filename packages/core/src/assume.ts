@@ -7,7 +7,7 @@
 // solver query then includes them.
 import ts from "typescript";
 import type { TargetSchema } from "../../frontend/src/index.ts";
-import { nodeForVar } from "./inputs.ts";
+import { isAmbiguousPath, nodeForVar } from "./inputs.ts";
 import type { Atom, NumOp } from "./refine.ts";
 import { LRE_FLAG, RegexUnsupported, regexFlagString, regexTestTerm } from "./regex.ts";
 import { smtVarName, strLit, type NumberSort } from "./sym.ts";
@@ -42,6 +42,10 @@ interface ATerm {
 }
 
 const TWO64 = "18446744073709551616";
+
+const FLAG_BITS: Record<string, number> = {
+  d: LRE_FLAG.INDICES, i: LRE_FLAG.IGNORECASE, m: LRE_FLAG.MULTILINE, s: LRE_FLAG.DOTALL, u: LRE_FLAG.UNICODE,
+};
 
 export function compileAssumption(expr: string, schema: TargetSchema): CompiledAssumption {
   const sf = ts.createSourceFile("assume.ts", `(${expr});`, ts.ScriptTarget.Latest, true);
@@ -90,12 +94,18 @@ export function compileAssumption(expr: string, schema: TargetSchema): CompiledA
     if (p === undefined) throw new AssumptionError(`unknown input: ${n.getText(sf)}`);
     const r = nodeForVar(schema, p);
     if (r?.path.role === "length") return useVar(p, "num");
+    // "<map or set>.size" names the size variable
+    const size = p.endsWith(".size") ? `${p.slice(0, -".size".length)}$size` : undefined;
+    if (!r && size && nodeForVar(schema, size)) return useVar(size, "num");
     // "<string>.length"
     if (p.endsWith(".length")) {
       const base = p.slice(0, -".length".length);
       if (nodeForVar(schema, base)?.node.kind === "string") {
         return { s: `(str.len ${useVar(base, "str").s})`, sort: "Num" };
       }
+    }
+    if (!r && isAmbiguousPath(schema, p)) {
+      throw new AssumptionError(`${n.getText(sf)} is typed differently by the alternatives of a union: it cannot be assumed on`);
     }
     if (!r) throw new AssumptionError(`unknown input: ${n.getText(sf)}`);
     switch (r.node.kind) {
@@ -279,6 +289,20 @@ export function compileAssumption(expr: string, schema: TargetSchema): CompiledA
       if (n.operator === ts.SyntaxKind.ExclamationToken) return { s: `(not ${bool(term(n.operand))})`, sort: "Bool" };
       if (n.operator === ts.SyntaxKind.MinusToken) return { s: `(- ${num(term(n.operand))})`, sort: "Num" };
       throw new AssumptionError(`unsupported operator in ${n.getText(sf)}`);
+    }
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "test" && n.arguments.length === 1) {
+      const re = n.expression.expression;
+      if (ts.isRegularExpressionLiteral(re)) {
+        const subject = term(n.arguments[0]!);
+        if (subject.sort !== "Str") throw new AssumptionError(`${n.getText(sf)}: strings only`);
+        const slash = re.text.lastIndexOf("/");
+        const flags = [...re.text.slice(slash + 1)].reduce((a, c) => a | (FLAG_BITS[c] ?? LRE_FLAG.GLOBAL), 0);
+        try {
+          return { s: regexTestTerm(subject.s, re.text.slice(1, slash), flags), sort: "Bool" };
+        } catch (e) {
+          throw new AssumptionError(`${re.text}: ${(e as Error).message}`);
+        }
+      }
     }
     if (ts.isCallExpression(n)) {
       const known = builtin(n);

@@ -1,0 +1,1 @@
+{ "name": "capture-vitest-fixture", "private": true, "type": "module", "devDependencies": { "vitest": "*" } }

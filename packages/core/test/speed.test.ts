@@ -132,6 +132,35 @@ describe("bit-vector encoding", () => {
   }
 });
 
+describe("optimistic solving", () => {
+  it.each([true, false])("reaches a side the item's path rules out (optimistic: %s)", async (optimistic) => {
+    const file = nodePath.join(tmp(), "pick.ts");
+    writeFileSync(
+      file,
+      `function code(n: number): string {
+  if (n === 7) return "seven";
+  return "other";
+}
+export function pick(x: number): string {
+  if (x > 100) return code(x);
+  return "low " + code(x);
+}
+`,
+    );
+    const s = await Session.create({ file, exportName: "pick", ledgerDir: tmp(), replayOnV8: false, resume: false, optimistic });
+    try {
+      await s.runInput([200]);
+      // past x > 100, x === 7 cannot hold; on the other path it can
+      const wanted = s.frontier().find((f) => f.want === "x === 7")!;
+      const { item, run } = await s.exploreItem(wanted.id);
+      expect(item.status).toBe("infeasible");
+      expect(run?.value).toBe(optimistic ? "low seven" : undefined);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
 describe("slicing", () => {
   for (const [file, exp] of TARGETS) {
     it(`finds the same on ${exp}`, async () => {
@@ -275,4 +304,47 @@ describe("retry budgets", () => {
     expect(rep.solver.deferredAgain).toBe(0);
     expect(rep.frontier.deferred).toBe(rep.solver.deferred);
   });
+});
+
+describe("strings of any length", () => {
+  async function explore(body: string, extra: Partial<SessionOptions> = {}) {
+    const file = target(`export function f(s: string) { ${body} }`);
+    const s = await Session.create({ file, exportName: "f", ledgerDir: tmp(), replayOnV8: false, ...extra });
+    try {
+      return await s.explore({ maxRuns: 40 });
+    } finally {
+      await s.close();
+    }
+  }
+
+  // refinement answers some of these by itself: with and without it
+  for (const refine of [true, false]) {
+    const how = refine ? "" : " without refinement";
+    it(`reaches branches that need long strings${how}`, async () => {
+      for (const condition of [
+        `s.length > 30 && s.length < 40 && s.indexOf("k=") > 25`,
+        `s.length > 60 && s.indexOf("#") === 55`,
+        `s.indexOf("!") > 320`,
+      ]) {
+        const rep = await explore(`if (${condition}) return 1; return 0;`, { refine });
+        expect(`${condition}: ${rep.coverage.sidesCovered}/${rep.coverage.sidesTotal}`).toBe(
+          `${condition}: ${rep.coverage.sidesTotal}/${rep.coverage.sidesTotal}`,
+        );
+      }
+    }, 60_000);
+
+    it(`calls infeasible what no length satisfies${how}`, async () => {
+      const rep = await explore(`if (s.indexOf("x") >= 0) { if (!s.includes("x")) return 1; } return 0;`, { refine });
+      expect(rep.frontier.infeasible).toBe(1);
+      expect(rep.frontier.unknown).toBe(0);
+    });
+  }
+
+  it("calls unknown what is unsat within the bounds only, as far as anything shows", async () => {
+    // the solutions are b, bab, babab, ...: none has an even length, which no
+    // bounded or open encoding shows and the string theory does not find
+    const rep = await explore(`if (s + "ab" === "ba" + s) { if (s.length % 2 === 0) return 1; } return 0;`);
+    expect(rep.frontier.infeasible).toBe(0);
+    expect(rep.frontier.unknown).toBe(1);
+  }, 60_000);
 });
