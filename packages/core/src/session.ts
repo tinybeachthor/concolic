@@ -3432,7 +3432,8 @@ function distinctKeys(vars: readonly VarLike[]): string[] {
     // variables of one collection with different sorts are alternatives of one key type
     if (at) groups.set(`${at[1]} ${v.kind}`, [...(groups.get(`${at[1]} ${v.kind}`) ?? []), smtVarName(v.name)]);
   }
-  return [...groups.values()].filter((g) => g.length > 1).map((g) => `(distinct ${g.join(" ")})`);
+  // pair by pair: the bit-vector encoding takes no longer `distinct`
+  return [...groups.values()].flatMap((g) => g.flatMap((a, i) => g.slice(i + 1).map((b) => `(distinct ${a} ${b})`)));
 }
 
 function lexLess(a: number[], b: number[]): boolean {
