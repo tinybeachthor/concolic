@@ -7,7 +7,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compare, parseLog } from "../../../scripts/bench-queries.ts";
 import { BvUnsupported, checkBv, encodeBv } from "../src/bvenc.ts";
 import { Solver } from "../src/solver.ts";
-import { strLit } from "../src/sym.ts";
+import { SmtTranslator, strLit, SymKind, SymOp } from "../src/sym.ts";
+import { TraceBuilder } from "./traces.ts";
 
 let z3: Solver;
 let bv: Solver;
@@ -97,6 +98,65 @@ describe("bit-vector encoding", () => {
     // y and n are not involved
     expect(r.core).not.toContain(`(= |n| 2)`);
     expect(r.core).not.toContain(`(<= (str.len |y|) 4)`);
+  });
+
+  it("encodes toLowerCase and toUpperCase, in the translator's own terms, as the string theory does", async () => {
+    const tb = new TraceBuilder();
+    const x = tb.var("x", SymKind.STR, "");
+    const y = tb.var("y", SymKind.STR, "");
+    const lower = (a: number) => tb.op(SymOp.LOWER, SymKind.STR, a);
+    const upper = (a: number) => tb.op(SymOp.UPPER, SymKind.STR, a);
+    const tr = new SmtTranslator(tb.trace);
+    const term = (id: number) => tr.term(id).s;
+    const lx = term(lower(x));
+    const ux = term(upper(x));
+    const forms = [
+      `(= ${lx} |y|)`,
+      `(= ${ux} |y|)`,
+      `(= ${term(lower(upper(x)))} |y|)`,
+      `(str.prefixof "AZ" ${ux})`,
+      `(str.suffixof |y| ${term(lower(tb.op(SymOp.ADD, SymKind.STR, x, y)))})`,
+      `(= (str.indexof ${lx} "z" 0) |n|)`,
+      `(= (str.to_code (str.at ${ux} |n|)) 90)`,
+      `(str.< ${lx} ${ux})`,
+      `(and (distinct |x| |y|) (= ${lx} ${term(lower(y))}))`,
+      // never: no capital is left
+      `(str.contains ${lx} "A")`,
+    ];
+    // the translator names long terms: their definitions go with the query
+    const decls = [...DECLS, ...tr.auxFor(forms).decls];
+    expect(decls.join("\n")).toContain("(_ Char 65)");
+    expect(decls.join("\n")).toContain("(_ Char 97)");
+    // both ends of both ranges, their neighbours, and a letter outside ASCII
+    const inputs: [string, string, number][] = [
+      ["@AZ[", "@az[", 1],
+      ["`az{", "`AZ{", 2],
+      ["AzZ", "azz", 1],
+      ["aZ", "AZ", 1],
+      ["Éq", "ÉQ", 0],
+      ["", "", -1],
+    ];
+    const answers = new Set<string>();
+    for (const f of forms) {
+      for (const [a, b, n] of inputs) {
+        const pins = [`(= |x| ${strLit(a)})`, `(= |y| ${strLit(b)})`, `(= |n| ${n < 0 ? `(- ${-n})` : n})`];
+        const layer = [...BOUNDS, ...pins, f];
+        const want = (await z3.check(decls, layer, [], { cores: false })).status;
+        const got = (await checkBv(bv, decls, [layer], [], { cores: false }))[0]!.status;
+        expect(`${f} x=${a} y=${b} n=${n}: ${got}`).toBe(`${f} x=${a} y=${b} n=${n}: ${want}`);
+        answers.add(want);
+      }
+      const layer = [...BOUNDS, f];
+      const r = (await checkBv(bv, decls, [layer], VARS, { cores: false }))[0]!;
+      if (r.status === "sat") {
+        const pins = [...r.model].map(([k, v]) => `(= ${k} ${typeof v === "string" ? strLit(v) : Number(v) < 0 ? `(- ${-Number(v)})` : v})`);
+        expect((await z3.check(decls, [...layer, ...pins], [], { cores: false })).status, f).toBe("sat");
+      } else {
+        expect(r.status, f).toBe("unsat");
+        expect((await z3.check(decls, layer, [], { cores: false })).status, f).not.toBe("sat");
+      }
+    }
+    expect([...answers].sort()).toEqual(["sat", "unsat"]);
   });
 
   it("reads length and negated bounds, and agrees with the string theory under them", async () => {
