@@ -23,9 +23,21 @@ async function load(from, name) {
 const isJsonSchema = (s) =>
   s !== null && typeof s === "object" && ["type", "properties", "anyOf", "oneOf", "allOf", "$ref", "const", "enum", "items"].some((k) => k in s);
 
+/** zod 4 has no JSON Schema for Date, Map and Set: they are marked "x-type" */
+const zodOptions = {
+  unrepresentable: "any",
+  override({ zodSchema, jsonSchema: out }) {
+    const def = zodSchema?._zod?.def;
+    const inner = (s) => s["~standard"].jsonSchema.input({ target: "draft-2020-12", libraryOptions: zodOptions });
+    if (def?.type === "date") out["x-type"] = "date";
+    if (def?.type === "set") Object.assign(out, { "x-type": "set", items: inner(def.valueType) });
+    if (def?.type === "map") Object.assign(out, { "x-type": "map", "x-key": inner(def.keyType), items: inner(def.valueType) });
+  },
+};
+
 async function jsonSchema(s, from) {
   const standard = s?.["~standard"];
-  if (standard?.jsonSchema?.input) return standard.jsonSchema.input({ target: "draft-2020-12", libraryOptions: { unrepresentable: "any" } });
+  if (standard?.jsonSchema?.input) return standard.jsonSchema.input({ target: "draft-2020-12", libraryOptions: zodOptions });
   if (typeof s?.toJsonSchema === "function") return s.toJsonSchema(); // ArkType
   if (standard?.vendor === "valibot") return (await load(from, "@valibot/to-json-schema")).toJsonSchema(s, { errorMode: "ignore" });
   if (s?._def?.typeName) {
@@ -65,6 +77,10 @@ function decode(v) {
   if (Array.isArray(v)) return v.map(decode);
   if (v === null || typeof v !== "object") return v;
   if (v.$undefined === true) return undefined;
+  const only = Object.keys(v).length === 1;
+  if (only && "$date" in v) return new Date(v.$date ?? NaN);
+  if (only && Array.isArray(v.$map)) return new Map(v.$map.map(decode));
+  if (only && Array.isArray(v.$set)) return new Set(v.$set.map(decode));
   const o = {};
   for (const k of Object.keys(v)) if (k !== "__proto__") o[k] = decode(v[k]);
   return o;

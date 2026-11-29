@@ -4,7 +4,8 @@
 import path from "node:path";
 import ts from "typescript";
 import type { Target } from "./bundle.ts";
-import { loadCompilerOptions, SchemaBuilder, type SchemaNode } from "./schema.ts";
+import { altsOf, loadCompilerOptions, SchemaBuilder, type SchemaNode } from "./schema.ts";
+import { mergeShapes } from "./shapes.ts";
 
 export interface TestCondition {
   /** a TypeScript expression over the target's parameter names */
@@ -32,7 +33,18 @@ function loosen(node: SchemaNode): SchemaNode | undefined {
     case "string":
       return { kind: "string" };
     case "boolean":
+    case "null":
+    case "union":
+    case "date":
       return node;
+    case "map": {
+      const [key, value] = [loosen(node.key), loosen(node.value)];
+      return key && value && { ...node, key, value };
+    }
+    case "set": {
+      const element = loosen(node.element);
+      return element && { ...node, element };
+    }
     case "object": {
       const fields = node.fields.flatMap((f) => {
         const inner = loosen(f.node);
@@ -42,46 +54,23 @@ function loosen(node: SchemaNode): SchemaNode | undefined {
     }
     case "array": {
       const element = loosen(node.element);
-      return element && { ...node, element };
+      return element && { kind: "array", element, maxLength: node.maxLength };
+    }
+    case "tuple": {
+      const elements = node.elements.map(loosen);
+      return elements.every((e) => e !== undefined) ? { kind: "tuple", elements } : undefined;
+    }
+    case "alts": {
+      const alts = node.alts.map(loosen).filter((a) => a !== undefined);
+      return alts.length ? altsOf(alts) : undefined;
     }
     case "optional": {
       const inner = loosen(node.inner);
       return inner && { ...node, inner };
     }
-    case "union":
-    case "alts":
-      return node;
     case "unsupported":
       return undefined;
   }
-}
-
-/** both shapes at once; undefined where they disagree */
-function merge(a: SchemaNode, b: SchemaNode): SchemaNode | undefined {
-  if (a.kind === "optional" || b.kind === "optional") {
-    const inner = merge(a.kind === "optional" ? a.inner : a, b.kind === "optional" ? b.inner : b);
-    const absent = a.kind === "optional" ? a.absent : (b as { absent: "undefined" | "null" }).absent;
-    return inner && { kind: "optional", inner, absent };
-  }
-  if (a.kind === "object" && b.kind === "object") {
-    const fields = [...a.fields];
-    for (const f of b.fields) {
-      const i = fields.findIndex((x) => x.name === f.name);
-      if (i < 0) fields.push(f);
-      else {
-        const node = merge(fields[i]!.node, f.node);
-        if (node) fields[i] = { name: f.name, node };
-        else fields.splice(i, 1);
-      }
-    }
-    return { kind: "object", fields, open: true };
-  }
-  if (a.kind === "array" && b.kind === "array") {
-    const element = merge(a.element, b.element);
-    return element && { kind: "array", element, maxLength: Math.max(a.maxLength, b.maxLength) };
-  }
-  if (a.kind !== b.kind) return undefined;
-  return JSON.stringify(a) === JSON.stringify(b) || a.kind === "number" || a.kind === "string" || a.kind === "boolean" ? a : undefined;
 }
 
 const MOCK_CALLS = new Set(["vi.mock", "vi.doMock", "jest.mock", "mock.module"]);
@@ -101,6 +90,9 @@ export function readTestCalls(target: Target, testFiles: string[], o: { tsconfig
   const decl = exported?.valueDeclaration ?? exported?.declarations?.[0];
   const signature = exported && decl && checker.getSignaturesOfType(checker.getTypeOfSymbolAtLocation(exported, decl), ts.SignatureKind.Call)[0];
   const params = signature?.getParameters().map((p) => p.name) ?? [];
+  const last = signature?.getParameters().at(-1)?.valueDeclaration;
+  /** index of a rest parameter, which takes every later argument */
+  const rest = last && ts.isParameter(last) && last.dotDotDotToken ? params.length - 1 : Infinity;
   const facts: TestFacts = { shapes: params.map(() => undefined), generators: [], preconditions: [], mocks: new Map() };
   if (!exported) return facts;
   /** parameters whose call sites disagree: no shape */
@@ -115,12 +107,20 @@ export function readTestCalls(target: Target, testFiles: string[], o: { tsconfig
     if (!tf) continue;
     const at = (n: ts.Node) => `${path.relative(process.cwd(), tf.fileName)}:${tf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`;
 
-    const argumentShape = (i: number, arg: ts.Expression) => {
+    const argumentShape = (at: number, arg: ts.Expression) => {
+      if (ts.isSpreadElement(arg)) return;
+      const i = Math.min(at, rest);
       const type = checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(arg));
-      const node = loosen(new SchemaBuilder(checker, arg, { maxArrayLength: o.maxArrayLength }).build(type));
+      const one: SchemaNode | undefined =
+        type.flags & ts.TypeFlags.Null
+          ? { kind: "null" }
+          : type.flags & ts.TypeFlags.Undefined
+            ? { kind: "unsupported", tsType: "undefined" }
+            : loosen(new SchemaBuilder(checker, arg, { maxArrayLength: o.maxArrayLength }).build(type));
+      const node: SchemaNode | undefined = one && at >= rest ? { kind: "array", element: one, maxLength: o.maxArrayLength ?? 6 } : one;
       if (!node || conflicting.has(i)) return;
       const prev = facts.shapes[i];
-      const next = prev ? merge(prev, node) : node;
+      const next = prev ? mergeShapes(prev, node) : node;
       facts.shapes[i] = next;
       if (!next) conflicting.add(i);
     };
@@ -183,7 +183,7 @@ export function readTestCalls(target: Target, testFiles: string[], o: { tsconfig
     const visit = (n: ts.Node) => {
       if (ts.isCallExpression(n)) {
         const callee = n.expression.getText();
-        if (isTarget(n.expression)) n.arguments.slice(0, params.length).forEach((a, i) => argumentShape(i, a));
+        if (isTarget(n.expression)) n.arguments.slice(0, rest === Infinity ? params.length : undefined).forEach((a, i) => argumentShape(i, a));
         else if (/(^|\.)property$|(^|\.)asyncProperty$/.test(callee)) property(n);
         const spec = n.arguments[0];
         if (MOCK_CALLS.has(callee) && spec && ts.isStringLiteralLike(spec)) {

@@ -4,7 +4,7 @@
 // Value constraints (bounds, patterns, enums) do not become input domains:
 // the target receives what its callers send, so inputs the schema rejects
 // must stay reachable. They are used to make accepted inputs.
-import { isPathName, MAX_SEED_ARRAY, OPAQUE, UNDEFINED, type Literal, type ObjectSchema, type SchemaNode } from "../../frontend/src/index.ts";
+import { altsOf, DEFAULT_TIME, isPathName, MAX_SEED_ARRAY, OPAQUE, UNDEFINED, type Literal, type ObjectSchema, type SchemaNode, markOwn } from "../../frontend/src/index.ts";
 
 export interface JsonSchema {
   type?: string | string[];
@@ -14,6 +14,7 @@ export interface JsonSchema {
   patternProperties?: Record<string, JsonSchema>;
   propertyNames?: JsonSchema;
   items?: JsonSchema | JsonSchema[] | boolean;
+  additionalItems?: JsonSchema | boolean;
   prefixItems?: JsonSchema[];
   minItems?: number;
   maxItems?: number;
@@ -32,6 +33,9 @@ export interface JsonSchema {
   oneOf?: JsonSchema[];
   allOf?: JsonSchema[];
   $ref?: string;
+  /** a value JSON Schema has no type for (see schema-runner.mjs); items: values */
+  "x-type"?: "date" | "map" | "set";
+  "x-key"?: JsonSchema;
   $defs?: Record<string, JsonSchema>;
   definitions?: Record<string, JsonSchema>;
 }
@@ -77,13 +81,21 @@ function literalNode(values: unknown[]): SchemaNode {
   const present = values.filter((v) => v !== null);
   const kinds = new Set(present.map((v) => typeof v));
   const kinded = (["boolean", "number", "string"] as const).filter((k) => kinds.has(k)).map((kind) => ({ kind }));
-  const inner: SchemaNode = !present.length || kinded.length !== kinds.size ? OPAQUE : kinded.length === 1 ? kinded[0]! : { kind: "alts", alts: kinded };
+  const inner: SchemaNode = !present.length || kinded.length !== kinds.size ? OPAQUE : (altsOf(kinded) ?? OPAQUE);
   return present.length < values.length ? { kind: "optional", inner, absent: "null" } : inner;
 }
 
 export function nodeFromJsonSchema(schema: JsonSchema, root: JsonSchema = schema, depth = 0): SchemaNode {
   if (typeof schema !== "object" || depth > MAX_DEPTH) return OPAQUE;
   const js = resolveSchema(schema, root);
+  const inner = () => (typeof js.items === "object" && !Array.isArray(js.items) ? nodeFromJsonSchema(js.items, root, depth + 1) : OPAQUE);
+  if (js["x-type"] === "date") return { kind: "date" };
+  if (js["x-type"] === "set") return { kind: "set", element: inner(), maxLength: 6 };
+  if (js["x-type"] === "map") {
+    const key = js["x-key"] ? nodeFromJsonSchema(js["x-key"], root, depth + 1) : OPAQUE;
+    const primitive = key.kind === "boolean" || key.kind === "number" || key.kind === "string";
+    return primitive ? { kind: "map", key, value: inner(), maxLength: 6 } : OPAQUE;
+  }
   if (js.const !== undefined) return literalNode([js.const]);
   if (js.enum) return literalNode(js.enum);
   const alts = alternatives(js);
@@ -99,11 +111,16 @@ export function nodeFromJsonSchema(schema: JsonSchema, root: JsonSchema = schema
       return { kind: "boolean" };
     case "array": {
       const prefix = js.prefixItems ?? (Array.isArray(js.items) ? js.items : undefined);
-      const items = prefix
-        ? prefix.map((p) => nodeFromJsonSchema(p, root, depth + 1))
-        : [typeof js.items === "object" && !Array.isArray(js.items) ? nodeFromJsonSchema(js.items, root, depth + 1) : OPAQUE];
-      const same = items.every((x) => JSON.stringify(x) === JSON.stringify(items[0]));
-      return { kind: "array", element: same && items[0] ? items[0] : OPAQUE, maxLength: Math.max(6, Math.min(MAX_SEED_ARRAY, js.minItems ?? 0)) };
+      const rest = js.prefixItems ? js.items : js.additionalItems;
+      const maxLength = Math.max(6, Math.min(MAX_SEED_ARRAY, js.minItems ?? 0));
+      const item = typeof (prefix ? rest : js.items) === "object" ? nodeFromJsonSchema((prefix ? rest : js.items) as JsonSchema, root, depth + 1) : undefined;
+      if (!prefix) return { kind: "array", element: item ?? OPAQUE, maxLength };
+      const elements = prefix.map((p) => nodeFromJsonSchema(p, root, depth + 1));
+      // a tuple whose rest is the same type as its elements is an array
+      if (item && elements.every((x) => JSON.stringify(x) === JSON.stringify(item))) {
+        return { kind: "array", element: item, maxLength: Math.max(maxLength, prefix.length) };
+      }
+      return { kind: "tuple", elements };
     }
     case "object":
       return objectNode(js, root, depth);
@@ -140,11 +157,10 @@ function unionNode(alts: JsonSchema[], root: JsonSchema, depth: number): SchemaN
   }
   if (rest.length === 1) return nodeFromJsonSchema(rest[0]!, root, depth);
   const nodes = rest.map((a) => nodeFromJsonSchema(a, root, depth));
-  if (nodes.every((n) => n.kind === "boolean" || n.kind === "number" || n.kind === "string")) {
-    const kinds = (["boolean", "number", "string"] as const).filter((k) => nodes.some((n) => n.kind === k)).map((kind) => ({ kind }));
-    return kinds.length === 1 ? kinds[0]! : { kind: "alts", alts: kinds };
-  }
-  if (!nodes.every((n) => n.kind === "object")) return OPAQUE;
+  // one unknown alternative leaves the whole type to other sources
+  if (nodes.some((n) => n.kind === "unsupported")) return OPAQUE;
+  const mixed = () => altsOf(nodes) ?? OPAQUE;
+  if (!nodes.every((n) => n.kind === "object")) return mixed();
   // told apart by a property with a distinct constant in every alternative
   for (const name of Object.keys(rest[0]!.properties ?? {})) {
     if (!isPathName(name)) continue;
@@ -164,13 +180,15 @@ function unionNode(alts: JsonSchema[], root: JsonSchema, depth: number): SchemaN
     return {
       kind: "union",
       discriminant: name,
-      variants: (nodes as ObjectSchema[]).map((node, i) => ({
-        tag: all[i]!,
-        node: { ...node, fields: node.fields.map((f) => (f.name === name ? { name, node: domain } : f)) },
-      })),
+      variants: markOwn(
+        (nodes as ObjectSchema[]).map((node, i) => ({
+          tag: all[i]!,
+          node: { ...node, fields: node.fields.map((f) => (f.name === name ? { name, node: domain } : f)) },
+        })),
+      ),
     };
   }
-  return OPAQUE;
+  return mixed();
 }
 
 // ---- accepted values ---------------------------------------------------------
@@ -214,6 +232,14 @@ class Generator {
 
   async value(schema: JsonSchema, at: string, full: boolean, picked: ReadonlyMap<string, number>, depth: number): Promise<unknown> {
     const js = resolveSchema(typeof schema === "object" ? schema : {}, this.root);
+    const item = typeof js.items === "object" && !Array.isArray(js.items) ? js.items : {};
+    if (js["x-type"] === "date") return { $date: DEFAULT_TIME };
+    if (js["x-type"] === "set") return { $set: full && depth <= MAX_DEPTH ? [await this.value(item, `${at}<>`, full, picked, depth + 1)] : [] };
+    if (js["x-type"] === "map") {
+      if (!full || depth > MAX_DEPTH) return { $map: [] };
+      const key = await this.value(js["x-key"] ?? {}, `${at}<key>`, full, picked, depth + 1);
+      return { $map: [[key, await this.value(item, `${at}<value>`, full, picked, depth + 1)]] };
+    }
     if (js.const !== undefined) return js.const;
     if (js.enum?.length) return js.enum[this.choose(at, js.enum.length, picked)];
     const alts = alternatives(js);

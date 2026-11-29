@@ -32,7 +32,7 @@ function common(r: CaptureReport, runner: "vitest" | "node"): void {
   // failing tests and unrepresentable arguments
   expect(call(r, 0, 7)).toBeUndefined();
   expect(r.targets[0]!.skipped["call of a failing test"]).toBeGreaterThan(0);
-  expect(r.targets[1]!.skipped).toEqual({ "not representable: argument 1.v: a Date": 1 });
+  expect(r.targets[1]!.skipped).toEqual({ "not representable: argument 1.v: a URL": 1 });
   // arguments as they were before the call, undefined marked
   expect(r.targets[1]!.calls.map((c) => c.args)).toEqual([[{ k: "a", v: { $undefined: true } }, [1]]]);
   expect(call(r, 2, "x").outcome).toEqual({ status: "return" });

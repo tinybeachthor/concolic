@@ -29,24 +29,31 @@ export interface BundleOptions {
   schema?: TargetSchema;
 }
 
+// both harnesses take what a value is from the controller's own definitions
+const VALUES = fileURLToPath(new URL("./values.ts", import.meta.url));
+const VALUES_IMPORT = `import { altIndex as __altOf, defaultValue as __dflt, isAbsent as __isAbsent, isStepped as __isStepped, isUndefinedMarker as __isU, markerOf as __marker } from ${JSON.stringify(VALUES)};`;
+
 // Walks a schema at run time and wraps every leaf as a symbolic input named
 // by its path: arg0, arg0.user.name, arg0.items[1], arg0.items.length,
 // arg0.note$present. Kept in sync with packages/core/src/inputs.ts.
 const SYMBOLIZER = `
-const __isU = (v) => v !== null && typeof v === "object" && v.$undefined === true;
-const __altOf = (node, v) => node.alts.findIndex((a) =>
-  a.kind === "boolean" ? typeof v === "boolean"
-  : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
-const __dflt = (a) => a.kind === "boolean" ? false : a.example !== undefined ? a.example : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
 // a value outside the schema, passed through as it is
 const __raw = (v) => {
   if (__isU(v)) return undefined;
   if (Array.isArray(v)) return v.map(__raw);
   if (v === null || typeof v !== "object") return v;
+  const marker = __marker(v);
+  if (marker === "$date") return new Date(v.$date ?? NaN);
+  if (marker === "$map") return new Map(v.$map.map(__raw));
+  if (marker === "$set") return new Set(v.$set.map(__raw));
   const o = {};
   for (const k of Object.keys(v)) if (k !== "__proto__") o[k] = __raw(v[k]);
   return o;
 };
+// an array input too short for its type is made of defaults
+const __elements = (node, v) => (Array.isArray(v) ? v : __dflt(node));
+// the contents of a $map or $set input
+const __items = (node, v) => v !== null && typeof v === "object" && Array.isArray(v["$" + node.kind]) ? v["$" + node.kind] : [];
 // inputs the controller runs concrete (not traced): variable names
 let __concrete = null;
 const __c = (name) => __concrete !== null && __concrete.has(name);
@@ -66,12 +73,35 @@ function __sym(node, path, v) {
         }
         return o;
       }
-      for (const f of node.fields) o[f.name] = __sym(f.node, path + "." + f.name, src[f.name]);
+      // a field that differs between variants is named under its variant
+      for (const f of node.fields) o[f.name] = __sym(f.node, (f.own === undefined ? path : path + "$" + f.own) + "." + f.name, src[f.name]);
       return o;
     }
     case "array": {
-      const xs = (Array.isArray(v) ? v : []).map((e, i) => __sym(node.element, path + "[" + i + "]", e));
+      const xs = __elements(node, v).map((e, i) => __sym(node.element, path + "[" + i + "]", e));
       return __c(path + ".length") ? xs : __cc.symArray(path + ".length", xs);
+    }
+    case "tuple": {
+      const src = Array.isArray(v) ? v : [];
+      return node.elements.map((e, i) => __sym(e, path + "[" + i + "]", src[i]));
+    }
+    case "null": return null;
+    case "date": {
+      const time = __marker(v) === "$date" ? v.$date : __dflt(node).$date;
+      const valid = __c(path + "$valid") ? time !== null : __cc.symBool(path + "$valid", time !== null);
+      // a branch of the harness: an Invalid Date is tried
+      if (!valid) return new Date(NaN);
+      const ms = time ?? __dflt(node).$date;
+      return new Date(__c(path + "$time") ? ms : __cc.symNumber(path + "$time", ms));
+    }
+    case "map":
+    case "set": {
+      const set = node.kind === "set";
+      const entries = __items(node, v).map((e, i) => set
+        ? __sym(node.element, path + "$key[" + i + "]", e)
+        : [__sym(node.key, path + "$key[" + i + "]", e[0]), __sym(node.value, path + "$val[" + i + "]", e[1])]);
+      // the collection's size is a symbolic variable, as an array's length is
+      return __cc.symMap(set, __c(path + "$size") ? null : path + "$size", entries);
     }
     case "union": {
       const src = v !== null && typeof v === "object" ? v : {};
@@ -82,13 +112,15 @@ function __sym(node, path, v) {
       // the alternative is an input too: branching on it lets the explorer switch types
       const k = __altOf(node, v);
       const t = __c(path + "$alt") ? (k < 0 ? 0 : k) : __cc.symNumber(path + "$alt", k < 0 ? 0 : k);
+      const stepped = __isStepped(node);
+      const alt = (i) => __sym(node.alts[i], stepped ? path + "$" + i : path, i === k ? v : __dflt(node.alts[i]));
       for (let i = 0; i < node.alts.length; i++) {
-        if (t === i) return __sym(node.alts[i], path, i === k ? v : __dflt(node.alts[i]));
+        if (t === i) return alt(i);
       }
-      return __sym(node.alts[0], path, __dflt(node.alts[0]));
+      return alt(0);
     }
     case "optional":
-      if (v === null || v === undefined || __isU(v)) {
+      if (__isAbsent(node, v)) {
         return __c(path + "$present") ? (node.absent === "null" ? null : undefined) : __cc.symAbsent(path + "$present", node.absent === "null");
       }
       return __c(path + "$present") ? __sym(node.inner, path, v) : __cc.symPresent(path + "$present", __sym(node.inner, path, v));
@@ -107,7 +139,8 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     )});`,
   ];
   if (schema) {
-    const params = schema.params.map((p) => ({ varName: p.varName, node: p.node }));
+    lines.unshift(VALUES_IMPORT);
+    const params = schema.params.map((p) => ({ varName: p.varName, node: p.node, rest: p.rest }));
     const mocks = Object.fromEntries((schema.mocks ?? []).map((m) => [m.exportName, { node: m.returns, async: m.async }]));
     lines.push(SYMBOLIZER);
     lines.push(`const __params = ${JSON.stringify(params)};`);
@@ -124,10 +157,31 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
   const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
   return m.async ? Promise.resolve(v) : v;
 };`);
+    // a rest parameter's elements are passed one by one; the function's own
+    // rest array then takes the symbolic length (see symRest)
+    lines.push(`const __spread = (p, v) => {
+  if (p.node.kind !== "array") {
+    const x = __sym(p.node, p.varName, v);
+    return Array.isArray(x) ? x : [];
+  }
+  const xs = __elements(p.node, v).map((e, i) => __sym(p.node.element, p.varName + "[" + i + "]", e));
+  const length = p.varName + ".length";
+  if (!__c(length)) __cc.symRest(f, __cc.symArray(length, xs.slice()));
+  return xs;
+};`);
     lines.push(`__cc.entry = (input) => {
   __mockInput = input.mocks ?? {};
   __concrete = input.concrete ? new Set(input.concrete) : null;
-  return f(...__params.map((p, i) => __sym(p.node, p.varName, input.args[i])));
+  const args = [];
+  for (let i = 0; i < __params.length; i++) {
+    const p = __params[i];
+    if (p.rest) {
+      const spread = __spread(p, input.args[i]);
+      return f(...args, ...spread);
+    }
+    args[i] = __sym(p.node, p.varName, input.args[i]);
+  }
+  return f(...args);
 };`);
   } else {
     lines.push(`__cc.entry = (input) => f(...input.args.map((v) => (v !== null && typeof v === "object" && v.$undefined === true ? undefined : v)));`);
@@ -268,20 +322,20 @@ function nodeBuiltinsPlugin(mode: "engine" | "replay"): Plugin {
 // give each input slot (defaults included), plus the engine's deterministic
 // environment (virtual clock, seeded Math.random, virtual timers).
 const REPLAY_RUNTIME = `
-const __isU = (v) => v !== null && typeof v === "object" && v.$undefined === true;
-const __altOf = (node, v) => node.alts.findIndex((a) =>
-  a.kind === "boolean" ? typeof v === "boolean"
-  : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
-const __dflt = (a) => a.kind === "boolean" ? false : a.example !== undefined ? a.example : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
 // a value outside the schema, passed through as it is
 const __raw = (v) => {
   if (__isU(v)) return undefined;
   if (Array.isArray(v)) return v.map(__raw);
   if (v === null || typeof v !== "object") return v;
+  const marker = __marker(v);
+  if (marker === "$date") return new Date(v.$date ?? NaN);
+  if (marker === "$map") return new Map(v.$map.map(__raw));
+  if (marker === "$set") return new Set(v.$set.map(__raw));
   const o = {};
   for (const k of Object.keys(v)) if (k !== "__proto__") o[k] = __raw(v[k]);
   return o;
 };
+const __items = (node, v) => v !== null && typeof v === "object" && Array.isArray(v["$" + node.kind]) ? v["$" + node.kind] : [];
 function __val(node, v) {
   switch (node.kind) {
     case "number": return typeof v === "number" ? v : node.example ?? 0;
@@ -301,7 +355,12 @@ function __val(node, v) {
       for (const f of node.fields) o[f.name] = __val(f.node, src[f.name]);
       return o;
     }
-    case "array": return (Array.isArray(v) ? v : []).map((e) => __val(node.element, e));
+    case "array": return (Array.isArray(v) ? v : __dflt(node)).map((e) => __val(node.element, e));
+    case "tuple": return node.elements.map((e, i) => __val(e, Array.isArray(v) ? v[i] : undefined));
+    case "null": return null;
+    case "date": return new Date(__marker(v) === "$date" ? v.$date ?? NaN : __dflt(node).$date);
+    case "map": return new Map(__items(node, v).map((e) => [__val(node.key, e[0]), __val(node.value, e[1])]));
+    case "set": return new Set(__items(node, v).map((e) => __val(node.element, e)));
     case "union": {
       const src = v !== null && typeof v === "object" ? v : {};
       const variant = node.variants.find((x) => x.tag === src[node.discriminant]) ?? node.variants[0];
@@ -309,10 +368,10 @@ function __val(node, v) {
     }
     case "alts": {
       const k = __altOf(node, v);
-      return k < 0 ? __dflt(node.alts[0]) : __val(node.alts[k], v);
+      return k < 0 ? __val(node.alts[0], __dflt(node.alts[0])) : __val(node.alts[k], v);
     }
     case "optional":
-      if (v === null || v === undefined || __isU(v)) return node.absent === "null" ? null : undefined;
+      if (__isAbsent(node, v)) return node.absent === "null" ? null : undefined;
       return __val(node.inner, v);
     default:
       return __raw(v);
@@ -369,12 +428,15 @@ function __runTimer() {
 
 function replayHarnessSource(absFile: string, exportName: string, schema: TargetSchema): string {
   const params = schema.params.map((p) => p.node);
+  const rest = !!schema.params.at(-1)?.rest;
   const mocks = Object.fromEntries((schema.mocks ?? []).map((m) => [m.exportName, { node: m.returns, async: m.async }]));
   return [
     `import * as m from ${JSON.stringify(absFile)};`,
+    VALUES_IMPORT,
     REPLAY_RUNTIME,
     `const __params = ${JSON.stringify(params)};`,
     `const __mocks = ${JSON.stringify(mocks)};`,
+    `const __rest = ${rest};`,
     `let __input = { args: [], mocks: {} };`,
     `const __calls = {};`,
     `globalThis.__ccNote = () => {};`,
@@ -389,7 +451,12 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
   const f = m[${JSON.stringify(exportName)}];
   let settled = false;
   Promise.resolve()
-    .then(() => f(...__params.map((node, i) => __val(node, input.args[i]))))
+    .then(() => {
+      const args = __params.map((node, i) => __val(node, input.args[i]));
+      if (!__rest) return f(...args);
+      const spread = args.pop();
+      return f(...args, ...(Array.isArray(spread) ? spread : []));
+    })
     .then(
       (v) => { settled = true; if (!__outcome) __outcome = { status: "return", value: v === undefined ? { $undefined: true } : v }; },
       (e) => { settled = true; if (!__outcome) __outcome = { status: "throw", error: __describe(e) }; },

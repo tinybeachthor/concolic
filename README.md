@@ -52,16 +52,17 @@ Modeled builtins: `charAt`, `charCodeAt`, `at`, `indexOf`, `lastIndexOf`,
 `Math.floor/ceil/trunc/abs/min/max`, `RegExp.prototype.test` without the `g`/`y`
 flags (compiled to an SMT regex in `packages/core/src/regex.ts`: classes,
 groups, alternation, quantifiers, anchors at the ends; backreferences,
-lookaround and `\b` stay unsupported), and `for...of` over arrays (the loop
-exit is a condition on the length). Other native
+lookaround and `\b` stay unsupported), `for...of` over arrays (the loop
+exit is a condition on the length), and `Date`, `Map` and `Set` (see
+"Parameter types"). Other native
 calls with symbolic arguments return concrete results and are reported as
 `unmodeled-call` events; symbolic object keys and array indexes are reported as
 `symbolic-key` / `symbolic-index` events.
 
 Inputs are named by path (`arg0.items[2].qty`, `arg0.items.length`,
-`arg0.coupon$present`, `arg0.mode$alt` for the alternative of a primitive
-union); the harness walks the schema at run time, and the
-controller applies models to those paths (`packages/core/src/inputs.ts`).
+`arg0.coupon$present`, `arg0.mode$alt` for the alternative of a union); the
+harness walks the schema at run time, and the controller applies models to
+those paths (`packages/core/src/inputs.ts`).
 
 Numbers are encoded per query: Int (with Real for `/`) by default, or 64-bit
 bit-vectors when the constraints involve bitwise operators. Strings use Z3's
@@ -119,6 +120,53 @@ solver wins a race, and so which model a query gets, can vary between runs.
 bit-vector queries on Z3. Z3 is added back for a kind of query nothing listed
 covers in full. `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
 
+## Parameter types
+
+| Declared type | Inputs |
+| --- | --- |
+| `number`, `string`, `boolean`, literal unions, enums | symbolic values |
+| objects, interfaces, intersections (`A & B`), index signatures | each field; symbol-keyed brands are not fields |
+| `T[]`, `[T, ...T[]]` | symbolic length (6 at most), at least the required elements |
+| tuples | each position with its own type |
+| rest parameters (`...xs`) | passed one argument each, with a symbolic count |
+| `T?`, `T \| null`, `T \| null \| undefined` | present or absent; `null` as well as `undefined` |
+| discriminated unions | the discriminant picks the variant |
+| other unions (`string \| string[]`, `Date \| number`, `{ id } \| { name }`) | `path$alt` picks the alternative |
+| type parameters | their constraint (unconstrained: like `unknown`) |
+| `Date` | whether it is valid, and its time |
+| `Map<K, V>` with primitive `K`, `Set<T>` (and readonly forms) | symbolic size (6 at most), keys and values |
+
+Nothing is generated outside the declared type. What cannot be generated
+(`any`, `unknown`, `object`, functions, classes and subclasses, typed arrays,
+`bigint`, weak collections, maps keyed by objects) is listed by `unmodeled()`
+as `unmodeled-type`; a union drops such members and keeps the others (at most
+one array or tuple, one `Map`, one `Set`, and 8 alternatives; objects must
+differ in their required fields or those fields' types). Tests and validation
+schemas can say what `any` and `unknown` hold (below).
+
+Variables of an object or collection alternative carry its index
+(`arg0$1.width`) only when a union has two alternatives with parts, and so do
+fields that variants of a discriminated union type differently; `assume()`
+cannot name those from the source. A `Date` is `arg0$valid` and `arg0$time`; a
+collection `arg0$size`, `arg0$key[i]` and `arg0$val[i]`. In run inputs they are
+written `{ "$date": ms }` (`null`: invalid), `{ "$map": [[key, value]] }` and
+`{ "$set": [element] }`.
+
+In the engine:
+
+- **Dates** keep their symbolic time through `new Date(n)`, `getTime`,
+  `valueOf`, `setTime`, comparisons and arithmetic, `Math` functions,
+  `getUTCHours/Minutes/Seconds/Milliseconds/Day`. Calendar fields, local-time
+  getters, setters other than `setTime`, strings and parsing are concrete and
+  reported as `unmodeled-call`.
+- **Map and Set** lookups (`get`, `has`, `delete`, `set`, `add`) that involve an
+  input are recorded as the comparisons they stand for, so a run can be made to
+  hit another entry or miss; a miss in an input collection also tries one more
+  entry. Past 32 comparisons a lookup is concrete. `size`, iteration and
+  `forEach` of an input collection are conditions on its size, as array loops
+  are on the length. This applies to a target's own tables too. Lookups by
+  object identity are unaffected.
+
 ## Declared refinements
 
 A parameter, field or mocked return type may say more than its base type.
@@ -165,7 +213,8 @@ target's module wrapped so that each call records its arguments and outcome.
 
 - gives opaque parameter parts (`any`, `unknown`, `object`, index signatures)
   the shape of the arguments' types at the call sites and of the captured
-  values. Declared types are never narrowed. Arrays longer than 6 raise the
+  values (values of several kinds become a union). Declared types are never
+  narrowed. Arrays longer than 6 raise the
   bound to up to 16.
 - runs the calls as seeds and, for the queries around them, widens the size
   bounds to the seed's values (a path through a 40-character string cannot be
@@ -218,8 +267,8 @@ path in the engine, whose branches would have no source position.
 
 Only arguments are captured, not what tests feed through `fs`, `process.env`
 or mocks. Calls from inside the target's own module are not seen, CommonJS
-targets are not captured, arguments that are not plain data (class instances,
-`Date`, functions) are skipped with the reason, and Jest and Mocha are not
+targets are not captured, arguments that are not data (class instances other
+than `Date`, `Map` and `Set`, functions) are skipped with the reason, and Jest and Mocha are not
 supported. `it.concurrent` tests run one at a time during capture. Schemas
 applied to `process.env`, file contents or mock return values are not used,
 and wrong-typed values for a schema's fields are not generated.

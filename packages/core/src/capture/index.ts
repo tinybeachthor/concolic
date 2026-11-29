@@ -298,6 +298,7 @@ function collect(lines: Line[], report: CaptureReport): void {
 export function seedsOf(capture: TargetCapture, mocks: ReadonlyMap<string, string[]> = new Map()): Seed[] {
   return capture.calls.map((c) => ({
     input: { args: c.args, mocks: {} },
+    call: true,
     kind: "test",
     source: c.test,
     file: c.file,

@@ -51,7 +51,8 @@ Node built-ins: path, buffer, events, util, assert, os, timers, url are shims;
 file reads (fs.readFile()#k), existsSync and process.env keys are symbolic
 inputs; time and Math.random are deterministic; other built-ins (http, crypto,
 ...) are not available in the engine.
-Inputs in JSON use {"$undefined": true} for undefined.`;
+Inputs in JSON use {"$undefined": true} for undefined, {"$date": ms} for a Date
+({"$date": null}: invalid), {"$map": [[key, value]]} and {"$set": [element]}.`;
 
 type Json = Record<string, unknown>;
 
@@ -251,11 +252,13 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
       });
       const s = session;
       const schemas = s.validatorSummary();
+      const left = (kind: string) => s.unmodeled().filter((e) => e.kind === kind).map((e) => e.detail);
       return {
         target: `${rel(s.opts.file)}#${s.opts.exportName}`,
         params: s.schema.params.map((p) => ({ name: p.name, type: p.tsType, modeled_as: p.node })),
-        // declared predicates exploration does not respect
-        ...(s.events.size ? { unmodeled_refinements: [...s.events.values()].map((e) => e.detail) } : {}),
+        // declared predicates exploration does not respect, and types it generates nothing for
+        ...(left("unmodeled-refinement").length ? { unmodeled_refinements: left("unmodeled-refinement") } : {}),
+        ...(left("unmodeled-type").length ? { unmodeled_types: left("unmodeled-type") } : {}),
         known_findings: s.findings().map((f) => findingView(f, s)),
         ...(schemas.length ? { validation_schemas: schemas } : {}),
         ...(s.validatorErrors.length ? { validation_schema_errors: s.validatorErrors } : {}),
@@ -385,7 +388,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
     "run_input",
     {
       description:
-        'Run the target on concrete arguments (JSON array; {"$undefined": true} for undefined). Mocked functions return values from `mocks` (name -> list of return values per call) or defaults.',
+        'Run the target on concrete arguments (JSON array; {"$undefined": true} for undefined, {"$date": ms}, {"$map": [[k, v]]}, {"$set": [x]}). Mocked functions return values from `mocks` (name -> list of return values per call) or defaults.',
       inputSchema: {
         args: z.array(z.unknown()),
         mocks: z.record(z.string(), z.array(z.unknown())).optional(),
