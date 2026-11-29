@@ -4,17 +4,47 @@
 import path from "node:path";
 import ts from "typescript";
 import type { Target } from "./bundle.ts";
+import { findValidators, type ValidatorRef } from "./validators.ts";
+import { defaultValue, isStructured, requiredFields, UNDEFINED } from "./values.ts";
+
+export {
+  admitsNull,
+  altIndex,
+  DEFAULT_TIME,
+  defaultValue,
+  isAbsent,
+  isPlainObject,
+  isStepped,
+  isStructured,
+  isUndefinedMarker,
+  markerOf,
+  UNDEFINED,
+  type Marker,
+} from "./values.ts";
 
 export type Literal = string | number | boolean;
 
 export interface FieldSchema {
   name: string;
   node: SchemaNode;
+  /**
+   * a union variant's field whose type differs from the same-named field of
+   * another variant: its variables are named under variant `own`
+   * (arg0$1.size), so each keeps its own type
+   */
+  own?: number;
 }
 
 export interface ObjectSchema {
   kind: "object";
   fields: FieldSchema[];
+  /**
+   * accepts other keys (an index signature, or a shape inferred from values):
+   * the harness builds only the keys a value has
+   */
+  open?: boolean;
+  /** open objects: the declared type of the other keys' values */
+  index?: SchemaNode;
 }
 
 /** a predicate a declared type puts on a value, as TypeScript over `subject` */
@@ -31,7 +61,7 @@ export interface Refinable {
   skipped?: string[];
 }
 
-export type SchemaNode =
+export type SchemaNode = (
   | ({ kind: "number"; literals?: number[]; example?: number } & Refinable)
   | { kind: "boolean" }
   | ({
@@ -41,29 +71,139 @@ export type SchemaNode =
       pattern?: string;
       example?: string;
     } & Refinable)
+  /** only as an alternative of a type that also admits undefined */
+  | { kind: "null" }
   | ObjectSchema
-  | { kind: "array"; element: SchemaNode; maxLength: number }
+  /** minLength: required leading elements, as in [T, ...T[]] */
+  | { kind: "array"; element: SchemaNode; maxLength: number; minLength?: number }
+  /** fixed length, each element with its own type */
+  | { kind: "tuple"; elements: SchemaNode[] }
+  /** a Date: variables path$valid and, if valid, path$time */
+  | { kind: "date" }
+  /** a Map with primitive keys: path$size, path$key[i], path$val[i] */
+  | { kind: "map"; key: SchemaNode; value: SchemaNode; maxLength: number }
+  /** a Set: path$size, path$key[i] */
+  | { kind: "set"; element: SchemaNode; maxLength: number }
   /** object union told apart by a literal-typed field */
-  | { kind: "union"; discriminant: string; variants: { tag: Literal; node: ObjectSchema }[] }
-  /** union of primitive types (e.g. boolean | "lax"); variable path$alt picks one */
-  | { kind: "alts"; alts: PrimitiveSchema[] }
+  | { kind: "union"; discriminant: string; variants: Variant[] }
+  /**
+   * a union of different kinds of value (boolean | "lax", string | string[]);
+   * variable path$alt picks one (see altIndex)
+   */
+  | { kind: "alts"; alts: SchemaNode[] }
   /** T | undefined (absent: "undefined") or T | null (absent: "null") */
   | { kind: "optional"; inner: SchemaNode; absent: "undefined" | "null" }
-  | { kind: "unsupported"; tsType: string };
-
-export type PrimitiveSchema = Extract<SchemaNode, { kind: "number" | "boolean" | "string" }>;
+  /** opaque: any, unknown or object, whose shape other sources may supply */
+  | { kind: "unsupported"; tsType: string; opaque?: boolean }
+) & {
+  /** members of the declared type that no input is generated for */
+  dropped?: string[];
+};
 
 export type ParamType = SchemaNode["kind"];
 
-/** index of the alternative a concrete value belongs to, or -1 */
-export function altIndex(node: { alts: PrimitiveSchema[] }, v: unknown): number {
-  return node.alts.findIndex((a) =>
-    a.kind === "boolean"
-      ? typeof v === "boolean"
-      : a.kind === "number"
-        ? typeof v === "number" && (!a.literals || a.literals.includes(v))
-        : typeof v === "string" && (!a.literals || a.literals.includes(v)),
-  );
+export type Variant = { tag: Literal; node: ObjectSchema };
+
+/** sets `own` on the fields that differ between variants (see FieldSchema.own) */
+export function markOwn(variants: Variant[]): Variant[] {
+  const seen = new Map<string, string>();
+  const differ = new Set<string>();
+  for (const v of variants) {
+    for (const f of v.node.fields) {
+      const as = JSON.stringify(f.node);
+      if ((seen.get(f.name) ?? as) !== as) differ.add(f.name);
+      seen.set(f.name, as);
+    }
+  }
+  return variants.map((v, k) => ({
+    tag: v.tag,
+    node: { ...v.node, fields: v.node.fields.map(({ own: _, ...f }) => (differ.has(f.name) ? { ...f, own: k } : f)) },
+  }));
+}
+
+/** alternatives one union is split into; the rest are left out */
+const MAX_ALTS = 8;
+
+/** the kind of value a node always holds, where there is only one */
+function valueClass(node: SchemaNode): string | undefined {
+  if (node.kind === "union") return "object";
+  if (node.kind === "tuple") return "array";
+  return node.kind === "alts" || node.kind === "optional" || node.kind === "unsupported" ? undefined : node.kind;
+}
+
+/** whether no value has both types */
+function disjoint(a: SchemaNode, b: SchemaNode): boolean {
+  const [x, y] = [valueClass(a), valueClass(b)];
+  if (!x || !y) return false;
+  if (x !== y) return true;
+  const literals = (n: SchemaNode) => (n.kind === "number" || n.kind === "string" ? (n.literals as unknown[] | undefined) : undefined);
+  const [l, m] = [literals(a), literals(b)];
+  return !!l && !!m && !l.some((v) => m.includes(v));
+}
+
+/** whether values can be told apart (see altIndex) */
+function distinguishable(a: SchemaNode, b: SchemaNode): boolean {
+  if (a.kind !== "object" || b.kind !== "object") return false;
+  const [x, y] = [requiredFields(a), requiredFields(b)];
+  if (x.length !== y.length || x.some((f) => !y.some((g) => g.name === f.name))) return true;
+  return x.some((f) => disjoint(f.node, y.find((g) => g.name === f.name)!.node));
+}
+
+/** how a value is recognised: arrays, tuples; objects, unions; each other kind */
+export function sortOf(node: SchemaNode): string {
+  return node.kind === "tuple" ? "array" : node.kind === "union" ? "object" : node.kind;
+}
+
+/** the same primitive type with the values of both */
+function widest(a: SchemaNode, b: SchemaNode): SchemaNode {
+  if ((a.kind !== "number" && a.kind !== "string") || a.kind !== b.kind) return a;
+  if (a.literals && b.literals) return { ...a, literals: [...new Set<never>([...a.literals, ...b.literals] as never[])] };
+  return JSON.stringify(a) === JSON.stringify(b) ? a : { kind: a.kind };
+}
+
+const RANK: Partial<Record<ParamType, number>> = { boolean: 0, number: 1, string: 2, null: 4 };
+
+/**
+ * A node holding any of the candidates' values: one alternative per primitive
+ * type, one array or tuple, and the objects that can be told apart. What
+ * cannot be generated is listed as dropped. `names` describe the candidates.
+ * Returns undefined if nothing can be generated.
+ */
+export function altsOf(candidates: SchemaNode[], names: string[] = [], droppedBefore: string[] = []): SchemaNode | undefined {
+  const dropped = [...droppedBefore];
+  const kept: SchemaNode[] = [];
+  candidates.forEach((candidate, i) => {
+    const name = names[i] ?? candidate.kind;
+    dropped.push(...(candidate.dropped ?? []));
+    for (const node of candidate.kind === "alts" ? candidate.alts : [candidate]) {
+      if (node.kind === "unsupported") dropped.push(node.tsType);
+      else if (node.kind === "optional") dropped.push(name);
+      else if (!isStructured(node)) {
+        const same = kept.findIndex((k) => k.kind === node.kind);
+        if (same < 0) kept.push(node);
+        else kept[same] = widest(kept[same]!, node);
+      } else {
+        // one array or tuple, one Map, one Set; objects if told apart
+        const clash = kept.some((o) => sortOf(o) === sortOf(node) && !distinguishable(o, node));
+        if (clash) dropped.push(name);
+        else kept.push(node);
+      }
+    }
+  });
+  dropped.push(...kept.splice(MAX_ALTS).map((n) => n.kind));
+  // stable: primitives first, as the variables of primitive unions are numbered
+  kept.sort((a, b) => (RANK[a.kind] ?? 3) - (RANK[b.kind] ?? 3));
+  const left = dropped.length ? { dropped: [...new Set(dropped)] } : {};
+  if (!kept.length) return undefined;
+  if (kept.length > 1) return { kind: "alts", alts: kept, ...left };
+  const { dropped: _, ...only } = kept[0]!;
+  return { ...(only as SchemaNode), ...left };
+}
+
+/** `node | null`, for a type that also admits undefined */
+function withNull(node: SchemaNode): SchemaNode {
+  if (node.kind === "unsupported") return node;
+  return altsOf([node, { kind: "null" }]) ?? node;
 }
 
 export interface ParamSchema {
@@ -77,6 +217,8 @@ export interface ParamSchema {
   /** type as written by the checker, for reports */
   tsType: string;
   optional: boolean;
+  /** `...name`: the value is an array, passed one argument per element */
+  rest?: boolean;
 }
 
 /** An imported function replaced by a stub returning symbolic values. */
@@ -112,6 +254,8 @@ export interface TargetSchema {
   line: number;
   /** mocked dependencies; call k of mock m is input variable mock.<exportName>#k */
   mocks?: MockSchema[];
+  /** validation schemas describing parameters (see validators.ts) */
+  validators?: ValidatorRef[];
 }
 
 export interface SchemaOptions {
@@ -122,14 +266,7 @@ export interface SchemaOptions {
   maxDepth?: number;
 }
 
-/** JSON stand-in for `undefined` inside run inputs */
-export const UNDEFINED = { $undefined: true } as const;
-
-export function isUndefinedMarker(v: unknown): boolean {
-  return v !== null && typeof v === "object" && (v as { $undefined?: unknown }).$undefined === true;
-}
-
-function loadCompilerOptions(file: string, tsconfig?: string): ts.CompilerOptions {
+export function loadCompilerOptions(file: string, tsconfig?: string): ts.CompilerOptions {
   const configPath = tsconfig ?? ts.findConfigFile(path.dirname(file), ts.sys.fileExists);
   if (!configPath) return { strict: true, target: ts.ScriptTarget.ES2022, allowImportingTsExtensions: true, noEmit: true };
   const cfg = ts.readConfigFile(configPath, ts.sys.readFile);
@@ -159,6 +296,13 @@ const escapeRegex = (s: string) => s.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
 
 const PRIMITIVE = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike;
 
+/** types that stand for what a type parameter is later given */
+const DEFERRED =
+  ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Conditional | ts.TypeFlags.Index | ts.TypeFlags.Substitution;
+
+/** types one parameter may expand into; the rest are left out */
+const MAX_NODES = 2000;
+
 /** a primitive intersected with marker object types: a branded type */
 interface Branded {
   base: ts.Type;
@@ -172,11 +316,13 @@ function branded(t: ts.Type): Branded | undefined {
   return bases.length === 1 && markers.length === t.types.length - 1 ? { base: bases[0]!, markers } : undefined;
 }
 
-class SchemaBuilder {
+export class SchemaBuilder {
   readonly checker: ts.TypeChecker;
   readonly maxArrayLength: number;
   readonly maxDepth: number;
   readonly at: ts.Node;
+  /** types expanded since the last reset (see MAX_NODES) */
+  nodes = 0;
 
   constructor(checker: ts.TypeChecker, at: ts.Node, o: SchemaOptions) {
     this.checker = checker;
@@ -186,7 +332,8 @@ class SchemaBuilder {
   }
 
   unsupported(t: ts.Type): SchemaNode {
-    return { kind: "unsupported", tsType: this.checker.typeToString(t) };
+    const opaque = !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.NonPrimitive));
+    return { kind: "unsupported", tsType: this.checker.typeToString(t), ...(opaque ? { opaque } : {}) };
   }
 
   literalOf(t: ts.Type): Literal | undefined {
@@ -197,7 +344,7 @@ class SchemaBuilder {
   }
 
   build(t: ts.Type, depth = 0): SchemaNode {
-    if (depth > this.maxDepth) return this.unsupported(t);
+    if (depth > this.maxDepth || ++this.nodes > MAX_NODES) return this.unsupported(t);
     const c = this.checker;
 
     if (t.isUnion()) {
@@ -206,7 +353,8 @@ class SchemaBuilder {
       const rest = t.types.filter((u) => !(u.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Null)));
       if (undef || nul) {
         if (rest.length === 0) return this.unsupported(t);
-        const inner = rest.length === 1 ? this.build(rest[0]!, depth) : this.buildUnion(rest, t, depth);
+        let inner = rest.length === 1 ? this.build(rest[0]!, depth) : this.buildUnion(rest, t, depth);
+        if (undef && nul) inner = withNull(inner);
         return { kind: "optional", inner, absent: undef ? "undefined" : "null" };
       }
       return this.buildUnion(rest, t, depth);
@@ -215,6 +363,9 @@ class SchemaBuilder {
     const brand = branded(t);
     if (brand) return this.refined(this.build(brand.base, depth), brand.markers);
     if (t.flags & ts.TypeFlags.TemplateLiteral) return this.buildTemplate(t as ts.TemplateLiteralType);
+
+    if (t.isIntersection()) return this.buildIntersection(t, depth);
+    if (t.flags & DEFERRED) return this.buildDeferred(t, depth);
 
     if (t.flags & ts.TypeFlags.NumberLike) {
       return t.isNumberLiteral() ? { kind: "number", literals: [t.value] } : { kind: "number" };
@@ -229,15 +380,103 @@ class SchemaBuilder {
       if (!el) return this.unsupported(t);
       return { kind: "array", element: this.build(el, depth + 1), maxLength: this.maxArrayLength };
     }
+    if (c.isTupleType(t)) return this.buildTuple(t as ts.TupleTypeReference, depth);
+    const builtin = this.builtinName(t);
+    if (builtin) return this.buildBuiltin(builtin, t as ts.TypeReference, depth);
     if (t.flags & ts.TypeFlags.Object && this.isPlainData(t)) return this.buildObject(t, depth);
     return this.unsupported(t);
   }
 
-  /** plain data objects only: no call signatures, methods or symbol keys (Map, Date, class instances) */
-  isPlainData(t: ts.Type): boolean {
+  /** the name of a Date, Map or Set type of the default library (not a subclass) */
+  builtinName(t: ts.Type): "Date" | "Map" | "Set" | undefined {
+    const symbol = t.getSymbol();
+    const name = symbol?.name.replace(/^Readonly(?=Map|Set)/, "");
+    if (name !== "Date" && name !== "Map" && name !== "Set") return undefined;
+    const standard = symbol!.declarations?.every((d) => /[\\/]lib\.[^\\/]*\.d\.ts$/.test(d.getSourceFile().fileName));
+    return standard ? name : undefined;
+  }
+
+  buildBuiltin(name: "Date" | "Map" | "Set", t: ts.TypeReference, depth: number): SchemaNode {
+    if (name === "Date") return { kind: "date" };
+    const [first, second] = this.checker.getTypeArguments(t).map((u) => this.build(u, depth + 1));
+    const primitive = (n: SchemaNode): boolean =>
+      n.kind === "boolean" || n.kind === "number" || n.kind === "string" || (n.kind === "alts" && n.alts.every(primitive));
+    const maxLength = this.maxArrayLength;
+    // keys are compared by value only if they are primitive
+    if (name === "Map") return first && second && primitive(first) ? { kind: "map", key: first, value: second, maxLength } : this.unsupported(t);
+    return first && first.kind !== "unsupported" ? { kind: "set", element: first, maxLength } : this.unsupported(t);
+  }
+
+  /**
+   * Required elements followed by a rest of the same type become an array
+   * with a minimum length; any other rest stays empty.
+   */
+  buildTuple(t: ts.TupleTypeReference, depth: number): SchemaNode {
+    const flags = t.target.elementFlags;
+    const types = this.checker.getTypeArguments(t);
+    const elements: SchemaNode[] = [];
+    const rest: ts.Type[] = [];
+    types.forEach((u, i) => {
+      if (flags[i]! & (ts.ElementFlags.Rest | ts.ElementFlags.Variadic)) return void rest.push(u);
+      let node = this.build(u, depth + 1);
+      if (flags[i]! & ts.ElementFlags.Optional && node.kind !== "optional") node = { kind: "optional", inner: node, absent: "undefined" };
+      elements.push(node);
+    });
+    const open = flags.at(-1)! & ts.ElementFlags.Rest;
+    if (open && flags.slice(0, -1).every((f) => f & ts.ElementFlags.Required)) {
+      const element = this.build(types.at(-1)!, depth + 1);
+      if (elements.every((e) => JSON.stringify(e) === JSON.stringify(element))) {
+        const min = elements.length;
+        return { kind: "array", element, minLength: min, maxLength: Math.max(this.maxArrayLength, min) };
+      }
+    }
+    const dropped = rest.map((u) => `...${this.checker.typeToString(u)}`);
+    return { kind: "tuple", elements, ...(dropped.length ? { dropped } : {}) };
+  }
+
+  /** a type parameter (or a type computed from one) is whatever its constraint allows */
+  buildDeferred(t: ts.Type, depth: number): SchemaNode {
+    const constraint = this.checker.getBaseConstraintOfType(t);
+    if (!constraint || constraint === t || constraint.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
+      // any type will do: validation schemas and tests may say which
+      return { kind: "unsupported", tsType: this.checker.typeToString(t), opaque: true };
+    }
+    return this.build(constraint, depth);
+  }
+
+  /** an object with only underscore-named or symbol-keyed properties, which an array can carry unnoticed */
+  isMarker(t: ts.Type): boolean {
+    if (!(t.flags & ts.TypeFlags.Object) || t.getCallSignatures().length) return false;
+    return this.checker.getPropertiesOfType(t).every((p) => p.name.startsWith("__"));
+  }
+
+  /** objects combined into one, or an array with brand markers */
+  buildIntersection(t: ts.IntersectionType, depth: number): SchemaNode {
+    if (t.types.some((u) => u.flags & DEFERRED)) {
+      const constraint = this.checker.getBaseConstraintOfType(t);
+      if (constraint && constraint !== t) return this.build(constraint, depth);
+    }
+    const lists = t.types.filter((u) => this.checker.isArrayType(u) || this.checker.isTupleType(u));
+    if (lists.length === 1 && t.types.every((u) => u === lists[0] || this.isMarker(u))) return this.build(lists[0]!, depth);
+    if (!lists.length && t.types.every((u) => u.flags & (ts.TypeFlags.Object | DEFERRED)) && this.isPlainData(t, true)) {
+      return this.buildObject(t, depth);
+    }
+    return this.unsupported(t);
+  }
+
+  /**
+   * plain data objects only: no call signatures, methods or symbol keys (Map,
+   * Date, class instances). With `brands`, symbol-keyed properties are taken
+   * for brands, which values do not have at run time.
+   */
+  isPlainData(t: ts.Type, brands = false): boolean {
     if (t.getCallSignatures().length || t.getConstructSignatures().length) return false;
     for (const prop of this.checker.getPropertiesOfType(t)) {
-      if (prop.flags & ts.SymbolFlags.Method || prop.name.startsWith("__@")) return false;
+      if (prop.flags & ts.SymbolFlags.Method) return false;
+      if (prop.name.startsWith("__@")) {
+        if (brands) continue;
+        return false;
+      }
       const decl = prop.valueDeclaration ?? prop.declarations?.[0] ?? this.at;
       if (this.checker.getTypeOfSymbolAtLocation(prop, decl).getCallSignatures().length) return false;
     }
@@ -247,6 +486,7 @@ class SchemaBuilder {
   buildObject(t: ts.Type, depth: number): ObjectSchema {
     const fields: FieldSchema[] = [];
     for (const prop of this.checker.getPropertiesOfType(t)) {
+      if (prop.name.startsWith("__@")) continue;
       const decl = prop.valueDeclaration ?? prop.declarations?.[0] ?? this.at;
       const pt = this.checker.getTypeOfSymbolAtLocation(prop, decl);
       let node = this.build(pt, depth + 1);
@@ -256,6 +496,8 @@ class SchemaBuilder {
       }
       fields.push({ name: prop.name, node });
     }
+    const index = this.checker.getIndexInfoOfType(t, ts.IndexKind.String);
+    if (index) return { kind: "object", fields, open: true, index: this.build(index.type, depth + 1) };
     return { kind: "object", fields };
   }
 
@@ -265,6 +507,7 @@ class SchemaBuilder {
    * Refined<Base, Predicate class>; other brands only name the base type.
    */
   refined(node: SchemaNode, markers: ts.Type[]): SchemaNode {
+    if (node.kind === "alts") return { ...node, alts: node.alts.map((a) => this.refined(a, markers)) };
     if (node.kind !== "number" && node.kind !== "string") return node;
     const refine: Predicate[] = [...(node.refine ?? [])];
     const skipped: string[] = [...(node.skipped ?? [])];
@@ -364,7 +607,7 @@ class SchemaBuilder {
       return { kind: "number", literals: types.map((u) => (u as ts.NumberLiteralType).value) };
     }
     // discriminated object union: a field with a distinct literal in every member
-    if (types.every((u) => u.flags & ts.TypeFlags.Object)) {
+    if (types.every((u) => u.flags & ts.TypeFlags.Object || (u.isIntersection() && this.isPlainData(u, true)))) {
       const first = this.checker.getPropertiesOfType(types[0]!);
       for (const cand of first) {
         const tags = types.map((u) => {
@@ -383,43 +626,52 @@ class SchemaBuilder {
         return {
           kind: "union",
           discriminant: cand.name,
-          variants: types.map((u, i) => {
-            const obj = this.buildObject(u, depth);
-            // the discriminant ranges over every tag, so one variable can flip variants
-            obj.fields = obj.fields.map((f) => (f.name === cand.name ? { name: f.name, node: domain } : f));
-            return { tag: all[i]!, node: obj };
-          }),
+          variants: markOwn(
+            types.map((u, i) => {
+              const obj = this.buildObject(u, depth);
+              // the discriminant ranges over every tag, so one variable can flip variants
+              obj.fields = obj.fields.map((f) => (f.name === cand.name ? { name: f.name, node: domain } : f));
+              return { tag: all[i]!, node: obj };
+            }),
+          ),
         };
       }
     }
-    // primitives of different types: booleans, numbers, strings (literal or not)
-    if (types.every((u) => u.flags & (ts.TypeFlags.BooleanLike | ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike))) {
-      const alts: PrimitiveSchema[] = [];
-      const bools = types.filter((u) => u.flags & ts.TypeFlags.BooleanLike);
-      if (bools.length) alts.push({ kind: "boolean" });
-      const nums = types.filter((u) => u.flags & ts.TypeFlags.NumberLike);
-      if (nums.length) {
-        alts.push(nums.every((u) => u.isNumberLiteral())
-          ? { kind: "number", literals: nums.map((u) => (u as ts.NumberLiteralType).value) }
-          : { kind: "number" });
-      }
-      const strs = types.filter((u) => u.flags & ts.TypeFlags.StringLike);
-      if (strs.length) {
-        alts.push(strs.every((u) => u.isStringLiteral())
-          ? { kind: "string", literals: strs.map((u) => (u as ts.StringLiteralType).value) }
-          : { kind: "string" });
-      }
-      if (alts.length > 1) return { kind: "alts", alts };
-      const templates = strs.every((u) => u.isStringLiteral() || u.flags & ts.TypeFlags.TemplateLiteral);
-      if (strs.length === types.length && templates) {
-        const bodies = strs.map((u) =>
-          u.isStringLiteral() ? escapeRegex(u.value) : this.templateBody(u as ts.TemplateLiteralType),
-        );
-        return { kind: "string", pattern: `^(?:${bodies.join("|")})$` };
-      }
-      if (alts.length === 1) return alts[0]!;
-    }
-    return this.unsupported(whole);
+    return this.buildMixed(types, brands, whole, depth);
+  }
+
+  /** a union of different kinds: its primitive types, then every other member */
+  buildMixed(types: ts.Type[], brands: (Branded | undefined)[], whole: ts.Type, depth: number): SchemaNode {
+    const candidates: SchemaNode[] = [];
+    const names: string[] = [];
+    const taken = new Set<number>();
+    /** one candidate for the members of a primitive type, with the brand they share */
+    const primitive = (flags: ts.TypeFlags, build: (members: ts.Type[]) => SchemaNode) => {
+      const at = types.flatMap((u, i) => (u.flags & flags ? [i] : []));
+      if (!at.length) return;
+      for (const i of at) taken.add(i);
+      const node = build(at.map((i) => types[i]!));
+      candidates.push(at.every((i) => brands[i]) ? this.refined(node, brands[at[0]!]!.markers) : node);
+      names.push(node.kind);
+    };
+    primitive(ts.TypeFlags.BooleanLike, () => ({ kind: "boolean" }));
+    primitive(ts.TypeFlags.NumberLike, (nums) =>
+      nums.every((u) => u.isNumberLiteral())
+        ? { kind: "number", literals: nums.map((u) => (u as ts.NumberLiteralType).value) }
+        : { kind: "number" },
+    );
+    primitive(ts.TypeFlags.StringLike, (strs) => {
+      if (strs.every((u) => u.isStringLiteral())) return { kind: "string", literals: strs.map((u) => (u as ts.StringLiteralType).value) };
+      if (!strs.every((u) => u.isStringLiteral() || u.flags & ts.TypeFlags.TemplateLiteral)) return { kind: "string" };
+      const bodies = strs.map((u) => (u.isStringLiteral() ? escapeRegex(u.value) : this.templateBody(u as ts.TemplateLiteralType)));
+      return { kind: "string", pattern: `^(?:${bodies.join("|")})$` };
+    });
+    types.forEach((u, i) => {
+      if (taken.has(i)) return;
+      candidates.push(this.build(u, depth));
+      names.push(this.checker.typeToString(u));
+    });
+    return altsOf(candidates, names) ?? this.unsupported(whole);
   }
 }
 
@@ -458,7 +710,9 @@ export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetS
   const params = sig.getParameters().map((p, i): ParamSchema => {
     const pdecl = p.valueDeclaration as ts.ParameterDeclaration | undefined;
     const ptype = checker.getTypeOfSymbolAtLocation(p, pdecl ?? decl);
+    builder.nodes = 0;
     let node = builder.build(ptype);
+    const rest = !!pdecl?.dotDotDotToken;
     const optional = !!pdecl?.questionToken || !!pdecl?.initializer;
     if (optional && node.kind !== "optional") node = { kind: "optional", inner: node, absent: "undefined" };
     return {
@@ -468,55 +722,45 @@ export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetS
       node,
       tsType: checker.typeToString(ptype),
       optional: node.kind === "optional",
+      ...(rest ? { rest } : {}),
     };
   });
   const line = decl.getSourceFile().getLineAndCharacterOfPosition(decl.getStart()).line + 1;
-  return { file, exportName: target.exportName, params, line };
+  const validators = sig.declaration && !ts.isJSDocSignature(sig.declaration) ? findValidators(checker, sig.declaration) : [];
+  return { file, exportName: target.exportName, params, line, ...(validators.length ? { validators } : {}) };
 }
 
 /** the schema without declared refinements: base types only */
 export function stripRefinements(node: SchemaNode): SchemaNode {
   switch (node.kind) {
     case "number":
-      return { kind: "number", ...(node.literals ? { literals: node.literals } : {}) };
-    case "string":
-      return { kind: "string", ...(node.literals ? { literals: node.literals } : {}) };
+    case "string": {
+      const { refine: _, skipped: __, example: ___, ...base } = node;
+      if (base.kind === "string") delete base.pattern;
+      return base;
+    }
     case "object":
-      return { kind: "object", fields: node.fields.map((f) => ({ name: f.name, node: stripRefinements(f.node) })) };
+      return {
+        ...node,
+        fields: node.fields.map((f) => ({ ...f, node: stripRefinements(f.node) })),
+        ...(node.index ? { index: stripRefinements(node.index) } : {}),
+      };
     case "array":
+      return { ...node, element: stripRefinements(node.element) };
+    case "tuple":
+      return { ...node, elements: node.elements.map(stripRefinements) };
+    case "map":
+      return { ...node, key: stripRefinements(node.key), value: stripRefinements(node.value) };
+    case "set":
       return { ...node, element: stripRefinements(node.element) };
     case "union":
       return { ...node, variants: node.variants.map((v) => ({ tag: v.tag, node: stripRefinements(v.node) as ObjectSchema })) };
     case "alts":
-      return { ...node, alts: node.alts.map((a) => stripRefinements(a) as PrimitiveSchema) };
+      return { ...node, alts: node.alts.map(stripRefinements) };
     case "optional":
       return { ...node, inner: stripRefinements(node.inner) };
     default:
       return node;
-  }
-}
-
-/** Default concrete value for a schema node (absent for optionals). */
-export function defaultValue(node: SchemaNode): unknown {
-  switch (node.kind) {
-    case "number":
-      return node.example ?? node.literals?.[0] ?? 0;
-    case "boolean":
-      return false;
-    case "string":
-      return node.example ?? node.literals?.[0] ?? "";
-    case "object":
-      return Object.fromEntries(node.fields.map((f) => [f.name, defaultValue(f.node)]));
-    case "array":
-      return [];
-    case "union":
-      return defaultValue(node.variants[0]!.node);
-    case "alts":
-      return defaultValue(node.alts[0]!);
-    case "optional":
-      return node.absent === "null" ? null : UNDEFINED;
-    case "unsupported":
-      return UNDEFINED;
   }
 }
 

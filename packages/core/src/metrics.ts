@@ -45,13 +45,16 @@ export const metrics = {
   watchdogRestarts: counter("concolic_solver_watchdog_restarts_total", "Solver processes restarted at their wall-clock bound (past their resource limit, or without one).", ["solver"]),
   portfolioWins: counter("concolic_portfolio_wins_total", "Decisive answers per solver in a portfolio race.", ["solver"]),
   findings: counter("concolic_findings_total", "Distinct findings first seen in this process.", ["target", "kind"]),
+  seeds: counter("concolic_seeds_total", "Seed inputs from tests and schemas (result: run, skipped, mismatch).", ["target", "kind", "result"]),
+  seedAnswers: counter("concolic_seed_answers_total", "Queries answered with a seed's values, no solver call.", ["target"]),
+  captureSeconds: histogram("concolic_test_capture_duration_seconds", "Running a project's tests to capture calls.", ["target"], [0.5, 1, 2.5, 5, 10, 30, 60, 120]),
   v8Replays: counter("concolic_v8_replays_total", "Findings replayed on Node (V8), by verdict.", ["target", "verdict"]),
   resumes: counter("concolic_resume_total", "Resume attempts from suspended states, by result.", ["target", "result"]),
   unmodeled: counter("concolic_unmodeled_events_total", "Symbolic data lost to unmodeled operations.", ["target", "kind"]),
   mutants: counter("concolic_mutants_total", "Mutated inputs run, by whether they did something new and were run again traced.", ["target", "result"]),
   optimistic: counter(
     "concolic_optimistic_queries_total",
-    "Queries for a flipped branch alone, after the full query failed (result: sat, unsat, scope, unknown, error).",
+    "Queries for a flipped branch alone, after the full query was unsat or gave up (result: sat, unsat, scope, unknown, error).",
     ["target", "result"],
   ),
   loopFree: counter(

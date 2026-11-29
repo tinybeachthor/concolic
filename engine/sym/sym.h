@@ -139,6 +139,11 @@ void JS_SymSetHostHooks(const SymHostHooks *hooks);
     (1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+ executions) */
 void sym_dump_json(FILE *f);
 
+/* The next time the function object `func` collects its rest arguments,
+   and if there are `count` of them, the array gets the shadow `sym` (their
+   number). */
+void JS_SymSetRest(const void *func, uint32_t sym, int count);
+
 /* Functions from the file `name` (the JS prelude) are not traced: branches
    in them are not recorded and events are attributed to their caller. */
 struct JSContext;

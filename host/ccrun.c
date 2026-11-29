@@ -237,6 +237,47 @@ static JSValue js_cc_sym_cover(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+/* __cc.symRest(f, array) -> before f is called with the array's elements as
+   its rest arguments: the array f collects them in gets this array's length
+   shadow */
+static JSValue js_cc_sym_rest(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    int64_t len;
+    if (argc < 2 || !JS_IsFunction(ctx, argv[0]) || !JS_IsArray(argv[1]))
+        return JS_ThrowTypeError(ctx, "symRest(function, array)");
+    if (JS_GetLength(ctx, argv[1], &len))
+        return JS_EXCEPTION;
+    JS_SymSetRest(JS_VALUE_GET_PTR(argv[0]), argv[1].sym, (int)len);
+    sym_keep_ret = true;
+    return JS_UNDEFINED;
+}
+
+/* __cc.symMap(isSet, name, entries) -> a Map or Set of the entries whose size
+   is the symbolic variable `name` (null: concrete) */
+static JSValue js_cc_sym_map(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+{
+    int64_t size;
+    JSValue v;
+    if (argc < 3 || !JS_IsArray(argv[2]))
+        return JS_ThrowTypeError(ctx, "symMap(isSet, name, entries)");
+    v = JS_SymNewCollection(ctx, JS_ToBool(ctx, argv[0]) > 0, argv[2]);
+    if (JS_IsException(v))
+        return v;
+    if (JS_IsString(argv[1])) {
+        const char *name = JS_ToCString(ctx, argv[1]);
+        JSValue n = JS_GetPropertyStr(ctx, v, "size");
+        if (JS_ToInt64(ctx, &size, n))
+            size = 0;
+        JS_SymSetSize(v, sym_var(name, SK_NUM, (double)size));
+        JS_FreeValue(ctx, n);
+        if (name) JS_FreeCString(ctx, name);
+    }
+    sym_keep_ret = true;
+    return v;
+}
+
 static void install_natives(JSContext *ctx)
 {
     JSValue global = JS_GetGlobalObject(ctx);
@@ -248,6 +289,8 @@ static void install_natives(JSContext *ctx)
     JS_SetPropertyStr(ctx, cc, "symAbsent", JS_NewCFunction(ctx, js_cc_sym_absent, "symAbsent", 2));
     JS_SetPropertyStr(ctx, cc, "symPresent", JS_NewCFunction(ctx, js_cc_sym_present, "symPresent", 2));
     JS_SetPropertyStr(ctx, cc, "symCover", JS_NewCFunction(ctx, js_cc_sym_cover, "symCover", 1));
+    JS_SetPropertyStr(ctx, cc, "symRest", JS_NewCFunction(ctx, js_cc_sym_rest, "symRest", 2));
+    JS_SetPropertyStr(ctx, cc, "symMap", JS_NewCFunction(ctx, js_cc_sym_map, "symMap", 3));
     JS_FreeValue(ctx, cc);
     JS_FreeValue(ctx, global);
 }

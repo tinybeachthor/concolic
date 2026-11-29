@@ -29,18 +29,26 @@ import {
   defaultValue,
   extractMockSchema,
   extractSchema,
+  hasOpenParts,
+  hasTestFacts,
+  inferNode,
+  readTestCalls,
   isUndefinedMarker,
+  markerOf,
   sourceLine,
   staticBranches,
+  refineSchema,
   stripRefinements,
   type SchemaNode,
   staticLoops,
+  type TestCondition,
+  type TestFacts,
   type StaticBranch,
   type StaticLoop,
   type TargetSchema,
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
-import { declaredFor, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
+import { declaredFor, leftOut, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
 import { applyModel, isStructuralVar, nodeForVar, parseVarName, valueOfVar, type RunInput } from "./inputs.ts";
 import { findLoops, loopEntries, loopsAt, type LoopAt } from "./loops.ts";
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
@@ -67,8 +75,23 @@ import {
   type Selection,
 } from "./refine.ts";
 import { prettyBranch } from "./pretty.ts";
+import { captureTests, projectRoot, seedsOf, type CaptureReport, type TestRunner } from "./capture/index.ts";
+import { validValues } from "./jsonschema.ts";
+import { regexTestTerm } from "./regex.ts";
 import { replayOnNode, type ReplayOutcome } from "./replay.ts";
-import { BvUnsupported, checkBv } from "./bvenc.ts";
+import { loadValidators, placeAt, VALIDATION_ERRORS, validatorShapes, valueAt, type Validators } from "./validators.ts";
+import {
+  countSkip,
+  MAX_GUESS_SEEDS,
+  MAX_MISMATCHES,
+  prepareSeeds,
+  type CallOutcome,
+  type Seed,
+  type SeedKind,
+  type SeedReport,
+} from "./seeds.ts";
+import { rangeSuggestions, schemaSuggestions, type Suggestion } from "./suggest.ts";
+import { BvUnsupported, checkBv, proveBv } from "./bvenc.ts";
 import { createBvSolver, createSolver, type ModelValue, type SmtSolver, type SolverKind, type SolveResult } from "./solver.ts";
 import {
   numLit,
@@ -157,8 +180,8 @@ export interface SessionOptions {
   /** name assertions and learn from unsat cores (default true) */
   unsatCores?: boolean;
   /**
-   * when a query fails, run a model of the flipped branch alone, once per
-   * branch side (default true)
+   * when a query is unsat or gives up, run a model of the flipped branch
+   * alone, once per branch side (default true)
    */
   optimistic?: boolean;
   /**
@@ -170,8 +193,10 @@ export interface SessionOptions {
   /**
    * Solve as bit-vectors (bounded strings as arrays of code units; see
    * bvenc.ts), with a tiny tier first (strings of at most 4 units, arrays of
-   * at most 3 elements) and the large tier's strings capped at 24 units; the
-   * string theory takes what the encoding does not cover. Default true;
+   * at most 3 elements); the large tier's strings start at 24 units. What is
+   * unsat within these bounds is proven for every length by an open-tail
+   * encoding, or searched by the string theory without them; the string
+   * theory also takes what the encoding does not cover. Default true;
    * CONCOLIC_BV=0 turns it off.
    */
   bv?: boolean;
@@ -209,6 +234,13 @@ export interface SessionOptions {
    */
   cacheDir?: string;
   /**
+   * Use the validation schemas (zod and similar) that describe parameters:
+   * their shapes for any/unknown parameters, accepted seed inputs, and
+   * rejections as expected throws. Loading them imports their modules on
+   * Node. Default true.
+   */
+  validators?: boolean;
+  /**
    * Prometheus exposition text of all metrics is written here when explore()
    * ends (default: $CONCOLIC_METRICS_FILE)
    */
@@ -237,6 +269,8 @@ export interface SolverStats {
   cacheHits: { exact: number; core: number; lift: number };
   /** checks of bit-vector cores without size bounds (also counted in calls) */
   lifts: { n: number; proven: number; ms: number };
+  /** open-tail checks for strings of every length (also counted in calls) */
+  proofs: { n: number; proven: number; ms: number };
   /** queries sent with variables pinned to their current values */
   concretized: number;
   /** items deferred by the first pass (gave up within its budget) */
@@ -261,6 +295,7 @@ function emptySolverStats(): SolverStats {
     byOutcome: { sat: { n: 0, ms: 0 }, unsat: { n: 0, ms: 0 }, unknown: { n: 0, ms: 0 }, error: { n: 0, ms: 0 } },
     cacheHits: { exact: 0, core: 0, lift: 0 },
     lifts: { n: 0, proven: 0, ms: 0 },
+    proofs: { n: 0, proven: 0, ms: 0 },
     concretized: 0,
     deferred: 0,
     deferredAgain: 0,
@@ -287,6 +322,7 @@ function statsDelta(a: SolverStats, b: SolverStats): SolverStats {
     lift: a.cacheHits.lift - b.cacheHits.lift,
   };
   out.lifts = { n: a.lifts.n - b.lifts.n, proven: a.lifts.proven - b.lifts.proven, ms: a.lifts.ms - b.lifts.ms };
+  out.proofs = { n: a.proofs.n - b.proofs.n, proven: a.proofs.proven - b.proofs.proven, ms: a.proofs.ms - b.proofs.ms };
   out.concretized = a.concretized - b.concretized;
   out.deferred = a.deferred - b.deferred;
   out.deferredAgain = a.deferredAgain - b.deferredAgain;
@@ -414,6 +450,8 @@ export interface RunRecord {
   decisions: [site: string, taken: boolean][];
   /** frontier item this run was solved for */
   forItem?: number;
+  /** where the input came from, if it was a seed */
+  seed?: { kind: SeedKind; source: string; file?: string };
   /** state it was resumed from */
   resumedFrom?: number;
   /** facts from the shims (env: keys read, in order) */
@@ -445,6 +483,11 @@ export interface Finding {
   count: number;
   triage: TriageStatus;
   note?: string;
+  /**
+   * set while triage is "expected" because a test asserts this throw or a
+   * schema rejects the input: derived again in each session, not a decision
+   */
+  expectedBy?: string;
   /** replay on Node (V8) */
   v8?: V8Check;
   /** process.env keys the run read, in the order of env()#k */
@@ -558,6 +601,53 @@ export interface ExploreReport {
   mutation?: MutationStats;
   frontier: Record<SideStatus, number>;
   focus?: FocusReport;
+  /** present once the session has run seeds */
+  seeds?: SeedReport;
+}
+
+export interface AddSeedsReport {
+  /** seeds run by this call */
+  run: number;
+  skipped: Record<string, number>;
+  /** findings first hit by these seeds that are not expected or ignored */
+  newFindings: Finding[];
+  engineDivergent: Finding[];
+  /** totals of the session so far */
+  seeds: SeedReport;
+}
+
+export interface SeedFromTestsOptions {
+  /** the project whose tests to run (default: see projectRoot) */
+  root?: string;
+  /** only this runner (default: every one the project uses) */
+  runner?: TestRunner;
+  /** per runner, default 60000 */
+  timeoutMs?: number;
+  /** extra Node arguments for node:test */
+  nodeArgs?: string[];
+  /** seed from the calls to another function, matched by argument position */
+  from?: { file: string; exportName: string };
+  /** calls already captured (see captureTests) instead of running the tests */
+  capture?: CaptureReport;
+}
+
+export interface TestSeedsReport extends AddSeedsReport {
+  capture: {
+    runners: TestRunner[];
+    tests: CaptureReport["tests"];
+    testFiles: string[];
+    /** calls of passing tests */
+    calls: number;
+    errors: string[];
+    ms: number;
+  };
+}
+
+export interface AddSeedsOptions {
+  /** parameter shapes from other sources, per parameter, highest precedence first */
+  shapes?: (SchemaNode | undefined)[][];
+  /** seeds the source already left out, by reason */
+  skipped?: Record<string, number>;
 }
 
 export interface FrontierView {
@@ -629,7 +719,7 @@ const LOOP_TRIES = 2;
  * budgets for checking a bit-vector unsat core without size bounds: Z3
  * proves one almost at once or not at all, cvc5 often needs longer
  */
-const LIFT_MS = { z3: 50, cvc5: 100 };
+const LIFT_MS = { z3: 25, cvc5: 100 };
 
 /** the middle budget, or 0 where it would not lie between the other two */
 function mediumBudget(o: SessionOptions): number {
@@ -639,17 +729,31 @@ function mediumBudget(o: SessionOptions): number {
   return quick > 0 && medium > quick && medium < full ? medium : 0;
 }
 
+/** longest string a seed widens the bit-vector tiers to */
+const SEED_STR_LEN = 64;
 /** first solver tier: small numbers and short printable strings */
 const SMALL = { number: 10_000, strLen: 12, chars: ["\\u{20}", "\\u{7e}"] };
+/** Date times in the first two tiers: about 1843 to 2103 */
+const SMALL_TIME = { lo: -4e12, hi: 4.2e12 };
 /**
- * second tier (character bounds are SMT-LIB escapes); as bit-vectors strings
- * stay shorter: past a few dozen units the encoding grows faster than the
- * string theory slows down
+ * second tier (character bounds are SMT-LIB escapes). As bit-vectors strings
+ * start shorter, since solver time grows with them: bvStrLen units, or
+ * bvStrSpare beyond a length the path demands (starting at 32, 40 or 48 units
+ * cost more time and reached no more branches). Being unsat within these
+ * bounds proves nothing about longer strings (see #query).
  */
-const LARGE = { strLen: 256, bvStrLen: 24, chars: ["\\u{0}", "\\u{ffff}"] };
+const LARGE = { strLen: 256, bvStrLen: 24, bvStrSpare: 16, chars: ["\\u{0}", "\\u{ffff}"] };
+/** budget of an open-tail proof: one is found quickly or hardly at all */
+const PROVE_MS = 100;
+
+/** the large tier's bound on a string variable encoded as bit-vectors */
+function largeLength(name: string, narrowed: Hint[]): number {
+  const demanded = Math.max(0, ...narrowed.filter((h) => h.kind === "len" && h.name === name).map((h) => h.lo));
+  return Math.min(LARGE.strLen, Math.max(LARGE.bvStrLen, demanded + LARGE.bvStrSpare));
+}
 
 type VarLike = { name: string; kind: number };
-/** "scope": unsat within the first pass's size bounds only (not a proof) */
+/** "scope": unsat within size bounds only, which is not a proof */
 /**
  * "quick": first pass (short budget, small tier); "medium": a deferred item's
  * first retry (every tier, middle budget); "full": every tier, full budget
@@ -759,6 +863,26 @@ export class Session {
   /** call distance to the focus per function (directed strategy) */
   #callDist: Map<FunctionInfo, number> | undefined;
   #nextAssumption = 0;
+  // seeds
+  #seeded = false;
+  readonly #seedRuns: Record<SeedKind, number> = { test: 0, schema: 0 };
+  readonly #seedSkipped: Record<string, number> = {};
+  readonly #seedMismatches: SeedReport["mismatches"] = [];
+  #expectedBySeeds = new Set<string>();
+  /** branch sides test seeds reached, as "site|dir" */
+  #testSides = new Set<string>();
+  /** seed runs whose unexplored sides are not frontier items yet */
+  #pendingSeeds: RunRecord[] = [];
+  /** variable values of the first seeds that added coverage */
+  #seedModels: Map<string, ModelValue>[] = [];
+  #validators: Validators | undefined;
+  #schemasSeeded = false;
+  /** findings whose input the schemas were already asked about */
+  #rejectionsJudged = new Set<string>();
+  /** runs of test seeds, with what their calls did */
+  #testRuns: { seed: Seed; rec: RunRecord }[] = [];
+  /** conditions read from fast-check generators in the tests */
+  #testConditions: { generators: TestCondition[]; preconditions: TestCondition[] } = { generators: [], preconditions: [] };
 
   private constructor(schema: TargetSchema, opts: Opts, pool: ZygotePool, solver: SmtSolver, map: TraceMap, mapDir: string) {
     this.#rounds = new RoundBudget(opts.refineRounds);
@@ -824,6 +948,7 @@ export class Session {
       mutate: o.mutate ?? true,
       mutateSeed: o.mutateSeed ?? 1,
       cache: o.cache ?? true,
+      validators: o.validators ?? true,
       cacheDir: path.resolve(
         o.cacheDir ?? (o.ledgerDir ? path.join(o.ledgerDir, "cache") : path.join(process.cwd(), ".concolic", "cache")),
       ),
@@ -834,6 +959,7 @@ export class Session {
     );
     // the Node shims' symbolic sources (fs reads, process.env)
     schema.mocks = [...BUILTIN_MOCKS];
+    const validators = opts.validators && schema.validators ? await loadValidators(schema.validators, { outDir: opts.outDir }) : undefined;
     const solver = createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores });
     let s: Session;
     try {
@@ -844,13 +970,16 @@ export class Session {
         solver,
       );
       if (!opts.typeRefinements) for (const p of schema.params) p.node = stripRefinements(p.node);
-      const { pool, map, mapDir } = await Session.#start(schema, opts);
-      s = new Session(schema, opts, pool, solver, map, mapDir);
+      const shaped = validators ? refineSchema(schema, validatorShapes(schema, validators.loaded)) : schema;
+      const { pool, map, mapDir } = await Session.#start(shaped, opts);
+      s = new Session(shaped, opts, pool, solver, map, mapDir);
       s.#noteSkipped(skipped);
+      s.#noteLeftOut();
     } catch (e) {
       solver.close();
       throw e;
     }
+    s.#validators = validators;
     s.#loadLedger();
     trackSession(s);
     return s;
@@ -870,6 +999,16 @@ export class Session {
       const detail = `${x.at}: ${x.detail}`;
       this.events.set(`unmodeled-refinement|${detail}`, { kind: "unmodeled-refinement", detail, count: 1 });
     }
+  }
+
+  /** types no input is generated for, listed with the unmodeled operations */
+  #noteLeftOut(): void {
+    for (const key of this.events.keys()) if (key.startsWith("unmodeled-type|")) this.events.delete(key);
+    const roots = [
+      ...this.schema.params.map((p) => ({ name: p.name, node: p.node })),
+      ...(this.schema.mocks ?? []).filter((m) => !m.builtin).map((m) => ({ name: `${m.exportName}()`, node: m.returns })),
+    ];
+    for (const detail of leftOut(roots)) this.events.set(`unmodeled-type|${detail}`, { kind: "unmodeled-type", detail, count: 1 });
   }
 
   static async #start(schema: TargetSchema, opts: Opts) {
@@ -939,6 +1078,7 @@ export class Session {
     this.#edges.clear();
     this.#constantsByFile.clear();
     this.schema = schema;
+    this.#noteLeftOut();
     this.#replayBundle = undefined;
     // items that failed under the old bundle may be reachable now
     for (const it of this.items) if (it.status === "diverged" || it.status === "unsupported") it.status = "open";
@@ -1031,7 +1171,7 @@ export class Session {
   }
 
   /** adds a finished run to the tree, coverage and findings (synchronous) */
-  #record(inp: RunInput, r: RunResult, forItem?: FrontierItem): RunRecord {
+  #record(inp: RunInput, r: RunResult, forItem?: FrontierItem, seed?: Seed): RunRecord {
     this.runMs += r.ms;
     const mode = r.resumed !== undefined ? "resumed" : "fresh";
     metrics.runs.inc({ target: this.target, status: r.status, mode });
@@ -1047,6 +1187,7 @@ export class Session {
       error: r.error,
       decisions: (sym?.trace ?? []).map(([line, col, pc, , taken]) => [this.#siteKey(line, col, pc), taken === 1]),
       forItem: forItem?.id,
+      ...(seed ? { seed: { kind: seed.kind, source: seed.source, file: seed.file } } : {}),
       resumedFrom: r.resumed,
       notes: r.notes,
       ms: r.ms,
@@ -1062,6 +1203,8 @@ export class Session {
     }
     this.mutationStats.edges = this.#edges.size;
     this.runs.push(rec);
+    const covered = this.#coveredSides;
+    const known = this.findingsByKey.size;
     if (sym) {
       for (const [site, taken] of rec.decisions) this.#noteSite(site, taken);
       for (const ev of sym.events) {
@@ -1072,10 +1215,363 @@ export class Session {
     this.#noteRelevance(rec);
     // judge the item first: a diverged side may be retried from this very run
     if (forItem) forItem.status = this.#reached(rec, forItem) ? "seen" : "diverged";
-    this.#addToTree(rec);
-    this.#keepStates(rec, r);
     this.#noteFinding(rec);
+    // A seed that adds nothing new only marks its path: its other sides become
+    // items when the frontier runs empty, so ranking stays cheap.
+    const adds = !seed || this.#coveredSides > covered || this.findingsByKey.size > known;
+    this.#addToTree(rec, adds);
+    if (!adds) this.#pendingSeeds.push(rec);
+    if (seed && adds && sym && this.#seedModels.length < MAX_GUESS_SEEDS) {
+      const model = new Map<string, ModelValue>();
+      for (const v of sym.vars) {
+        const value = runValue(v.kind, v.concrete);
+        if (value !== undefined) model.set(v.name, value);
+      }
+      if (model.size) this.#seedModels.push(model);
+    }
+    this.#keepStates(rec, r);
     return rec;
+  }
+
+  // ---- seeds ---------------------------------------------------------------
+
+  /**
+   * Runs inputs from tests or validation schemas. Opaque parts of the
+   * parameter types (any, unknown, index signatures) take the shape of the
+   * given shapes and of the test calls' values first.
+   */
+  async addSeeds(seeds: Seed[], o: AddSeedsOptions = {}): Promise<AddSeedsReport> {
+    const skipped: Record<string, number> = { ...o.skipped };
+    const fromTests = seeds.filter((s) => s.kind === "test");
+    const returned = fromTests.filter((s) => s.outcome?.status !== "throw");
+    const shapeFrom = returned.length ? returned : fromTests;
+    const shapes = this.schema.params.map((_p, i) => {
+      const values = shapeFrom.filter((s) => i < s.input.args.length).map((s) => s.input.args[i]);
+      return [...(o.shapes?.[i] ?? []), ...(values.length ? [inferNode(values)] : [])];
+    });
+    const values = this.schema.params.map((_p, i) => seeds.map((s) => s.input.args[i]));
+    const refined = refineSchema(this.schema, shapes, values);
+    if (refined !== this.schema) await this.#rebuild(refined);
+
+    const accepted = prepareSeeds(this.schema, seeds, skipped);
+    const hitBefore = new Set([...this.findingsByKey.values()].filter((f) => f.firstRun >= 0).map((f) => f.key));
+    if (accepted.length) this.#seeded = true;
+    let run = 0;
+    // several at once with several workers, recorded in order
+    for (let at = 0; at < accepted.length; at += this.opts.workers) {
+      const batch = accepted.slice(at, at + this.opts.workers);
+      const results = await Promise.all(batch.map((s) => this.#execute(s.input)));
+      batch.forEach((seed, k) => {
+        const rec = this.#record(seed.input, results[k]!, undefined, seed);
+        run++;
+        this.#seedRuns[seed.kind]++;
+        metrics.seeds.inc({ target: this.target, kind: seed.kind, result: "run" });
+        this.#judgeSeed(seed, rec);
+      });
+    }
+    await this.#judgeRejections();
+    for (const [reason, n] of Object.entries(skipped)) countSkip(this.#seedSkipped, reason, n);
+    const total = Object.values(skipped).reduce((a, b) => a + b, 0);
+    if (total) metrics.seeds.inc({ target: this.target, kind: seeds[0]?.kind ?? "test", result: "skipped" }, total);
+
+    const fresh = [...this.findingsByKey.values()].filter(
+      (f) => f.firstRun >= 0 && !hitBefore.has(f.key) && f.triage !== "expected" && f.triage !== "ignored",
+    );
+    if (this.opts.replayOnV8) for (const f of fresh) if (!f.v8) await this.replayFinding(f.id);
+    await this.#saveLedger();
+    return {
+      run,
+      skipped,
+      newFindings: fresh.filter((f) => f.v8?.verdict !== "divergent"),
+      engineDivergent: fresh.filter((f) => f.v8?.verdict === "divergent"),
+      seeds: this.#seedTotals(),
+    };
+  }
+
+  // ---- validation schemas ----------------------------------------------
+
+  /** the validation schemas in use */
+  validatorSummary(): { name: string; param: string; how: "call" | "type" }[] {
+    return (this.#validators?.loaded ?? []).map((v) => ({
+      name: v.ref.name,
+      param: [this.schema.params[v.ref.param]?.name, ...v.ref.path].join("."),
+      how: v.ref.how,
+    }));
+  }
+
+  get validatorErrors(): string[] {
+    return this.#validators?.errors ?? [];
+  }
+
+  /** a string matching `pattern` with a length in [min, max] */
+  async #solvePattern(pattern: string, min: number, max: number): Promise<string | undefined> {
+    let term: string;
+    try {
+      term = regexTestTerm("|p|", pattern, 0);
+    } catch {
+      return undefined;
+    }
+    const printable = `(str.in_re |p| (re.* (re.range "${SMALL.chars[0]}" "${SMALL.chars[1]}")))`;
+    const length = (hi: number) => [`(>= (str.len |p|) ${min})`, `(<= (str.len |p|) ${hi})`];
+    // short and printable first
+    for (const extra of [[printable, ...length(Math.min(max, min + SMALL.strLen))], length(max)]) {
+      try {
+        this.solverCalls++;
+        const r = await this.#solver.check(["(declare-const |p| String)"], [term, ...extra], ["|p|"], { timeoutMs: this.opts.solverTimeoutMs });
+        const value = r.model.get("|p|");
+        if (r.status === "sat" && typeof value === "string") return value;
+      } catch (e) {
+        this.solverErrors.push(String((e as Error).message));
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  /** inputs the validation schemas accept, to start behind the validation */
+  async #schemaSeeds(): Promise<Seed[]> {
+    const loaded = this.#validators?.loaded ?? [];
+    if (!loaded.length) return [];
+    const values: unknown[][] = [];
+    for (const v of loaded) values.push(await validValues(v.jsonSchema, (p, min, max) => this.#solvePattern(p, min, max)));
+    const seeds: Seed[] = [];
+    const n = Math.max(...values.map((v) => v.length));
+    for (let k = 0; k < n; k++) {
+      let args = this.defaultInput().args;
+      loaded.forEach((v, i) => {
+        const value = values[i]![k % values[i]!.length];
+        args = args.map((a, p) => (p === v.ref.param ? placeAt(a, v.ref.path, value) : a));
+      });
+      seeds.push({ input: { args, mocks: {} }, kind: "schema", source: `schema ${loaded.map((v) => v.ref.name).join(", ")}` });
+    }
+    return seeds;
+  }
+
+  /** runs the schemas' seeds, once */
+  async #seedFromSchemas(): Promise<void> {
+    if (this.#schemasSeeded) return;
+    this.#schemasSeeded = true;
+    const seeds = await this.#schemaSeeds();
+    if (seeds.length) await this.addSeeds(seeds);
+  }
+
+  /**
+   * A validation error the target's own parse of a parameter threw, for an
+   * input the schema rejects on Node too, is how the target is meant to
+   * behave: the finding is marked expected.
+   */
+  async #judgeRejections(): Promise<void> {
+    const v = this.#validators;
+    if (!v?.loaded.length) return;
+    const candidates: { f: Finding; schema: number; value: unknown }[] = [];
+    for (const f of this.findingsByKey.values()) {
+      if (f.triage !== "new" || f.firstRun < 0 || !VALIDATION_ERRORS.has(f.name ?? "") || this.#rejectionsJudged.has(f.key)) continue;
+      this.#rejectionsJudged.add(f.key);
+      const schema = v.loaded.findIndex(
+        ({ ref }) => ref.at && f.location?.file === ref.at.file && f.location.line >= ref.at.startLine && f.location.line <= ref.at.endLine,
+      );
+      if (schema < 0) continue;
+      const { ref } = v.loaded[schema]!;
+      candidates.push({ f, schema, value: valueAt(f.input.args[ref.param], ref.path) });
+    }
+    const accepted = await v.check(candidates);
+    candidates.forEach(({ f, schema }, i) => {
+      if (accepted[i] !== false || f.triage !== "new") return;
+      const name = v.loaded[schema]!.ref.name;
+      f.triage = "expected";
+      f.expectedBy = `schema ${name}`;
+      f.note = `rejected by schema ${name}`;
+      this.#expectedBySeeds.add(f.key);
+    });
+    if (candidates.length) await this.#saveLedger();
+  }
+
+  // ---- tests ----------------------------------------------------------
+
+  /**
+   * Seeds the session from the project's passing tests: runs its Vitest and
+   * node:test tests that import the target, keeps the arguments of the calls
+   * passing tests made, and reads the test files for shapes, fast-check
+   * conditions and mocked modules.
+   */
+  async seedFromTests(o: SeedFromTestsOptions = {}): Promise<TestSeedsReport> {
+    const target = { file: this.opts.file, exportName: this.opts.exportName };
+    const capture =
+      o.capture ??
+      (await captureTests({
+        root: o.root ?? projectRoot(o.from?.file ?? target.file),
+        targets: [{ ...target, from: o.from }],
+        runner: o.runner,
+        timeoutMs: o.timeoutMs,
+        nodeArgs: o.nodeArgs,
+      }));
+    metrics.captureSeconds.observe({ target: this.target }, capture.ms / 1000);
+    const mine = capture.targets.find((t) => t.file === path.resolve(target.file) && t.exportName === target.exportName);
+    if (!mine) throw new Error(`the capture does not include ${this.target}`);
+    const errors = [...capture.errors];
+    let facts: TestFacts | undefined;
+    // type checking the tests takes a moment: only when they can say something
+    const open = this.schema.params.some((p) => hasOpenParts(p.node));
+    if (capture.testFiles.length && (open || capture.testFiles.some((f) => hasTestFacts(readFileSync(f, "utf8"))))) {
+      try {
+        facts = readTestCalls(o.from ?? target, capture.testFiles, { tsconfig: this.opts.tsconfig, maxArrayLength: this.opts.maxArrayLength });
+      } catch (e) {
+        errors.push(`reading the test files: ${(e as Error).message}`);
+      }
+    }
+    // generator conditions name the parameters of the function they call
+    if (facts && !o.from) this.#testConditions = { generators: facts.generators, preconditions: facts.preconditions };
+    const added = await this.addSeeds(seedsOf(mine, facts?.mocks), {
+      shapes: facts?.shapes.map((s) => [s]),
+      skipped: mine.skipped,
+    });
+    return {
+      ...added,
+      capture: {
+        runners: capture.runners,
+        tests: capture.tests,
+        testFiles: capture.testFiles,
+        calls: mine.calls.length,
+        errors,
+        ms: capture.ms,
+      },
+    };
+  }
+
+  /**
+   * Conditions tests and schemas suggest for the inputs. None applies until
+   * passed to assume().
+   */
+  async suggestions(): Promise<Suggestion[]> {
+    const found = new Map<string, Omit<Suggestion, "usable">>();
+    const add = (s: Omit<Suggestion, "usable">) => {
+      const prev = found.get(s.expr);
+      if (!prev) found.set(s.expr, { ...s, evidence: [...s.evidence] });
+      else for (const e of s.evidence) if (!prev.evidence.includes(e)) prev.evidence.push(e);
+    };
+    const accepted = this.#testRuns.filter(({ seed, rec }) => seed.outcome?.status === "return" && rec.status === "return");
+
+    // the last branch before an asserted throw, negated
+    for (const { seed, rec } of this.#testRuns) {
+      const last = rec.decisions.length - 1;
+      if (!seed.direct || seed.outcome?.status !== "throw" || rec.status !== "throw" || last < 0 || !rec.sym) continue;
+      const [site, taken] = rec.decisions[last]!;
+      // not a precondition if a passing call goes the same way
+      if (this.#isLibrarySite(site) || accepted.some((a) => a.rec.decisions.some(([s, t]) => s === site && t === taken))) continue;
+      const expr = prettyBranch(rec.sym, rec.sym.trace[last]![3], !taken, this.schema, envKeysOf(rec));
+      add({ expr, kind: "precondition", evidence: [seed.source] });
+    }
+    for (const [list, conditions] of [
+      ["generator", this.#testConditions.generators],
+      ["precondition", this.#testConditions.preconditions],
+    ] as const) {
+      for (const c of conditions) add({ expr: c.expr, kind: list, evidence: [c.at] });
+    }
+    for (const s of schemaSuggestions(this.schema, this.#validators?.loaded ?? [])) add(s);
+    for (const s of rangeSuggestions(this.schema, accepted.map(({ seed }) => ({ args: seed.input.args, source: seed.source })))) add(s);
+
+    const out: Suggestion[] = [];
+    for (const s of found.values()) {
+      let compiled: CompiledAssumption | undefined;
+      try {
+        compiled = compileAssumption(s.expr, this.schema);
+      } catch {
+        // shown, but assume() would not take it
+      }
+      // a precondition that a passing call breaks is none
+      if (compiled && s.kind === "precondition" && (await this.#broken(compiled, accepted.map((a) => a.seed.input)))) continue;
+      out.push({ ...s, usable: !!compiled });
+    }
+    return out;
+  }
+
+  /** whether some input makes `condition` false */
+  async #broken(condition: CompiledAssumption, inputs: RunInput[]): Promise<boolean> {
+    for (const input of inputs.slice(0, 20)) {
+      const pins: string[] = [];
+      for (const v of condition.vars) {
+        const value = valueOfVar(input, this.schema, v.name);
+        if (value === undefined) break;
+        const kind = Session.#assumptionVar(v).kind;
+        const literal = pinLiteral(kind, value, "Int");
+        if (literal) pins.push(`(= ${smtVarName(v.name)} ${literal})`);
+      }
+      if (pins.length !== condition.vars.length) continue;
+      const decls = condition.vars.map((v) => this.#declare(Session.#assumptionVar(v), "Int"));
+      try {
+        this.solverCalls++;
+        const r = await this.#solver.check(decls, [...pins, condition.smt("Int")], [], { timeoutMs: this.opts.solverTimeoutMs });
+        if (r.status === "unsat") return true;
+      } catch (e) {
+        this.solverErrors.push(String((e as Error).message));
+      }
+    }
+    return false;
+  }
+
+  /** compares a seed's run with what its call did, and marks asserted throws */
+  #judgeSeed(seed: Seed, rec: RunRecord): void {
+    if (seed.kind === "test") {
+      this.#testRuns.push({ seed, rec });
+      for (const [site, taken] of rec.decisions) this.#testSides.add(`${site}|${taken}`);
+    }
+    const expected = seed.outcome;
+    if (!expected) return;
+    const got: CallOutcome =
+      rec.status === "return" ? { status: "return" } : { status: "throw", name: rec.error?.name ?? rec.status, message: rec.error?.message };
+    const same = expected.status === got.status && (expected.status === "return" || (got.status === "throw" && expected.name === got.name));
+    if (!same) {
+      metrics.seeds.inc({ target: this.target, kind: seed.kind, result: "mismatch" });
+      if (this.#seedMismatches.length < MAX_MISMATCHES) {
+        this.#seedMismatches.push({ source: seed.source, file: seed.file, input: seed.input, expected, got, mocks: seed.mocks });
+      }
+      return;
+    }
+    if (expected.status === "throw" && seed.direct && rec.status === "throw") this.#expect(rec, seed.source, `asserted by ${seed.source}`);
+  }
+
+  /** marks the run's finding expected, unless someone decided about it */
+  #expect(rec: RunRecord, by: string, note: string): void {
+    const f = this.findingsByKey.get(this.#findingKey(rec).key);
+    if (!f || f.triage !== "new") return;
+    f.triage = "expected";
+    f.expectedBy = by;
+    f.note = note;
+    this.#expectedBySeeds.add(f.key);
+  }
+
+  /** what seeds contributed, if the session was given any */
+  seedReport(): SeedReport | undefined {
+    return this.#seeded || Object.keys(this.#seedSkipped).length ? this.#seedTotals() : undefined;
+  }
+
+  #seedTotals(): SeedReport {
+    let beyond = 0;
+    for (const s of this.sites.values()) {
+      for (const d of [false, true]) if (s.covered[d ? 1 : 0] && !this.#testSides.has(`${s.site}|${d}`)) beyond++;
+    }
+    return {
+      runs: { ...this.#seedRuns },
+      skipped: { ...this.#seedSkipped },
+      sidesByTests: this.#testSides.size,
+      sidesBeyondTests: beyond,
+      expected: this.#expectedBySeeds.size,
+      mismatches: [...this.#seedMismatches],
+    };
+  }
+
+  /** turns the pending seeds' unexplored sides into items; true if it added any */
+  #expandSeeds(): boolean {
+    const pending = this.#pendingSeeds;
+    this.#pendingSeeds = [];
+    const before = this.items.length;
+    for (const rec of pending) this.#addToTree(rec, true);
+    return this.items.length > before;
+  }
+
+  /** a side no run has covered that a pending seed's path passes */
+  #pendingUncovered(): boolean {
+    return this.#pendingSeeds.some((r) => r.decisions.some(([site, taken]) => !this.sites.get(site)?.covered[taken ? 0 : 1]));
   }
 
   // ---- suspended states ------------------------------------------------------
@@ -1225,7 +1721,10 @@ export class Session {
       }
       const next = rec.decisions[c.depth];
       if (node && next) node = this.#at(node, next[0]);
-      if (!node || node.state || !r.zygote) {
+      // a state at a branch of the harness is partway through building an
+      // input: resumed, it would finish with the old values
+      const harness = next && this.#isHarnessSite(next[0]);
+      if (!node || node.state || !r.zygote || harness) {
         r.zygote?.drop(c.state);
         continue;
       }
@@ -1310,20 +1809,23 @@ export class Session {
     return a;
   }
 
-  #addToTree(rec: RunRecord): void {
+  #addToTree(rec: RunRecord, createItems = true): void {
     let node = this.#root;
     rec.decisions.forEach(([site, taken], depth) => {
       node = this.#at(node, site);
       const d = taken ? 1 : 0;
       const o = 1 - d;
       node.status[d] = "seen";
+      // with seeds, a path another run took needs no solving
+      const own = this.#seeded ? node.items?.[d] : undefined;
+      if (own && (own.status === "open" || own.status === "deferred")) own.status = "seen";
       // A side whose item diverged is retried from a later run: that run may
       // carry a better constraint for the branch (e.g. a real comparison
       // where the first run only saw an absent value).
       const prev = node.items?.[o];
       node.retries ??= [0, 0];
       const retry = prev?.status === "diverged" && prev.fromRun !== rec.id && node.retries[o] < MAX_SIDE_RETRIES;
-      if ((node.status[o] === undefined || retry) && depth < this.opts.maxDepth) {
+      if (createItems && (node.status[o] === undefined || retry) && depth < this.opts.maxDepth) {
         if (retry) node.retries[o]++;
         node.status[o] = "open";
         const item: FrontierItem = { id: this.items.length, site, dir: !taken, depth, status: "open", fromRun: rec.id, node };
@@ -1349,20 +1851,20 @@ export class Session {
   }
 
   /** what tells findings apart, and where the failure was */
-  #findingKey(status: string, error: RunResult["error"]): { key: string; loc: SourceLoc | undefined } {
-    const loc = this.#errorLocation(error?.stack);
-    const msg = error?.message?.replace(/-?\d+(\.\d+)?/g, "N");
+  #findingKey(run: Pick<RunRecord, "status" | "error">): { key: string; loc?: SourceLoc } {
+    const loc = this.#errorLocation(run.error?.stack, VALIDATION_ERRORS.has(run.error?.name ?? ""));
+    const msg = run.error?.message?.replace(/-?\d+(\.\d+)?/g, "N");
     const where = loc ? `${path.relative(process.cwd(), loc.file)}:${loc.line}:${loc.column}` : "";
     // same error type thrown at the same place is one finding, whatever the
     // message says (messages often embed input values); without a location
     // the normalized message tells findings apart
-    const key = where ? `${status}|${error?.name ?? ""}|${where}` : `${status}|${error?.name ?? ""}|${msg ?? ""}`;
+    const key = where ? `${run.status}|${run.error?.name ?? ""}|${where}` : `${run.status}|${run.error?.name ?? ""}|${msg ?? ""}`;
     return { key, loc };
   }
 
   #noteFinding(rec: RunRecord): void {
     if (rec.status === "return") return;
-    const { key, loc } = this.#findingKey(rec.status, rec.error);
+    const { key, loc } = this.#findingKey(rec);
     const f = this.findingsByKey.get(key);
     if (f) {
       f.count++;
@@ -1393,11 +1895,12 @@ export class Session {
     void this.#saveLedger();
   }
 
-  #errorLocation(stack?: string): SourceLoc | undefined {
+  /** the first frame in a source; `skipLibraries`: outside node_modules */
+  #errorLocation(stack?: string, skipLibraries = false): SourceLoc | undefined {
     if (!stack) return undefined;
     for (const m of stack.matchAll(/:(\d+):(\d+)\)?\s*$/gm)) {
       const loc = this.toSource(Number(m[1]), Number(m[2]));
-      if (loc && !loc.file.endsWith("<harness>")) return loc;
+      if (loc && !loc.file.endsWith("<harness>") && !(skipLibraries && loc.file.includes("/node_modules/"))) return loc;
     }
     return undefined;
   }
@@ -1442,6 +1945,12 @@ export class Session {
    * assumptions and `extra` asserted; small values tried first. With
    * `resumeExtra`, a second, incremental layer adds those constraints (a
    * state's pins and structure). Returns models by variable name.
+   *
+   * "unsat" holds for strings of every length: where only the tiers' size
+   * bounds make a query unsat, an open-tail check has to prove it, or the
+   * string theory gets the query without them, and "scope" comes back when
+   * neither settles it. `pinned`: some of `extra` are guesses, so none of this
+   * is worth doing.
    */
   async #query(
     traceVars: VarLike[],
@@ -1453,6 +1962,8 @@ export class Session {
     solver: SmtSolver = this.#solver,
     mode: SolveMode = "full",
     narrowed: Hint[] = [],
+    near?: ReadonlyMap<string, ModelValue>,
+    pinned = false,
   ): Promise<QueryResult> {
     const quick = mode === "quick";
     const budget = quick ? this.opts.quickTimeoutMs : mode === "medium" ? this.opts.mediumTimeoutMs : this.opts.solverTimeoutMs;
@@ -1468,7 +1979,7 @@ export class Session {
         decls.push(this.#declare(v, sort));
       }
     }
-    const domains = vars.flatMap((v) => this.#domain(v, sort));
+    const domains = [...vars.flatMap((v) => this.#domain(v, sort)), ...distinctKeys(vars)];
     const assumed = assumptions.map((a) => a.compiled.smt(sort));
     const names = vars.map((v) => smtVarName(v.name));
     // Only variables the constraints mention take model values; the rest
@@ -1505,14 +2016,27 @@ export class Session {
       }
       return out;
     };
+    // cores are per number sort: the same text means different things in Int
+    // and Real
+    const scoped = (cs: string[]) => cs.map((c) => `${sort}\u0000${c}`);
+    /** is there any size bound on strings to see past */
+    const strings = !pinned && vars.some((v) => v.kind === SymKind.STR);
+    // the query whatever the strings' lengths: the large tier's other bounds
+    const anyLength = [
+      ...domains,
+      ...vars.flatMap((v) => (v.kind === SymKind.STR ? [] : this.#bounds(v, sort, "large", near?.get(v.name)))),
+      ...assumed,
+      ...extra,
+    ];
+    const proven = async () => this.opts.bv && strings && (await this.#prove(decls, anyLength, solver, budget, scoped));
     const tiers: Tier[] = [...(this.opts.bv ? (["tiny"] as const) : []), "small", ...(quick ? [] : (["large"] as const))];
     for (const tier of tiers) {
       // the path puts a variable outside this tier: nothing to find in it
-      if (tier !== "large" && narrowed.some((h) => this.#outside(h, tier))) {
+      if (tier !== "large" && narrowed.some((h) => this.#outside(h, tier, near?.get(h.name)))) {
         if (quick && tier !== "tiny") return { fresh: "scope" };
         continue;
       }
-      const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier));
+      const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier, near?.get(v.name), narrowed));
       const layer = [...domains, ...bounds, ...assumed, ...extra];
       const layers = [layer];
       // an empty resume layer would re-check the same constraints
@@ -1520,9 +2044,6 @@ export class Session {
       if (resuming) layers.push(resumeExtra!);
 
       // known answers: an unsat core inside this query, or the same query
-      // (cores are per number sort: the same text means different things in
-      // Int and Real)
-      const scoped = (cs: string[]) => cs.map((c) => `${sort}\u0000${c}`);
       const boundSet = new Set(bounds);
       const core = this.#cache.unsatCore(scoped(layer));
       if (core) {
@@ -1601,7 +2122,8 @@ export class Session {
         // encoding needs them). Without them it is small: the string theory
         // often proves it unsat for every size at once, sparing the
         // remaining tiers.
-        if (f!.solver?.endsWith("-bv")) {
+        if (f!.solver?.endsWith("-bv") && !pinned) {
+          if (await proven()) return { fresh: "unsat" };
           const core = f!.core.filter((c) => !boundSet.has(c));
           // the core's own declarations: the same core of another query is
           // the same lift
@@ -1621,7 +2143,94 @@ export class Session {
       if (f!.status === "unknown") return { fresh: "unknown" };
       if (quick && tier !== "tiny") return { fresh: "scope" };
     }
-    return { fresh: "unsat" };
+    // unsat within every tier's size bounds
+    if (!strings || (await proven())) return { fresh: "unsat" };
+    if (mode !== "full") return { fresh: "scope" };
+
+    // the last look: no bound on any string
+    const layers = resumeExtra?.length ? [anyLength, resumeExtra] : [anyLength];
+    const answer = (fresh: Map<string, ModelValue>, resume?: Map<string, ModelValue>): QueryResult => ({
+      fresh: byName(fresh, freshMentioned),
+      ...(resume ? { resume: byName(resume, resumeMentioned) } : {}),
+    });
+    if (this.#cache.unsatCore(scoped(anyLength))) {
+      this.solverStats.cacheHits.core++;
+      metrics.cacheHits.inc({ target: this.target, kind: "core" });
+      return { fresh: "unsat" };
+    }
+    const key = queryKey(decls, anyLength);
+    const known = this.#cache.get(key);
+    if (known && (known.s === "unsat" || (known.s === "unknown" && known.b >= budget) || (known.s === "sat" && layers.length === 1))) {
+      this.solverStats.cacheHits.exact++;
+      metrics.cacheHits.inc({ target: this.target, kind: "exact" });
+      if (known.s !== "sat") return { fresh: known.s === "unsat" ? "unsat" : "scope" };
+      const m = new Map(Object.entries(known.m));
+      return answer(m, resumeExtra ? m : undefined);
+    }
+    this.solverCalls++;
+    const t = performance.now();
+    let res: SolveResult[];
+    try {
+      res = await solver.checkLayers(decls, layers, names, { timeoutMs: budget });
+    } catch (e) {
+      this.solverErrors.push(String((e as Error).message));
+      this.#noteQuery("error", undefined, "unbounded", performance.now() - t);
+      return { fresh: "scope" };
+    }
+    const [f, r] = res;
+    this.#noteQuery(f!.status, f!.solver, "unbounded", performance.now() - t);
+    if (f!.status === "unsat") {
+      if (f!.core?.length) this.#cache.addCore(scoped(f!.core));
+      else this.#cache.set(key, { s: "unsat" });
+      return { fresh: "unsat" };
+    }
+    if (f!.status === "unknown") {
+      this.#cache.set(key, { s: "unknown", b: budget });
+      return { fresh: "scope" };
+    }
+    this.#cache.set(key, { s: "sat", m: Object.fromEntries(f!.model) });
+    if (resumeExtra && !resumeExtra.length) return answer(f!.model, f!.model);
+    return answer(f!.model, r?.status === "sat" ? r.model : undefined);
+  }
+
+  /**
+   * Is the query unsat for strings of every length? An open-tail bit-vector
+   * check (see proveBv) of its constraints without the strings' size bounds;
+   * the core of a proof joins the others.
+   */
+  async #prove(
+    decls: string[],
+    layer: string[],
+    solver: SmtSolver,
+    budget: number,
+    scoped: (cs: string[]) => string[],
+  ): Promise<boolean> {
+    const key = `prove:${queryKey(decls, layer)}`;
+    const ms = Math.min(budget, PROVE_MS);
+    const known = this.#cache.get(key);
+    // ("sat" here: no proof to be had)
+    if (known && (known.s !== "unknown" || known.b >= ms)) return known.s === "unsat";
+    const t = performance.now();
+    let r: SolveResult;
+    try {
+      r = await proveBv(this.#bvFor(solver), decls, layer, { timeoutMs: ms });
+    } catch (e) {
+      if (!(e instanceof BvUnsupported)) this.solverErrors.push(`prove: ${String((e as Error).message)}`);
+      this.#cache.set(key, { s: "sat", m: {} });
+      return false;
+    }
+    this.solverCalls++;
+    this.solverStats.proofs.n++;
+    this.solverStats.proofs.ms += performance.now() - t;
+    this.#noteQuery(r.status, r.solver && `${r.solver}-bv`, "prove", performance.now() - t);
+    if (r.status !== "unsat") {
+      this.#cache.set(key, { s: "unknown", b: ms });
+      return false;
+    }
+    this.solverStats.proofs.proven++;
+    this.#cache.set(key, { s: "unsat" });
+    if (r.core?.length) this.#cache.addCore(scoped(r.core));
+    return true;
   }
 
   /** is `core` unsat without size bounds (string theory, short budgets)? */
@@ -1873,15 +2482,20 @@ export class Session {
     // bit-vector queries have no refinements
     const refining = this.opts.refine && sort !== "BV";
     const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
+    const near = this.#near(sym.vars);
+    /** the current attempt's pins: a query with one proves nothing by being unsat */
+    let pinning = new Set<string>();
     /** the solver on these constraints: all variables when resuming, else the ones they use */
     const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = [], narrowed: Hint[] = []) => {
+      const pinned = [...constraints, ...extra].some((c) => pinning.has(c));
       const aux = tr.auxFor(constraints);
       const qvars = used && !resumeExtra ? vars.filter((v) => used.has(v.name) || opaque.has(v.name)) : vars;
       const decls = [...qvars.map((v) => this.#declare(v, sort)), ...new Set([...aux.decls, ...auxR.decls])];
       // a range follows from its constraints and the variables' domains
       const domains = narrowed.length ? qvars.flatMap((v) => this.#domain(v, sort)) : [];
       const hints = narrowed.map((h) => ({ ...h, from: [...h.from, ...domains] }));
-      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode, hints);
+      const all = [...constraints, ...aux.defs, ...extra];
+      return this.#query(qvars, decls, sort, all, resumeExtra, sliced.assumptions, solver, mode, hints, near, pinned);
     };
     let q!: QueryResult;
     /** unsat without relying on pins */
@@ -1889,6 +2503,7 @@ export class Session {
     let sent = prefix.length + 1;
     for (let i = 0; i < attempts.length; i++) {
       const a = attempts[i]!;
+      pinning = new Set(a.pins.map((p) => p.c));
       if (a.reason) {
         this.solverStats.concretized++;
         metrics.concretized.inc({ target: this.target, reason: a.reason });
@@ -1951,7 +2566,6 @@ export class Session {
     const free = await this.#loopFree(item, base, tr, sort, targetAtom, solver, q.fresh === "unsat");
     if (free === "infeasible") item.status = "infeasible";
     if (free) return free === "infeasible" ? null : free;
-    if (q.fresh === "unsat") return null;
     return this.#optimistic(item, base, tr, sort, targetNode, target, solver);
   }
 
@@ -2015,7 +2629,8 @@ export class Session {
       const vars = sym.vars.filter((v) => used.has(v.name));
       const aux = tr.auxFor(constraints);
       const decls = [...vars.map((v) => this.#declare(v, sort)), ...aux.decls];
-      return this.#query(vars, decls, sort, [...constraints, ...aux.defs], undefined, sliced.assumptions, solver, "quick");
+      const near = this.#near(sym.vars);
+      return this.#query(vars, decls, sort, [...constraints, ...aux.defs], undefined, sliced.assumptions, solver, "quick", [], near);
     };
     const atoms = [...sliced.atoms, target];
     const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
@@ -2052,11 +2667,12 @@ export class Session {
   }
 
   /**
-   * Optimistic solving (QSYM, Kirenenko): when the full query fails, a model
-   * of the flipped branch alone, run as a plain input. It may not follow the
-   * item's prefix, but it reaches the branch's other side from somewhere
-   * else often enough to be worth one run per side. If even the branch alone
-   * is unsat, so is every query containing it: the item is infeasible.
+   * Optimistic solving (QSYM, Kirenenko): when the full query is unsat or
+   * gives up, a model of the flipped branch alone, run as a plain input. It
+   * may not follow the item's prefix (after unsat it cannot), but it reaches
+   * the branch's other side from somewhere else often enough to be worth one
+   * run per side. If even the branch alone is unsat, so is every query
+   * containing it: the item is infeasible.
    */
   async #optimistic(
     item: FrontierItem,
@@ -2076,7 +2692,8 @@ export class Session {
     const ask = () => {
       const aux = tr.auxFor([target]);
       const decls = [...vars.map((v) => this.#declare(v, sort)), ...aux.decls];
-      return this.#query(vars, decls, sort, [target, ...aux.defs], undefined, sliced.assumptions, solver, "quick");
+      const near = this.#near(base.sym!.vars);
+      return this.#query(vars, decls, sort, [target, ...aux.defs], undefined, sliced.assumptions, solver, "quick", [], near);
     };
     const atom: PathAtom = { c: target, vars: targetVars, node: targetNode, taken: item.dir };
     const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
@@ -2097,12 +2714,27 @@ export class Session {
     return { input: applyModel(base.input, this.schema, q.fresh), optimistic: true };
   }
 
+  /**
+   * With seeds, a base run's values may lie outside the tiers' size bounds
+   * (a long string, a large number): its queries' bounds widen to hold them,
+   * or no path through them could be solved.
+   */
+  #near(vars: SymVar[]): Map<string, ModelValue> | undefined {
+    if (!this.#seeded) return undefined;
+    const out = new Map<string, ModelValue>();
+    for (const v of vars) {
+      const value = runValue(v.kind, v.concrete);
+      if (value !== undefined) out.set(v.name, value);
+    }
+    return out;
+  }
+
   /** what the refinement pass knows about each variable */
   #refineVars(vars: SymVar[], sort: NumberSort, assumptions: Assumption[]): Map<string, RefineVar> {
     const assumed = assumptions.flatMap((a) => a.compiled.atoms(sort) ?? []);
     return new Map(
       vars.map((v) => {
-        const length = nodeForVar(this.schema, v.name)?.path.role === "length";
+        const role = nodeForVar(this.schema, v.name)?.path.role;
         let domain = this.#domainOf(v, sort);
         const kinds = v.kind === SymKind.STR ? ["str", "len"] : v.kind === SymKind.BOOL ? ["bool"] : ["num"];
         const facts = assumed.filter((a) => a.v === v.name && kinds.includes(a.kind));
@@ -2114,8 +2746,8 @@ export class Session {
             kind: v.kind,
             concrete: runValue(v.kind, v.concrete),
             ...(domain ? { domain } : {}),
-            // a length's domain is its bound
-            bound: length ? Infinity : this.opts.numberBound,
+            // a length's, size's or time's domain is its bound
+            bound: role === "length" || role === "size" || role === "time" ? Infinity : this.opts.numberBound,
           },
         ];
       }),
@@ -2154,7 +2786,7 @@ export class Session {
         }
         return r;
       },
-      { rounds: this.#rounds.rounds, models: this.#models, hints: this.opts.refineHints && this.opts.bv },
+      { rounds: this.#rounds.rounds, models: this.#models, seeds: this.#seedModels, hints: this.opts.refineHints && this.opts.bv },
     );
     if (o.rounds) this.#rounds.note(o.stage !== "fallback");
     this.#noteRefine(o);
@@ -2185,6 +2817,7 @@ export class Session {
       if (o.stage === "lazy" && outcome === "unsat") st.lazyUnsat++;
     }
     if (o.candidate) st.candidateHits[o.candidate]++;
+    if (o.candidate === "seed") metrics.seedAnswers.inc(t);
     st.roundsK = this.#rounds.rounds;
     st.atoms.precise += o.precise;
     st.atoms.unknown += o.unknownOps.length;
@@ -2214,11 +2847,13 @@ export class Session {
     const base = this.#baseDomain(v, sort);
     const r = nodeForVar(this.schema, v.name);
     const kind = v.kind === SymKind.STR ? "string" : v.kind === SymKind.NUM ? "number" : undefined;
-    if (!r || r.path.role !== "value" || r.node.kind !== kind) return base;
-    let known = this.#declaredTerms.get(r.node);
-    if (!known) this.#declaredTerms.set(r.node, (known = new Map()));
+    // in a union, the declared type of the alternative this variable belongs to
+    const node = r?.node.kind === "alts" ? r.node.alts.find((a) => a.kind === kind) : r?.node;
+    if (!r || r.path.role !== "value" || !node || (node.kind !== "number" && node.kind !== "string") || node.kind !== kind) return base;
+    let known = this.#declaredTerms.get(node);
+    if (!known) this.#declaredTerms.set(node, (known = new Map()));
     const key = `${sort} ${v.name}`;
-    if (!known.has(key)) known.set(key, declaredFor(r.node, v.name, sort));
+    if (!known.has(key)) known.set(key, declaredFor(node, v.name, sort));
     const d = known.get(key);
     return d ? { ...base, smt: d.smt, atoms: d.atoms, ...(d.opaque ? { opaque: true } : {}) } : base;
   }
@@ -2226,7 +2861,9 @@ export class Session {
   #baseDomain(v: VarLike, sort: NumberSort): Domain | undefined {
     const r = nodeForVar(this.schema, v.name);
     if (!r) return undefined;
-    if (r.path.role === "length" && r.node.kind === "array") return { lo: 0, hi: r.node.maxLength };
+    if (r.path.role === "length" && r.node.kind === "array") return { lo: r.node.minLength ?? 0, hi: r.node.maxLength };
+    if (r.path.role === "size" && (r.node.kind === "map" || r.node.kind === "set")) return { lo: 0, hi: r.node.maxLength };
+    if (r.path.role === "time") return { lo: -MAX_TIME, hi: MAX_TIME };
     if (r.path.role === "alt" && r.node.kind === "alts") return { lo: 0, hi: r.node.alts.length - 1 };
     if (r.path.role !== "value") return undefined;
     let node = r.node;
@@ -2258,29 +2895,59 @@ export class Session {
     return [`(${ge} ${name} ${lit(d.lo)})`, `(${le} ${name} ${lit(d.hi!)})`, ...declared];
   }
 
-  /** is every value in the hint's range beyond the tier's bounds */
-  #outside(h: Hint, tier: "tiny" | "small"): boolean {
-    if (h.kind === "num" && nodeForVar(this.schema, h.name)?.path.role === "length") return tier === "tiny" && h.lo > TINY.arrayLen;
-    if (h.kind === "len") return h.lo > (tier === "tiny" ? TINY.strLen : SMALL.strLen);
+  /** is every value in the hint's range beyond the tier's bounds (widened to `near`) */
+  #outside(h: Hint, tier: "tiny" | "small", near?: ModelValue): boolean {
+    const number = typeof near === "number" ? near : 0;
+    const role = h.kind === "num" ? nodeForVar(this.schema, h.name)?.path.role : undefined;
+    if (role === "length" || role === "size") return tier === "tiny" && h.lo > Math.max(TINY.arrayLen, number);
+    if (role === "time") return h.lo > Math.max(SMALL_TIME.hi, number) || h.hi < Math.min(SMALL_TIME.lo, number);
+    if (h.kind === "len") {
+      const widened = typeof near === "string" ? Math.min(near.length, SEED_STR_LEN) : 0;
+      return h.lo > Math.max(tier === "tiny" ? TINY.strLen : SMALL.strLen, widened);
+    }
     // numbers are bounded alike in both
-    return h.lo > SMALL.number || h.hi < -SMALL.number;
+    const b = Math.max(SMALL.number, Math.abs(number));
+    return h.lo > b || h.hi < -b;
   }
 
-  /** size limits per solver tier */
-  #bounds(v: VarLike, sort: NumberSort, tier: Tier): string[] {
+  /** size limits per solver tier, widened to hold `near` */
+  #bounds(v: VarLike, sort: NumberSort, tier: Tier, near?: ModelValue, narrowed: Hint[] = []): string[] {
     const name = smtVarName(v.name);
     if (v.kind === SymKind.STR) {
       const t = tier === "large" ? LARGE : SMALL;
-      const len = tier === "tiny" ? TINY.strLen : tier === "large" && this.opts.bv ? LARGE.bvStrLen : t.strLen;
-      return [`(<= (str.len ${name}) ${len})`, `(str.in_re ${name} (re.* (re.range "${t.chars[0]}" "${t.chars[1]}")))`];
+      let len = tier === "tiny" ? TINY.strLen : tier === "large" && this.opts.bv ? largeLength(v.name, narrowed) : t.strLen;
+      let [lo, hi] = t.chars as [string, string];
+      if (typeof near === "string") {
+        len = Math.max(len, Math.min(near.length, tier === "large" && !this.opts.bv ? LARGE.strLen : SEED_STR_LEN));
+        let min = smtCharCode(lo);
+        let max = smtCharCode(hi);
+        for (let i = 0; i < Math.min(near.length, LARGE.strLen); i++) {
+          const c = near.charCodeAt(i);
+          if (c < min) lo = `\\u{${(min = c).toString(16)}}`;
+          if (c > max) hi = `\\u{${(max = c).toString(16)}}`;
+        }
+      }
+      return [`(<= (str.len ${name}) ${len})`, `(str.in_re ${name} (re.* (re.range "${lo}" "${hi}")))`];
     }
     if (v.kind === SymKind.NUM) {
-      if (nodeForVar(this.schema, v.name)?.path.role === "length") {
+      const role = nodeForVar(this.schema, v.name)?.path.role;
+      if (role === "time") {
+        // the large tier has the domain only: every time a Date can hold
+        if (tier === "large") return [];
+        const value = typeof near === "number" ? near : 0;
+        const [lo, hi] = [Math.min(SMALL_TIME.lo, value), Math.max(SMALL_TIME.hi, value)];
+        const le = sort === "BV" ? "bvsle" : "<=";
+        const lit = (n: number) => (sort === "BV" ? numBV(n) : numInt(n, sort));
+        return [`(and (${le} ${lit(lo)} ${name}) (${le} ${name} ${lit(hi)}))`];
+      }
+      if (role === "length" || role === "size") {
         // a tier bound, not a domain: a core with it holds only in this tier
         if (tier !== "tiny") return [];
-        return sort === "BV" ? [`(bvsle ${name} ${numBV(TINY.arrayLen)})`] : [`(<= ${name} ${numInt(TINY.arrayLen, sort)})`];
+        const len = typeof near === "number" ? Math.max(TINY.arrayLen, near) : TINY.arrayLen;
+        return sort === "BV" ? [`(bvsle ${name} ${numBV(len)})`] : [`(<= ${name} ${numInt(len, sort)})`];
       }
-      const b = tier === "large" ? this.opts.numberBound : SMALL.number;
+      let b = tier === "large" ? this.opts.numberBound : SMALL.number;
+      if (typeof near === "number" && Math.abs(near) > b && Math.abs(near) <= Number.MAX_SAFE_INTEGER) b = Math.ceil(Math.abs(near));
       if (sort === "BV") return [`(and (bvsle ${numBV(-b)} ${name}) (bvsle ${name} ${numBV(b)}))`];
       return [`(and (<= ${numInt(-b, sort)} ${name}) (<= ${name} ${numInt(b, sort)}))`];
     }
@@ -2299,6 +2966,12 @@ export class Session {
     const all: number[] = [];
     for (let l = f.startLine; l <= f.endLine; l++) all.push(l);
     return all;
+  }
+
+  /** branches the harness takes while it builds inputs (see bundle.ts) */
+  #isHarnessSite(site: string): boolean {
+    const file = this.sites.get(site)?.source?.file ?? "";
+    return decodeURIComponent(file).endsWith("<harness>");
   }
 
   /** branches in dependencies and shims rank below the target's own code */
@@ -2426,8 +3099,13 @@ export class Session {
 
   // ---- mutation ----------------------------------------------------------
 
-  /** executed something first, or is where seeds start */
+  /**
+   * Worth mutating: executed something first, or is where seeds start. Inputs
+   * taken from tests and validation schemas need not satisfy assumptions, so
+   * they are left out while there are any.
+   */
   #isSeed(r: RunRecord): boolean {
+    if (r.seed && this.assumptions.length) return false;
     return !!r.sym && (r.newEdges > 0 || r.id === this.#seedsFrom);
   }
 
@@ -2549,7 +3227,7 @@ export class Session {
         ran++;
         if (r.status === "timeout" || r.status === "hang") hung++;
         const fresh = (r.sym?.cov ?? []).filter((e) => !this.#edges.has(e));
-        const failure = r.status !== "return" && !this.findingsByKey.has(this.#findingKey(r.status, r.error).key);
+        const failure = r.status !== "return" && !this.findingsByKey.has(this.#findingKey(r).key);
         const keep = (fresh.length > 0 || failure) && this.runs.length < maxRuns;
         metrics.mutants.inc({ target: this.target, result: keep ? "kept" : "dropped" });
         if (!keep) continue;
@@ -2579,7 +3257,8 @@ export class Session {
     const known = new Set([...this.findingsByKey.values()].filter((f) => f.firstRun >= 0).map((f) => f.key));
     let stopped: ExploreReport["stopped"] = "exhausted";
 
-    if (this.runs.length === 0) await this.runInput((await this.#solveSeed()) ?? this.defaultInput());
+    await this.#seedFromSchemas();
+    if (this.runs.every((r) => r.seed)) await this.runInput((await this.#solveSeed()) ?? this.defaultInput());
     const plateauRuns = o.plateauRuns ?? 50;
     const hardPass = o.hardPass ?? true;
     let lastProgress = -1;
@@ -2642,6 +3321,7 @@ export class Session {
           progressRun = this.runs.length;
           continue;
         }
+        if (this.#pendingUncovered() && this.#expandSeeds()) continue;
       }
       if (plateaued && mutating && !started) start();
       else if (ending && (!started || spent())) {
@@ -2675,10 +3355,15 @@ export class Session {
         fill("deferred", 2);
       }
       if (!batch.size) {
+        // looking for a plateau, the pending seeds' sides matter only if one
+        // of them is uncovered
+        const expand = o.stopWhen !== "plateau" || this.#pendingUncovered();
+        if (this.#pendingSeeds.length && expand && this.#expandSeeds()) continue;
         const fr = this.focusReport();
         if (fr && fr.fullyCovered < fr.branches && (await this.#relax())) continue;
         if (mutating && !started) start();
         if (started && !spent() && (await round())) continue;
+        if (this.#pendingSeeds.length) stopped = "plateau";
         break;
       }
       const items = [...batch];
@@ -2711,6 +3396,7 @@ export class Session {
       }
     }
 
+    await this.#judgeRejections();
     const fresh = [...this.findingsByKey.values()].filter(
       (f) => f.firstRun >= runs0 && !known.has(f.key) && f.triage !== "expected" && f.triage !== "ignored",
     );
@@ -2741,6 +3427,7 @@ export class Session {
         : {}),
       frontier: this.frontierSummary(),
       focus: this.focusReport(),
+      ...(this.#seeded ? { seeds: this.seedReport() } : {}),
     };
   }
 
@@ -2753,6 +3440,7 @@ export class Session {
     if (!plan) return { item };
     const run = await this.runInput(plan.input, plan.optimistic ? undefined : item, plan.resume);
     this.#judgeOptimistic(item, plan, run);
+    await this.#judgeRejections();
     return { item, run };
   }
 
@@ -2788,6 +3476,8 @@ export class Session {
     if (!f) throw new Error(`no finding ${id}`);
     f.triage = triage;
     f.note = note;
+    f.expectedBy = undefined;
+    this.#expectedBySeeds.delete(f.key);
     await this.#saveLedger();
     return f;
   }
@@ -2828,8 +3518,8 @@ export class Session {
   async #saveLedger(): Promise<void> {
     const findings: LedgerEntry[] = this.findings().map((f) => ({
       key: f.key,
-      triage: f.triage,
-      note: f.note,
+      triage: f.expectedBy ? "new" : f.triage,
+      note: f.expectedBy ? undefined : f.note,
       kind: f.kind,
       name: f.name,
       message: f.message,
@@ -3002,7 +3692,7 @@ export class Session {
       ``,
       `it(${JSON.stringify(`finding #${f.id} ${title}`)}, async () => {`,
       ...env,
-      `  await ${this.opts.exportName}(${f.input.args.map(jsLiteral).join(", ")});`,
+      `  await ${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")});`,
       `}${f.kind === "timeout" ? `, ${this.opts.runTimeoutMs * 5}` : ""});`,
       ``,
     );
@@ -3013,6 +3703,28 @@ export class Session {
   }
 }
 
+/** the arguments of the call an input stands for (rest elements one by one) */
+function callArgs(schema: TargetSchema, args: unknown[]): unknown[] {
+  const rest = args[schema.params.length - 1];
+  if (!schema.params.at(-1)?.rest) return args;
+  return [...args.slice(0, schema.params.length - 1), ...(Array.isArray(rest) ? rest : [])];
+}
+
+/** the furthest a Date's time can be from the epoch */
+const MAX_TIME = 8.64e15;
+
+/** the keys of each Map (and primitive elements of each Set) differ */
+function distinctKeys(vars: readonly VarLike[]): string[] {
+  const groups = new Map<string, string[]>();
+  for (const v of vars) {
+    const at = /^(.*)\$key\[\d+\]$/.exec(v.name);
+    // variables of one collection with different sorts are alternatives of one key type
+    if (at) groups.set(`${at[1]} ${v.kind}`, [...(groups.get(`${at[1]} ${v.kind}`) ?? []), smtVarName(v.name)]);
+  }
+  // pair by pair: the bit-vector encoding takes no longer `distinct`
+  return [...groups.values()].flatMap((g) => g.flatMap((a, i) => g.slice(i + 1).map((b) => `(distinct ${a} ${b})`)));
+}
+
 function lexLess(a: number[], b: number[]): boolean {
   for (let i = 0; i < a.length; i++) {
     if (a[i]! < b[i]!) return true;
@@ -3021,9 +3733,14 @@ function lexLess(a: number[], b: number[]): boolean {
   return false;
 }
 
-/** JS source for an input value (the $undefined marker becomes undefined) */
+/** JS source for an input value (markers become what they stand for) */
 export function jsLiteral(v: unknown): string {
   if (isUndefinedMarker(v) || v === undefined) return "undefined";
+  const marker = markerOf(v);
+  const held = marker && (v as Record<string, unknown>)[marker];
+  if (marker === "$date") return `new Date(${held === null ? "NaN" : held})`;
+  if (marker === "$map") return `new Map(${jsLiteral(held)})`;
+  if (marker === "$set") return `new Set(${jsLiteral(held)})`;
   if (Array.isArray(v)) return `[${v.map(jsLiteral).join(", ")}]`;
   if (v !== null && typeof v === "object") {
     const fields = Object.entries(v).map(([k, x]) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}: ${jsLiteral(x)}`);
@@ -3031,6 +3748,11 @@ export function jsLiteral(v: unknown): string {
   }
   if (typeof v === "number" && Object.is(v, -0)) return "-0";
   return JSON.stringify(v);
+}
+
+/** the code unit of an SMT-LIB character escape such as \u{7e} */
+function smtCharCode(escape: string): number {
+  return parseInt(escape.slice(3, -1), 16);
 }
 
 function numInt(n: number, sort: NumberSort): string {

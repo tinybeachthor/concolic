@@ -121,4 +121,23 @@ describe("MCP server", () => {
     const cov = await call("coverage");
     expect(cov.find((b: { line: number }) => b.line === 29).reached).toBe(true);
   });
+
+  it("seeds from tests, suggests conditions and uses validation schemas", async () => {
+    const project = "packages/core/test/fixtures/seeds/project";
+    await call("open_target", { file: `${project}/src/target.ts`, export: "price" });
+    const seeded = await call("seed_from_tests", { root: project, runner: "vitest" });
+    expect(seeded.capture).toMatchObject({ runners: ["vitest"], calls_of_passing_tests: 4 });
+    expect(seeded.seeds_run).toBe(4);
+    expect(seeded.seeds.expected_findings).toBe(1);
+    expect(seeded.seeds.hint).toContain("../src/db.ts");
+    const suggestions = await call("suggestions");
+    expect(suggestions).toContainEqual(expect.objectContaining({ kind: "precondition", expr: "!(order.qty < 1)", usable: true }));
+    const rep = await call("explore", { max_runs: 20 });
+    expect(rep.seeds.runs).toEqual({ test: 4, schema: 0 });
+
+    const opened = await call("open_target", { file: "packages/core/test/fixtures/validators/targets.ts", export: "account" });
+    expect(opened.validation_schemas).toEqual([{ name: "Account", param: "raw", how: "call" }]);
+    const explored = await call("explore", { max_runs: 60 });
+    expect(explored.new_findings.map((f: { error: string }) => f.error)).toEqual(["Error: planted: seats"]);
+  });
 });

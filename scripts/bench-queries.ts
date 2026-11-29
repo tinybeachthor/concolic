@@ -5,9 +5,10 @@
 //   - bit-vector unsat where the string theory finds a model
 //
 //   node scripts/bench-queries.ts <log>... [--timeout MS] [--limit N] [--json out.json]
-//     [--bv-solver z3|yices|stp|portfolio]   who solves the encoding (default z3)
+//     [--bv-solver z3|yices|stp|kissat|portfolio]   who solves the encoding (default z3)
 import { readFileSync, writeFileSync } from "node:fs";
 import { BvUnsupported, checkBv, encodeBv } from "../packages/core/src/bvenc.ts";
+import { KissatSolver } from "../packages/core/src/kissat.ts";
 import { createBvSolver, Solver, type SmtSolver, type SolveResult, type SolverKind } from "../packages/core/src/solver.ts";
 import { strLit } from "../packages/core/src/sym.ts";
 
@@ -124,7 +125,12 @@ async function main() {
   const rows: (Comparison & { i: number; size: number })[] = [];
   const queries = args.flatMap((f) => parseLog(readFileSync(f, "utf8"))).slice(0, limit);
   const z3 = new Solver({ kind: "z3", timeoutMs });
-  const bvSolver = bvKind === "portfolio" ? createBvSolver({ timeoutMs }) : new Solver({ kind: bvKind, timeoutMs });
+  const bvSolver =
+    bvKind === "portfolio"
+      ? createBvSolver({ timeoutMs })
+      : bvKind === "kissat"
+        ? new KissatSolver({ timeoutMs })
+        : new Solver({ kind: bvKind, timeoutMs });
   const tally = new Map<string, { n: number; stringsMs: number; bvMs: number }>();
   const reasons = new Map<string, number>();
   const problems: string[] = [];

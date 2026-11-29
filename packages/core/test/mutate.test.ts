@@ -6,15 +6,13 @@ import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  altIndex,
   BUILTIN_MOCKS,
   bundleTarget,
   constants,
   defaultArgs,
   extractSchema,
-  isUndefinedMarker,
+  misfitArgs,
   regexTokens,
-  type SchemaNode,
   type TargetSchema,
 } from "../../frontend/src/index.ts";
 import { mutate, seededRng, Session, ZygotePool, type MutateContext, type RunInput, type SessionOptions } from "../src/index.ts";
@@ -46,31 +44,26 @@ export interface In {
 export function f(v: In, n: number): number { return n; }
 `;
 
-function conforms(node: SchemaNode, v: unknown): boolean {
-  switch (node.kind) {
-    case "number":
-      return Number.isInteger(v) && Math.abs(v as number) <= 2 ** 31 && (!node.literals || node.literals.includes(v as number));
-    case "boolean":
-      return typeof v === "boolean";
-    case "string":
-      return typeof v === "string" && (!node.literals || node.literals.includes(v));
-    case "object":
-      return v !== null && typeof v === "object" && node.fields.every((f) => conforms(f.node, (v as Record<string, unknown>)[f.name]));
-    case "array":
-      return Array.isArray(v) && v.length <= node.maxLength && v.every((x) => conforms(node.element, x));
-    case "union": {
-      const variant = node.variants.find((x) => x.tag === (v as Record<string, unknown>)?.[node.discriminant]);
-      return !!variant && conforms(variant.node, v);
-    }
-    case "alts": {
-      const k = altIndex(node, v);
-      return k >= 0 && conforms(node.alts[k]!, v);
-    }
-    case "optional":
-      return (node.absent === "null" ? v === null : v === undefined || isUndefinedMarker(v)) || conforms(node.inner, v);
-    default:
-      return true;
-  }
+const KINDS = `
+export type Shape = { kind: "circle"; size: number } | { kind: "box"; size: string };
+export interface In {
+  when: Date;
+  tags: Set<string>;
+  prices: Map<string, number>;
+  pair: [number, string];
+  many: [string, ...string[]];
+  either: string | string[] | { id: number };
+  maybe?: number | null;
+  shape: Shape;
+}
+export function g(v: In, ...rest: number[]): number { return rest.length; }
+`;
+
+/** numbers stay integers in the solver's range; a Date's time is its own */
+function expectIntegers(v: unknown): void {
+  if (typeof v === "number") {
+    expect(Number.isInteger(v) && Math.abs(v) <= 2 ** 31, String(v)).toBe(true);
+  } else if (v !== null && typeof v === "object" && !("$date" in v)) Object.values(v).forEach(expectIntegers);
 }
 
 describe("mutate", () => {
@@ -102,7 +95,8 @@ describe("mutate", () => {
     const s = schema();
     const mutants = chain(s, context(s), 3000);
     for (const m of mutants) {
-      s.params.forEach((p, i) => expect(conforms(p.node, m.args[i]), JSON.stringify(m.args[i])).toBe(true));
+      expect(misfitArgs(s, m.args), JSON.stringify(m.args)).toBeUndefined();
+      expectIntegers(m.args);
     }
     type V = { name: string; id: string; items: { note?: unknown }[]; shape: { kind: string }; extra: unknown; flag: unknown };
     const vs = mutants.map((m) => m.args[0] as V);
@@ -115,6 +109,62 @@ describe("mutate", () => {
     expect(mutants.some((m) => m.args[1] === 42)).toBe(true);
     // a declared template holds for every input, so its string is left alone
     expect(new Set(vs.map((v) => v.id))).toEqual(new Set(["ord_1"]));
+  });
+
+  it("stays inside Dates, Maps, Sets, tuples, rest parameters and mixed unions", () => {
+    const s = extractSchema({ file: fixture(KINDS), exportName: "g" }, { maxArrayLength: 3 });
+    const input = { args: defaultArgs(s), mocks: {} };
+    expect(misfitArgs(s, input.args)).toBeUndefined();
+    const ctx = context(s);
+    let cur: RunInput = input;
+    const mutants: RunInput[] = [];
+    for (let i = 0; i < 6000; i++) {
+      cur = mutate(cur, ctx) ?? cur;
+      mutants.push(cur);
+      expect(misfitArgs(s, cur.args), JSON.stringify(cur.args)).toBeUndefined();
+      expectIntegers(cur.args);
+      // no entry is lost to a repeated key
+      const v = cur.args[0] as { tags: { $set: string[] }; prices: { $map: [string, number][] } };
+      expect(new Set(v.tags.$set).size).toBe(v.tags.$set.length);
+      expect(new Set(v.prices.$map.map((e) => e[0])).size).toBe(v.prices.$map.length);
+    }
+    type V = {
+      when: { $date: number | null };
+      tags: { $set: string[] };
+      prices: { $map: [string, number][] };
+      pair: [number, string];
+      many: string[];
+      either: unknown;
+      maybe: unknown;
+      shape: { kind: string; size: unknown };
+    };
+    const vs = mutants.map((m) => m.args[0] as V);
+    expect(vs.some((v) => v.when.$date === null)).toBe(true);
+    expect(vs.some((v) => v.when.$date === 0)).toBe(true);
+    expect(vs.some((v) => v.tags.$set.includes("abc"))).toBe(true);
+    expect(vs.some((v) => v.prices.$map.some(([k, n]) => k === "abc" && n === 42))).toBe(true);
+    expect(vs.some((v) => v.pair[0] === 42 && v.pair[1].includes("abc"))).toBe(true);
+    expect(Math.max(...vs.map((v) => v.many.length))).toBe(3);
+    expect(Math.min(...vs.map((v) => v.many.length))).toBe(1);
+    expect(new Set(vs.map((v) => (Array.isArray(v.either) ? "array" : typeof v.either)))).toEqual(new Set(["string", "array", "object"]));
+    expect(vs.some((v) => v.maybe === null)).toBe(true);
+    expect(vs.some((v) => typeof v.maybe === "number")).toBe(true);
+    expect(new Set(vs.map((v) => `${v.shape.kind} ${typeof v.shape.size}`))).toEqual(new Set(["circle number", "box string"]));
+    expect(mutants.some((m) => m.args.length > 1 && (m.args[1] as number[]).includes(42))).toBe(true);
+  });
+
+  it("leaves a frozen Map key, Date and size alone", () => {
+    const s = extractSchema({ file: fixture(KINDS), exportName: "g" }, { maxArrayLength: 3 });
+    const args = defaultArgs(s);
+    Object.assign(args[0] as object, { prices: { $map: [["keep", 1]] }, when: { $date: 5 } });
+    const ctx = context(s, ["arg0.prices$key[0]", "arg0.when$time", "arg0.when$valid"]);
+    let cur: RunInput = { args, mocks: {} };
+    for (let i = 0; i < 2000; i++) {
+      cur = mutate(cur, ctx)!;
+      const v = cur.args[0] as { prices: { $map: [string, number][] }; when: { $date: number } };
+      expect(v.prices.$map.map((e) => e[0])).toEqual(["keep"]);
+      expect(v.when).toEqual({ $date: 5 });
+    }
   });
 
   it("leaves frozen variables and the structure holding them alone", () => {
@@ -238,6 +288,24 @@ export function run(line: string): number {
     } finally {
       await a.s.close();
       await b.s.close();
+    }
+  });
+
+  it("runs mutated Maps and rest arguments, and takes test inputs as seeds", async () => {
+    const file = fixture(`
+export function run(m: Map<string, number>, ...rest: string[]): number {
+  if (String([...m.keys(), ...rest]).split(":").length > 1) throw new Error("planted");
+  return 0;
+}
+`);
+    const s = await open(file, "run", { replayOnV8: true });
+    try {
+      await s.addSeeds([{ input: { args: [{ $map: [["a", 1]] }, "b"], mocks: {} }, kind: "test", source: "a test", call: true }]);
+      await s.explore({ maxRuns: 200, timeMs: 40_000, stopWhen: "plateau", plateauRuns: 200 });
+      expect(s.findings().map((f) => [f.message, f.v8?.verdict])).toEqual([["planted", "confirmed"]]);
+      expect(s.mutationStats.kept).toBeGreaterThan(0);
+    } finally {
+      await s.close();
     }
   });
 
