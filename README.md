@@ -325,10 +325,11 @@ Values that lost their shadow (unmodeled calls, symbolic keys, ...) are
 recorded as pins, and so is each read of a character inside a string
 (`charCodeAt`, `at`, `s[i]`): past the end the result is `NaN` or `undefined`,
 which has no shadow, so the read must stay inside. A resume is only planned
-when the input also satisfies the state's pins and keeps its structure (array lengths, optional values, union
-variants). That is checked in the same solver call as the plain query, one
-layer deeper; otherwise the input runs from the start. Checkpoints are
-refused inside native callbacks (e.g. `Array.prototype.map`).
+when the input also satisfies the state's pins and keeps its structure (array
+lengths, optional values, union variants). That is checked in the same solver
+call as the plain query, one layer deeper; otherwise the input runs from the
+start. Checkpoints are refused inside native callbacks (e.g.
+`Array.prototype.map`).
 
 Native code can lose a shadow on values it was never handed directly, so
 those are pinned too: what a native reads from inside arrays, objects, Maps,
