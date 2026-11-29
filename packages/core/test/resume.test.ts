@@ -53,6 +53,40 @@ describe("host checkpoints", () => {
   });
 });
 
+// see examples/resume-natives.ts: a finding or a mismatch is a stale value
+describe("resume past native code", () => {
+  const strings = ["arrayJoin", "objectPlus", "looseEquals", "objectKey", "defaultSort", "predicate", "replacer", "popped",
+    "called", "mapValues", "boxed", "compiled", "threw", "errorText", "yieldedKeys", "iteratorJoined"];
+  const numbers = ["comparator", "reduced", "applied", "arrayLike"];
+
+  for (const name of [...strings, ...numbers]) {
+    it(`never keeps a stale value: ${name}`, async () => {
+      const { rep, findings, mismatches } = await explore("resume-natives.ts", name, {
+        resume: true,
+        verifyResumes: 1,
+        checkpointInterval: 1,
+        mutate: false,
+      });
+      expect(findings).toEqual([]);
+      expect(mismatches).toEqual([]);
+      expect(rep.resume!.errors).toBe(0);
+      // pins refuse unsound resumes, not all of them
+      expect(rep.resume!.resumed).toBeGreaterThan(0);
+    });
+  }
+
+  it("pins nothing for natives that only move values", async () => {
+    const s = await Session.create({ file: ex("resume-natives.ts"), exportName: "moved", ledgerDir: tmp() });
+    try {
+      const run = await s.runInput(["ab", 3, 0]);
+      expect(run.status).toBe("return");
+      expect(run.sym!.pins ?? []).toEqual([]);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
 describe("resume", () => {
   it("recomputes values held in objects, arrays, closures and promises", async () => {
     const { rep, findings, mismatches } = await explore("resume.ts", "stateful", {

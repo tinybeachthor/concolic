@@ -1406,6 +1406,11 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
 static JSValue js_object_defineProperty(JSContext *ctx, JSValueConst this_val,
                                         int argc, JSValueConst *argv, int magic);
 static uint64_t xorshift64star(uint64_t *pstate);
+/* CONCOLIC: records that v's symbolic value was used concretely (see sym_pin) */
+static void sym_pin_value(JSContext *ctx, JSValueConst v);
+/* CONCOLIC: pins v if it goes into a native that may derive something from it */
+static void sym_pin_returned(JSContext *ctx, JSStackFrame *caller,
+                             JSValueConst v);
 
 typedef enum JSStrictEqModeEnum {
     JS_EQ_STRICT,
@@ -14649,6 +14654,7 @@ static JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val,
             val1 = JS_ToPrimitive(ctx, val, HINT_STRING);
             if (JS_IsException(val1))
                 return val1;
+            sym_pin_value(ctx, val1); /* CONCOLIC: read concretely */
             ret = JS_ToStringInternal(ctx, val1, flags);
             JS_FreeValue(ctx, val1);
             return ret;
@@ -15639,6 +15645,10 @@ static no_inline __exception int js_add_slow(JSContext *ctx, JSValue *sp)
             JS_FreeValue(ctx, op1);
             goto exception;
         }
+        /* CONCOLIC: the result drops what the conversions returned (operands
+           that were primitives have no shadow here) */
+        sym_pin_value(ctx, op1);
+        sym_pin_value(ctx, op2);
         tag1 = JS_VALUE_GET_NORM_TAG(op1);
         tag2 = JS_VALUE_GET_NORM_TAG(op2);
     }
@@ -16205,11 +16215,13 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
             JS_FreeValue(ctx, op2);
             goto exception;
         }
+        sym_pin_value(ctx, op1); /* CONCOLIC: compared concretely */
         op2 = JS_ToPrimitiveFree(ctx, op2, HINT_NONE);
         if (JS_IsException(op2)) {
             JS_FreeValue(ctx, op1);
             goto exception;
         }
+        sym_pin_value(ctx, op2); /* CONCOLIC: compared concretely */
         goto redo;
     } else {
         /* IsHTMLDDA object is equivalent to undefined for '==' and '!=' */
@@ -17046,8 +17058,11 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
                 argv = args;
             }
             func = p->u.cfunc.c_function;
-            return func.iterator_next(ctx, enum_obj, argc, argv,
-                                      pdone, p->u.cfunc.magic);
+            JSValue next = func.iterator_next(ctx, enum_obj, argc, argv,
+                                              pdone, p->u.cfunc.magic);
+            if (unlikely(sym_active)) /* CONCOLIC: a native may be reading */
+                sym_pin_returned(ctx, ctx->rt->current_stack_frame, next);
+            return next;
         }
     }
     obj = JS_Call(ctx, method, enum_obj, argc, argv);
@@ -18214,8 +18229,13 @@ static JSValue *sym_date_slot(JSValueConst v)
 static void sym_checkpoint(JSContext *ctx, JSFunctionBytecode *b,
                            JSStackFrame *sf, JSValue *sp);
 
-/* records that v's symbolic value was used concretely (see sym_pin) */
-static void sym_pin_value(JSContext *ctx, JSValueConst v);
+/* the same for every value native code can read out of v */
+static void sym_pin_reachable(JSContext *ctx, JSValueConst v);
+/* natives that leave what they are given symbolic: nothing to pin */
+static bool sym_native_moves(JSContext *ctx, JSObject *p,
+                             JSValueConst this_obj, int argc,
+                             JSValueConst *argv);
+static bool sym_constructor_moves(JSObject *p, int argc, JSValueConst *argv);
 
 /* charCodeAt(), at() and s[i] have a shadow only for a read inside the
    string: past either end the result is NaN or undefined, which gets none (the
@@ -18386,6 +18406,7 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
             has_sym = true;
         }
     }
+    JSStackFrame *caller = ctx->rt->current_stack_frame;
     sym_keep_ret = false;
     if (has_sym && p->class_id == JS_CLASS_C_FUNCTION && argc >= 1 && argc <= 4 &&
         (void *)p->u.cfunc.c_function.generic == (void *)js_regexp_test &&
@@ -18404,14 +18425,21 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
         if (sym_keep_ret) {
             sym_keep_ret = false;
         } else {
+            bool failed = JS_IsException(ret);
+            /* the result's expression stands for every input it depends on */
+            bool followed = false;
+            uint32_t dropped = ret.sym;
             ret.sym = 0;
-            if (has_sym && !JS_IsException(ret)) {
+            if (has_sym) {
                 bool modeled = false;
-                uint32_t node;
+                uint32_t node = 0;
                 sym_model_nopin = false;
-                node = sym_model_native(ctx, p, this_obj, argc, argv, ret, &modeled);
-                if (!modeled || (!node && !sym_model_nopin)) {
-                    /* the result depends on symbolic inputs we did not model */
+                if (!failed)
+                    node = sym_model_native(ctx, p, this_obj, argc, argv, ret, &modeled);
+                followed = modeled && (node || sym_model_nopin);
+                if (!followed) {
+                    /* the result depends on symbolic inputs we did not model,
+                       and so does whether there is one */
                     sym_pin_value(ctx, this_obj);
                     sym_pin_value(ctx, held);
                     for (int i = 0; i < argc; i++)
@@ -18419,7 +18447,7 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
                 }
                 if (modeled) {
                     ret.sym = node;
-                } else {
+                } else if (!failed) {
                     const char *name = NULL;
                     JSValue nv = JS_GetProperty(ctx, func_obj, JS_ATOM_name);
                     if (JS_IsString(nv))
@@ -18430,8 +18458,25 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
                     JS_FreeValue(ctx, nv);
                 }
             }
+            if (!followed) {
+                /* a stored value handed back (pop, find, reduce, call) */
+                if (dropped && !failed) {
+                    JSValue was = ret;
+                    was.sym = dropped;
+                    sym_pin_value(ctx, was);
+                }
+                /* values inside arrays and objects, which have no shadow of
+                   their own to show that the native read them */
+                if (p->class_id == JS_CLASS_C_FUNCTION &&
+                    !sym_native_moves(ctx, p, this_obj, argc, argv)) {
+                    sym_pin_reachable(ctx, this_obj);
+                    for (int i = 0; i < argc; i++)
+                        sym_pin_reachable(ctx, argv[i]);
+                }
+            }
         }
     }
+    sym_pin_returned(ctx, caller, ret);
     return ret;
 }
 
@@ -21856,6 +21901,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         for(pval = local_buf; pval < sp; pval++) {
             JS_FreeValue(ctx, *pval);
         }
+        if (unlikely(sym_active)) /* CONCOLIC */
+            sym_pin_returned(ctx, sf->prev_frame, ret_val);
     }
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
@@ -21977,8 +22024,15 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
         not_a_function:
             return JS_ThrowTypeErrorNotAFunction(ctx);
         }
-        return call_func(ctx, func_obj, new_target, argc,
-                         argv, flags);
+        JSValue made = call_func(ctx, func_obj, new_target, argc,
+                                 argv, flags);
+        /* CONCOLIC: what the new object was derived from */
+        if (unlikely(sym_active) && p->class_id == JS_CLASS_C_FUNCTION &&
+            !sym_constructor_moves(p, argc, argv)) {
+            for (int i = 0; i < argc; i++)
+                sym_pin_reachable(ctx, argv[i]);
+        }
+        return made;
     }
 
     b = p->u.func.function_bytecode;
@@ -66476,12 +66530,285 @@ static void sym_pin_value(JSContext *ctx, JSValueConst v)
     if (slot)
         v = *slot;
     copy = v;
-    if (!v.sym || !sym_is_prim(v))
+    if (!v.sym || !sym_is_prim(v) || !sym_pin_first(v.sym))
         return;
     copy.sym = 0;
     c = sym_operand(ctx, copy); /* constant with the concrete value */
     if (c)
         sym_pin(sym_node(S_SEQ, SK_BOOL, v.sym, c));
+}
+
+/* A native that reads values from inside arrays and objects gives results
+   that carry no shadow, so those values are pinned. The walk follows what a
+   native can read without calling back into the program: own data properties,
+   elements, Map and Set entries, boxed values and proxy targets. (What
+   callbacks and getters return is pinned as it comes back.) Past this many
+   values the run's later states are not resumed from at all. */
+#define SYM_REACH_MAX 100000
+
+typedef struct SymReach {
+    JSObject **todo; /* objects found and not yet looked into */
+    size_t n, cap;
+    JSObject **seen; /* open addressing, size a power of two */
+    size_t n_seen, cap_seen;
+    size_t values;
+    bool gave_up;
+} SymReach;
+
+/* a walk gave up: the false pin it left covers everything after it */
+static bool sym_reach_unsound;
+
+static size_t sym_reach_slot(JSObject **table, size_t cap, JSObject *p)
+{
+    size_t i = ((uintptr_t)p >> 4) * 0x9e3779b97f4a7c15u >> 20 & (cap - 1);
+    while (table[i] && table[i] != p)
+        i = (i + 1) & (cap - 1);
+    return i;
+}
+
+static void sym_reach_value(JSContext *ctx, SymReach *r, JSValueConst v)
+{
+    JSObject *p;
+    size_t i;
+    if (r->gave_up)
+        return;
+    if (++r->values > SYM_REACH_MAX)
+        goto give_up;
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT) {
+        sym_pin_value(ctx, v);
+        return;
+    }
+    p = JS_VALUE_GET_OBJ(v);
+    /* reading a function's properties is not what natives do with one */
+    if (js_class_has_bytecode(p->class_id) || p->class_id == JS_CLASS_C_FUNCTION)
+        return;
+    if (r->n_seen * 2 >= r->cap_seen) {
+        size_t nc = r->cap_seen ? r->cap_seen * 2 : 16;
+        JSObject **t = calloc(nc, sizeof(*t));
+        if (!t)
+            goto give_up;
+        for (size_t k = 0; k < r->cap_seen; k++)
+            if (r->seen[k])
+                t[sym_reach_slot(t, nc, r->seen[k])] = r->seen[k];
+        free(r->seen);
+        r->seen = t;
+        r->cap_seen = nc;
+    }
+    i = sym_reach_slot(r->seen, r->cap_seen, p);
+    if (r->seen[i])
+        return;
+    r->seen[i] = p;
+    r->n_seen++;
+    if (r->n == r->cap) {
+        size_t nc = r->cap ? r->cap * 2 : 16;
+        JSObject **t = realloc(r->todo, nc * sizeof(*t));
+        if (!t)
+            goto give_up;
+        r->todo = t;
+        r->cap = nc;
+    }
+    r->todo[r->n++] = p;
+    return;
+give_up:
+    r->gave_up = true;
+    sym_reach_unsound = true;
+    sym_pin(sym_bool(0));
+}
+
+static void sym_reach_object(JSContext *ctx, SymReach *r, JSObject *p)
+{
+    JSShape *sh = p->shape;
+    JSShapeProperty *prs = get_shape_prop(sh);
+    for (int i = 0; i < sh->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL)
+            continue;
+        if (!(prs->flags & JS_PROP_TMASK))
+            sym_reach_value(ctx, r, p->prop[i].u.value);
+        else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF && p->prop[i].u.var_ref)
+            sym_reach_value(ctx, r, *p->prop[i].u.var_ref->pvalue);
+    }
+    switch (p->class_id) {
+    case JS_CLASS_ARRAY:
+    case JS_CLASS_ARGUMENTS:
+        if (p->fast_array)
+            for (uint32_t i = 0; i < p->u.array.count; i++)
+                sym_reach_value(ctx, r, p->u.array.u.values[i]);
+        break;
+    case JS_CLASS_MAPPED_ARGUMENTS:
+        if (p->fast_array)
+            for (uint32_t i = 0; i < p->u.array.count; i++)
+                sym_reach_value(ctx, r, *p->u.array.u.var_refs[i]->pvalue);
+        break;
+    case JS_CLASS_NUMBER:
+    case JS_CLASS_STRING:
+    case JS_CLASS_BOOLEAN:
+    case JS_CLASS_DATE:
+        sym_reach_value(ctx, r, p->u.object_data);
+        break;
+    case JS_CLASS_MAP:
+    case JS_CLASS_SET: {
+        JSMapState *ms = p->u.map_state;
+        struct list_head *el;
+        if (!ms)
+            break;
+        list_for_each(el, &ms->records) {
+            JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+            if (!mr->empty) {
+                sym_reach_value(ctx, r, mr->key);
+                sym_reach_value(ctx, r, mr->value);
+            }
+        }
+        break;
+    }
+    case JS_CLASS_PROXY:
+        if (p->u.opaque)
+            sym_reach_value(ctx, r, ((JSProxyData *)p->u.opaque)->target);
+        break;
+    default:
+        break;
+    }
+}
+
+static void sym_pin_reachable(JSContext *ctx, JSValueConst v)
+{
+    SymReach r = { 0 };
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT) {
+        sym_pin_value(ctx, v);
+        return;
+    }
+    if (sym_reach_unsound)
+        return;
+    sym_reach_value(ctx, &r, v);
+    while (r.n && !r.gave_up)
+        sym_reach_object(ctx, &r, r.todo[--r.n]);
+    free(r.todo);
+    free(r.seen);
+}
+
+static bool sym_is_array_method(void *fn)
+{
+    static void *const methods[] = {
+        (void *)js_array_at, (void *)js_array_with, (void *)js_array_concat,
+        (void *)js_array_every, (void *)js_array_reduce, (void *)js_array_fill,
+        (void *)js_array_find, (void *)js_array_pop, (void *)js_array_push,
+        (void *)js_array_reverse, (void *)js_array_toReversed,
+        (void *)js_array_slice, (void *)js_array_toSpliced,
+        (void *)js_array_copyWithin, (void *)js_array_flatten,
+        (void *)js_create_array_iterator,
+    };
+    for (size_t i = 0; i < countof(methods); i++)
+        if (fn == methods[i])
+            return true;
+    return false;
+}
+
+static bool sym_is_plain_object(JSValueConst v)
+{
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT &&
+           JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_OBJECT;
+}
+
+/* Natives that store, copy or hand over values without reading them, or only
+   look at an object's structure, so what they are given keeps its shadow and
+   nothing needs pinning. What a callback tells them is pinned when it
+   returns. A native missing here only costs resumes; one wrongly listed makes
+   them unsound. */
+static bool sym_native_moves(JSContext *ctx, JSObject *p,
+                             JSValueConst this_obj, int argc,
+                             JSValueConst *argv)
+{
+    static void *const moves[] = {
+        (void *)js_array_isArray, (void *)js_array_of,
+        (void *)js_array_iterator_next,
+        (void *)js_object_create, (void *)js_object_getPrototypeOf,
+        (void *)js_object_setPrototypeOf, (void *)js_object_defineProperty,
+        (void *)js_object_defineProperties, (void *)js_object_keys,
+        (void *)js_object_getOwnPropertyNames,
+        (void *)js_object_getOwnPropertySymbols, (void *)js_object_groupBy,
+        (void *)js_object_getOwnPropertyDescriptor,
+        (void *)js_object_getOwnPropertyDescriptors, (void *)js_object_assign,
+        (void *)js_object_isExtensible, (void *)js_object_preventExtensions,
+        (void *)js_object_seal, (void *)js_object_isSealed,
+        (void *)js_object_hasOwn, (void *)js_object_hasOwnProperty,
+        (void *)js_object_isPrototypeOf, (void *)js_object_propertyIsEnumerable,
+        (void *)js_object_toString, (void *)js_object_valueOf,
+        (void *)js_function_call, (void *)js_function_bind,
+        (void *)js_reflect_get, (void *)js_reflect_set, (void *)js_reflect_has,
+        (void *)js_reflect_ownKeys, (void *)js_reflect_deleteProperty,
+        (void *)js_reflect_setPrototypeOf,
+        (void *)js_map_set, (void *)js_map_get, (void *)js_map_has,
+        (void *)js_map_delete, (void *)js_map_clear, (void *)js_map_forEach,
+        (void *)js_map_getOrInsert, (void *)js_create_map_iterator,
+        (void *)js_map_iterator_next, (void *)js_generator_next,
+        (void *)js_promise_then, (void *)js_promise_catch,
+        (void *)js_promise_finally, (void *)js_promise_resolve,
+        (void *)js_promise_all, (void *)js_promise_race, (void *)js_promise_try,
+        (void *)js_map_get_size, (void *)js_date_Symbol_toPrimitive,
+        (void *)js_function_hasInstance, (void *)js_object_get___proto__,
+        (void *)js_object_set___proto__, (void *)js_error_capture_stack_trace,
+        (void *)js_iterator_proto_iterator,
+    };
+    void *fn = (void *)p->u.cfunc.c_function.generic;
+    /* the length of an array-like ({ length: n }) is a property these read */
+    if (sym_is_array_method(fn))
+        return !sym_is_plain_object(this_obj);
+    if (fn == (void *)js_array_from)
+        return argc < 1 || !sym_is_plain_object(argv[0]);
+    if (fn == (void *)js_function_apply)
+        return argc < 2 || !sym_is_plain_object(argv[1]);
+    if (fn == (void *)js_reflect_apply)
+        return argc < 3 || !sym_is_plain_object(argv[2]);
+    if (fn == (void *)js_reflect_construct)
+        return argc < 2 || !sym_is_plain_object(argv[1]);
+    /* a comparator is asked about the values, and its answers are pinned */
+    if (fn == (void *)js_array_sort || fn == (void *)js_array_toSorted)
+        return argc >= 1 && JS_IsFunction(ctx, argv[0]);
+    for (size_t i = 0; i < countof(moves); i++)
+        if (fn == moves[i])
+            return true;
+    return false;
+}
+
+static bool sym_constructor_moves(JSObject *p, int argc, JSValueConst *argv)
+{
+    void *fn = (void *)p->u.cfunc.c_function.generic;
+    if (fn == (void *)js_date_constructor) /* follows or pins its own */
+        return true;
+    if (fn == (void *)js_map_constructor || fn == (void *)js_promise_constructor ||
+        fn == (void *)js_proxy_constructor || fn == (void *)js_weakref_constructor)
+        return true;
+    /* new Array(n) takes a length, new Array(a, b) the elements */
+    if (fn == (void *)js_array_constructor)
+        return argc != 1 || !sym_is_num_or_bool(argv[0]);
+    /* a message string is stored as it is, anything else is converted */
+    if (fn == (void *)js_error_constructor)
+        return argc < 1 || sym_tag_is_string(JS_VALUE_GET_TAG(argv[0]));
+    return false;
+}
+
+static void sym_pin_returned(JSContext *ctx, JSStackFrame *caller,
+                             JSValueConst v)
+{
+    JSObject *p;
+    void *fn;
+    if (!caller || JS_VALUE_GET_TAG(caller->cur_func) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_OBJ(caller->cur_func);
+    if (p->class_id != JS_CLASS_C_FUNCTION)
+        return;
+    fn = (void *)p->u.cfunc.c_function.generic;
+    /* these keep what they are given back as it is, or ignore it */
+    if (fn == (void *)js_array_from || fn == (void *)js_array_reduce ||
+        fn == (void *)js_array_flatten || fn == (void *)js_map_forEach ||
+        fn == (void *)js_map_getOrInsert || fn == (void *)js_map_constructor ||
+        fn == (void *)js_generator_next || fn == (void *)js_promise_all ||
+        fn == (void *)js_promise_race || fn == (void *)js_promise_try ||
+        fn == (void *)js_date_Symbol_toPrimitive)
+        return;
+    if (fn == (void *)js_array_every &&
+        (p->u.cfunc.magic == special_map || p->u.cfunc.magic == special_forEach))
+        return;
+    sym_pin_reachable(ctx, v);
 }
 
 static bool sym_frame_is_bytecode(JSStackFrame *f)
