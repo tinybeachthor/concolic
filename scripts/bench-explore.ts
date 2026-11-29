@@ -3,17 +3,19 @@
 //
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
-//                                 [--no-medium]
+//                                 [--no-medium] [--loop-free] [--tests]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
 // rebuilt from the runs' timestamps. V8 replay is off: this measures
-// exploration only.
+// exploration only. --tests first seeds each target with the calls the
+// repository's passing tests make to it (examples/targets.test.ts); the time
+// to run those tests is not counted.
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Session, type SolverStats } from "../packages/core/src/index.ts";
+import { captureTests, Session, type CaptureReport, type SolverStats } from "../packages/core/src/index.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -62,7 +64,7 @@ function arg(name: string): string | undefined {
   return i >= 0 ? process.argv[i + 1] : undefined;
 }
 
-async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau"): Promise<TargetResult> {
+async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau", capture?: CaptureReport): Promise<TargetResult> {
   const s = await Session.create({
     file: path.join(root, t.file),
     exportName: t.exportName,
@@ -71,8 +73,10 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     refine: !process.argv.includes("--no-refine"),
     refineHints: !process.argv.includes("--no-hints"),
     ...(process.argv.includes("--no-medium") ? { mediumTimeoutMs: 0 } : {}),
+    loopFree: process.argv.includes("--loop-free"),
   });
   try {
+    if (capture) await s.seedFromTests({ capture });
     const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until });
     // coverage over time, rebuilt from the runs in order
     const covered = new Set<string>();
@@ -148,6 +152,11 @@ function retries(r: TargetResult): string {
   ].join("  ");
 }
 
+/** queries without loops, if any were made (absent in older results) */
+function loops(s: SolverStats["loopFree"] | undefined): string {
+  return s?.tried ? `loop-free: ${s.tried} (sat ${s.sat}, reached ${s.reached}, proofs ${s.proofs})` : "";
+}
+
 /** totals over targets, and the "?" ops that would pay most to model */
 function totals(results: TargetResult[]): string {
   const sum = (f: (r: TargetResult) => number) => results.reduce((n, r) => n + f(r), 0);
@@ -171,6 +180,14 @@ function totals(results: TargetResult[]): string {
       `"?" atoms by op: ${[...ops].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(", ")}`,
     );
   }
+  const free = results.reduce<SolverStats["loopFree"] | undefined>((sum, r) => {
+    const x = r.solver.loopFree;
+    if (!x) return sum;
+    if (!sum) return { ...x };
+    for (const f of ["tried", "sat", "reached", "proofs"] as const) sum[f] += x[f];
+    return sum;
+  }, undefined);
+  if (loops(free)) lines.push(loops(free));
   return lines.join("\n");
 }
 
@@ -202,13 +219,18 @@ const only = arg("--only");
 const out = arg("--out");
 const base = arg("--compare");
 const results: TargetResult[] = [];
-for (const t of TARGETS) {
-  if (only && !only.split(",").some((o) => `${t.file}#${t.exportName}`.includes(o))) continue;
-  const r = await benchTarget(t, timeMs, until);
+const chosen = TARGETS.filter((t) => !only || only.split(",").some((o) => `${t.file}#${t.exportName}`.includes(o)));
+const capture = process.argv.includes("--tests")
+  ? await captureTests({ root, targets: chosen.map((t) => ({ ...t, file: path.join(root, t.file) })), runner: "vitest" })
+  : undefined;
+if (capture) console.log(`tests: ${capture.targets.reduce((n, t) => n + t.calls.length, 0)} calls captured in ${fmtMs(Math.round(capture.ms))}`);
+for (const t of chosen) {
+  const r = await benchTarget(t, timeMs, until, capture);
   results.push(r);
   console.log(summary(r));
   if (refinement(r)) console.log(refinement(r));
   if (retries(r)) console.log(retries(r));
+  if (loops(r.solver.loopFree)) console.log(" ".repeat(4) + loops(r.solver.loopFree));
 }
 console.log(totals(results));
 if (out) writeFileSync(out, JSON.stringify(results, null, 1));

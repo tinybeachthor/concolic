@@ -18,7 +18,9 @@ shimmed, with file reads and `process.env` as symbolic inputs, and every
 finding is replayed on real Node (V8) to tell bugs from engine artifacts. Types with methods
 (`Map`, `Date`, class instances) and other unions stay concrete. Branded
 primitives and template literal types are symbolic too, and what they declare
-holds for every input (see "Declared refinements").
+holds for every input (see "Declared refinements"). Exploration can start from
+the inputs of passing tests and from validation schemas (zod and similar); see
+"Starting from tests and validation schemas".
 
 ## Layout
 
@@ -29,7 +31,7 @@ holds for every input (see "Declared refinements").
 | `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
-| `packages/core` | ccrun client, SMT translation, solver drivers, input paths/models, assumptions, `Session` |
+| `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
 | `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, for CI |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles |
@@ -77,8 +79,9 @@ check (`solverTimeoutMs`).
 
 ## Solvers
 
-Z3 is required; the others are used when their binary is on the PATH. Each is a
-process reading SMT-LIB on stdin (`packages/core/src/solver.ts`).
+Z3 is required; the others are used when their binary is on the PATH, and
+Kissat only when also named in `CONCOLIC_SOLVERS`. All but Kissat are a process
+reading SMT-LIB on stdin (`packages/core/src/solver.ts`).
 
 | Solver | Binary | Bit-vector queries (the encoded tiers) | Other queries |
 | --- | --- | --- | --- |
@@ -86,6 +89,7 @@ process reading SMT-LIB on stdin (`packages/core/src/solver.ts`).
 | cvc5 | `cvc5` | no | all but Z3-only syntax (`seq.map` for case mapping, `seq.last_indexof`, `bv2int`) |
 | [Yices2](https://yices.csl.sri.com) | `yices-smt2` | yes, first | booleans, linear integer and real arithmetic, bit-vectors; no strings, and non-linear arithmetic only in builds with MCSAT |
 | [STP](https://stp.github.io) | `stp` | yes | booleans and bit-vectors only |
+| [Kissat](https://github.com/arminbiere/kissat) (opt-in) | `kissat` | yes | booleans and bit-vectors only |
 
 A query goes to the first solver that covers it; if that has not answered after
 50 ms, the others that cover it start too, and the first decisive answer wins.
@@ -96,11 +100,19 @@ times out on, while Yices is several times faster than Z3 on the logged
 bit-vector corpus. A solver that finds it cannot do a query after all (Yices on
 non-linear arithmetic) hands it on at once.
 
-STP reports no unsat cores; its unsat queries count as their own core.
+Kissat is a SAT solver, so `packages/core/src/bitblast.ts` turns the QF_BV text
+into clauses and `kissat.ts` runs one process per check, with a conflict limit
+as its budget. To add it, name it, as in
+`CONCOLIC_SOLVERS=yices,z3,cvc5,stp,kissat`. Bit-blasting runs on the main
+thread.
+
+STP and Kissat report no unsat cores; their unsat queries count as their own
+core.
 
 The budget of Z3 and cvc5 is a resource limit (Z3 `rlimit`, cvc5 `rlimit-per`),
 so their results do not depend on machine load; a wall-clock watchdog (10× the
-budget plus 2 s) restarts a solver that stops counting. Yices and STP have no
+budget plus 2 s) restarts a solver that stops counting, and Kissat likewise,
+past its conflict limit. Yices and STP have no
 per-query limit, so wall-clock time is their budget (3× plus 200 ms). Which
 solver wins a race, and so which model a query gets, can vary between runs.
 
@@ -128,6 +140,91 @@ Predicates are the expressions assumptions take (comparisons, `&&`, `||`,
 value is found for, is left out and listed by `unmodeled()` as
 `unmodeled-refinement`. `typeRefinements: false` (MCP `open_target`:
 `type_refinements`) ignores them all. `examples/refined.ts` shows each kind.
+
+## Starting from tests and validation schemas
+
+Without help, a session starts from type defaults and must solve its way
+through every check in front of the code that matters. Two sources give it
+better starting inputs ("seeds"). A seed is an ordinary run: its path is in
+the execution tree, so exploration never solves for it again and spends its
+budget on the branch sides nothing has covered. The other sides of seed paths
+that added no coverage are solved for once nothing else is left.
+
+### Passing tests
+
+```ts
+const s = await Session.create({ file: "src/price.ts", exportName: "price" });
+const seeded = await s.seedFromTests();      // runs the project's tests
+await s.explore();
+await s.suggestions();                       // conditions tests suggest
+```
+
+`seedFromTests` (MCP: `seed_from_tests`; CI: `"tests": true`) runs the
+project's Vitest and `node:test` tests that import the target, with the
+target's module wrapped so that each call records its arguments and outcome.
+**It executes the project's test code.** Only calls of passing tests are kept
+(calls outside any test: only of files that pass entirely). It then:
+
+- gives opaque parameter parts (`any`, `unknown`, `object`, index signatures)
+  the shape of the arguments' types at the call sites and of the captured
+  values. Declared types are never narrowed. Arrays longer than 6 raise the
+  bound to up to 16.
+- runs the calls as seeds and, for the queries around them, widens the size
+  bounds to the seed's values (a path through a 40-character string cannot be
+  solved within 12 characters). Seeds' values are also tried as answers to later
+  queries.
+- marks a throw **expected** when a passing test file made the call that threw
+  (not code in between that may catch it) and the same error is thrown here.
+  This is derived again in each session and never written to the ledger as a
+  decision; your own triage wins. A finding is one error type at one source
+  location, so another bug reaching the same `throw` counts as expected too.
+- reports seeds that behave differently here, usually because the test mocks a
+  dependency (the report names the mocked modules; use `mock()`).
+
+`suggestions()` lists input conditions with the evidence for each: the branch
+before an asserted throw (negated, and dropped if a passing call breaks it),
+ranges common to the passing calls, fast-check generators and `fc.pre`, and
+the requirements of a schema a parameter's type is inferred from. **None of
+them applies until you pass it to `assume()`**: tests only show some valid
+inputs, and untested bugs live outside them.
+
+Options: `root`, `runner`, `timeoutMs`, `nodeArgs` (for `node:test`, e.g.
+`["--import", "tsx"]`), and `from` to seed a wrapper from the calls to another
+function, matched by argument position.
+
+### Validation schemas
+
+A schema states the shape and the conditions outright, so no tests are needed.
+Sessions find schemas that validate a parameter or one of its properties
+(`Schema.parse(raw)`, `safeParse`, `v.parse(Schema, raw)`, an ArkType call,
+TypeBox `Value.Check`, `ajv.compile(Schema)(raw)`) and parameter types
+inferred from one (`z.infer<typeof Schema>`, `v.InferOutput`, `Static`).
+Schemas are read through JSON Schema on Node (which imports their modules):
+Standard JSON Schema (zod 4 and others) and ArkType directly, zod 3, Valibot,
+TypeBox and Ajv through one adapter each (zod 3 and Valibot need
+`zod-to-json-schema` or `@valibot/to-json-schema` installed). For each:
+
+- `any` / `unknown` parameters take its shape (bounds and enums do not limit
+  the inputs: rejection stays reachable);
+- up to 8 inputs built to be accepted (every optional part present and absent,
+  each union alternative and enum value; patterns solved) run first, which is
+  what gets exploration past `parse` (one a custom `.refine` rejects takes the
+  rejection path, and exploration works on from there);
+- a validation error thrown by the target's own parse of a parameter is
+  expected, if the schema rejects that input on Node too.
+
+`validators: false` turns this off. zod runs without its generated-code fast
+path in the engine, whose branches would have no source position.
+
+### Limits
+
+Only arguments are captured, not what tests feed through `fs`, `process.env`
+or mocks. Calls from inside the target's own module are not seen, CommonJS
+targets are not captured, arguments that are not plain data (class instances,
+`Date`, functions) are skipped with the reason, and Jest and Mocha are not
+supported. `it.concurrent` tests run one at a time during capture. Schemas
+applied to `process.env`, file contents or mock return values are not used,
+and wrong-typed values for a schema's fields are not generated.
 
 ## Node built-ins
 
@@ -228,7 +325,8 @@ node packages/mcp/src/main.ts
 The repo's `.mcp.json` registers it as `concolic` for Claude Code. Tools:
 `open_target`, `explore`, `status`, `findings`, `triage`, `replay`,
 `frontier`, `explore_branch`, `run_input`, `assume`, `retract`, `mock`,
-`unmock`, `focus`, `coverage`, `explain`, `export_test`, `unmodeled`. File paths are relative to
+`unmock`, `focus`, `coverage`, `explain`, `export_test`, `seed_from_tests`,
+`suggestions`, `unmodeled`. File paths are relative to
 the server's working directory. Exported tests run with:
 
 ```bash
@@ -303,11 +401,13 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
 - **Core lifting**: a bit-vector unsat core includes the size bounds of its
   variables (the encoding relies on them). Without them it is small, and the
   string theory often proves it unsat for every size at once, which settles
-  the item without the bigger tiers. Z3 gets 50 ms (it proves one at once or
-  not at all), cvc5 100 ms. On 474 logged lifts this took 19% less time than
-  100 ms for both and proved 161 instead of 162; 250 ms for cvc5 proved 205
-  but took 56% longer. A core that did not lift is remembered in the cache,
-  since the same cores come back.
+  the item without the bigger tiers. Z3 gets 25 ms (it proves most of what
+  it can almost at once), cvc5 100 ms. On 442 logged lifts this took 24% less
+  time than 50 ms for Z3 and proved 196 instead of 197; without cvc5 it took
+  about half the time and proved 149 instead of 153. In an earlier comparison
+  on 474 lifts, 250 ms for cvc5 proved 205 instead of 161 but took 56%
+  longer. A core that did not lift is remembered in the cache, since the same
+  cores come back.
 - **Budgets by likelihood of sat**: items are first solved with a short
   budget (150 ms, `quickTimeoutMs`) and only the tiny and small tiers. One
   whose query gives up, or is unsat only within those bounds, is `deferred`
@@ -322,10 +422,32 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   stops at the plateau may leave a few such items.
   `explore({ hardPass: false })` skips both retries, `mediumTimeoutMs: 0`
   the middle one.
-- **Optimistic solving** (as in QSYM and Kirenenko): when the full query
-  fails, a model of the flipped branch alone is run once per branch side. It
-  may leave the item's path but often reaches the side from elsewhere; if
-  even the branch alone is unsat, the item is infeasible.
+- **Optimistic solving** (as in QSYM and Kirenenko): when the full query is
+  unsat or gives up, a model of the flipped branch alone is run once per
+  branch side. It may leave the item's path (an unsat path cannot be
+  followed) but often reaches the side from elsewhere; if even the branch
+  alone is unsat, the item is infeasible.
+
+- **Leaving loops out** (`packages/core/src/loops.ts`; off by default,
+  `loopFree: true` turns it on): a trace is one path, so a failed query may
+  only mean the loops on it went round the wrong number of times. Before the
+  branch-alone attempt, a side that is still uncovered is asked for without
+  the conditions of the loops on the path (calls made from a loop body count
+  as the loop). Unsat proves the item infeasible, since the query is only
+  weaker; a model is run as a plain input. At most twice per branch side.
+  This does not make exact queries cheaper (dropping loop conditions and
+  then falling back to the full query was slower on the logged corpus), and
+  it cannot add iterations to a value the loop accumulates, such as a
+  running total. Invariants for the integers a loop computes (bounds the
+  path entails, a counter's stride) in place of their terms were tried too
+  and removed: of 29 such queries per benchmark run none gave an input that
+  reached its side. It is off because it does not pay on the benchmarks
+  (stopping at the coverage plateau, one run each way): no added coverage or
+  findings, and the config loader lost 6 branch sides (35 to 29, in each of
+  three runs). Its runs change the search path and the plateau comes before
+  those sides; with a fixed 30 s budget both reach 35. Of 92 attempts, 7
+  took the wanted side and none proved an open item infeasible.
+  `parseDuration` reached its plateau about twice as soon.
 
 - **Gradual refinements** (`packages/core/src/refine.ts`, after the
   refinement types of [Flux](https://flux-rs.github.io/flux/)): each input
@@ -390,10 +512,11 @@ nothing measurable.
 `concretize`, `bv`, `optimistic`, `refine`, `refineHints`,
 `quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
-on the examples and jshttp/cookie, and `--compare` prints the difference to
-an earlier run. `scripts/bench-queries.ts` replays logged queries
+on the examples and jshttp/cookie (`--loop-free` turns that attempt on,
+`--tests` seeds from `examples/targets.test.ts`), and `--compare` prints the
+difference to an earlier run. `scripts/bench-queries.ts` replays logged queries
 (`CONCOLIC_SMT_LOG`) through the string theory and the bit-vector encoding
-(`--bv-solver` picks who solves the latter) and reports time per outcome and
+(`--bv-solver` picks who solves the latter, Kissat included) and reports time per outcome and
 any disagreement (a bit-vector model that fails the original query, or
 bit-vector unsat where the string theory finds a model);
 `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
@@ -404,8 +527,9 @@ bit-vector unsat where the string theory finds a model);
 labeled by target (`file#export`): runs and run durations, solver queries by
 solver/outcome/tier and their durations, cache hits, watchdog restarts,
 portfolio wins, findings, V8 replay verdicts, resume results, unmodeled
-operations, query sizes before slicing, after it and after refinement, the
-refinement loop (`concolic_refine_*`: queries by resolving stage, queries
+operations, loop-free attempts, seeds (run, skipped, mismatched, answering
+queries) and test capture time, query sizes before slicing, after it and
+after refinement, the refinement loop (`concolic_refine_*`: queries by resolving stage, queries
 decided without a solver, time in the pass, atoms by class, "?" atoms and
 undecided checks by op, lazy rounds), explore durations, and
 gauges for covered branch sides, frontier items, live states and
@@ -430,6 +554,11 @@ node packages/cli/src/main.ts ci --base origin/main --junit concolic.xml
   "workers": "auto"
 }
 ```
+
+With `"tests": true` (or `{ "runner": "vitest", "timeoutSeconds": 60,
+"nodeArgs": [] }`) the job runs the project's tests once and seeds every target
+from them first; their inputs are not stored in the corpus, and throws they
+assert do not fail the job. A test run that fails is logged and the job goes on.
 
 For each target the job replays its corpus (`.concolic/corpus/`: inputs that
 added coverage or findings, kept between runs), then explores within a share
