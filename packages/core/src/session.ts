@@ -34,18 +34,27 @@ import {
   sourceLine,
   staticBranches,
   refineSchema,
+  stripRefinements,
   type SchemaNode,
+  staticLoops,
   type TestCondition,
   type TestFacts,
   type StaticBranch,
+  type StaticLoop,
   type TargetSchema,
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
+import { declaredFor, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
 import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
+import { findLoops, loopEntries, loopsAt, type LoopAt } from "./loops.ts";
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
 import { openQueryCache, queryKey, type QueryCache } from "./qcache.ts";
 import {
+  createRef,
   emptyRefineStats,
+  meet,
+  satisfies,
+  type Hint,
   opName,
   refineSolve,
   refineStatsDelta,
@@ -78,7 +87,7 @@ import {
 } from "./seeds.ts";
 import { rangeSuggestions, schemaSuggestions, type Suggestion } from "./suggest.ts";
 import { BvUnsupported, checkBv } from "./bvenc.ts";
-import { createSolver, Solver, type ModelValue, type SmtSolver, type SolveResult } from "./solver.ts";
+import { createBvSolver, createSolver, type ModelValue, type SmtSolver, type SolverKind, type SolveResult } from "./solver.ts";
 import { numLit, SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace, type SymVar } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
 
@@ -97,15 +106,29 @@ export interface SessionOptions {
   numberBound?: number;
   /** upper bound for symbolic array lengths */
   maxArrayLength?: number;
+  /**
+   * treat refinements declared in the target's types (branded types, template
+   * literal types) as preconditions on inputs. Default true.
+   */
+  typeRefinements?: boolean;
   runTimeoutMs?: number;
   /** per solver check, in ms (default 1000) */
   solverTimeoutMs?: number;
   /**
    * First-pass budget per check, in ms (default 150). Items whose query
-   * gives up within it are deferred and retried with solverTimeoutMs once no
+   * gives up within it are deferred and retried with larger budgets once no
    * open item is left. 0 solves every item with the full budget at once.
    */
   quickTimeoutMs?: number;
+  /**
+   * Budget of a deferred item's first retry, in ms (default 300):
+   * bit-vector sat answers come well within it, so the full budget, which
+   * mostly buys unknowns and unsat proofs, goes to what is left after every
+   * other item.
+   * 0, or a value not between quickTimeoutMs and solverTimeoutMs, retries
+   * with the full budget at once.
+   */
+  mediumTimeoutMs?: number;
   /** branches deeper than this in a trace are not flipped */
   maxDepth?: number;
   poolSize?: number;
@@ -140,10 +163,16 @@ export interface SessionOptions {
   /** name assertions and learn from unsat cores (default true) */
   unsatCores?: boolean;
   /**
-   * when a query fails, run a model of the flipped branch alone, once per
-   * branch side (default true)
+   * when a query is unsat or gives up, run a model of the flipped branch
+   * alone, once per branch side (default true)
    */
   optimistic?: boolean;
+  /**
+   * When the full query fails, ask without the conditions of the loops on the
+   * path (loops.ts). Off by default: on the benchmarks it added no coverage
+   * or findings, and stopping at the plateau the config loader lost sides.
+   */
+  loopFree?: boolean;
   /**
    * Solve as bit-vectors (bounded strings as arrays of code units; see
    * bvenc.ts), with a tiny tier first (strings of at most 4 units, arrays of
@@ -152,6 +181,11 @@ export interface SessionOptions {
    * CONCOLIC_BV=0 turns it off.
    */
   bv?: boolean;
+  /**
+   * give the bit-vector encoding the variable ranges the refinement pass
+   * infers from the path. Default true.
+   */
+  refineHints?: boolean;
   /**
    * answer what refinement domains can before the solver, and give it only
    * the rest (see refine.ts; default true)
@@ -187,19 +221,36 @@ export interface SessionOptions {
 
 export type SolveOutcome = "sat" | "unsat" | "unknown" | "error";
 
+/** attempts to answer a query without the loops on its path */
+export interface LoopFreeStats {
+  tried: number;
+  /** models run */
+  sat: number;
+  /** runs of those models that took the wanted side */
+  reached: number;
+  /** items the full query had left open, proven infeasible */
+  proofs: number;
+}
+
 /** solver use (one entry per check on one tier) */
 export interface SolverStats {
   calls: number;
   ms: number;
   byOutcome: Record<SolveOutcome, { n: number; ms: number }>;
-  /** queries answered without a solver */
-  cacheHits: { exact: number; core: number };
+  /** queries answered without a solver (lift: a core already known not to lift) */
+  cacheHits: { exact: number; core: number; lift: number };
+  /** checks of bit-vector cores without size bounds (also counted in calls) */
+  lifts: { n: number; proven: number; ms: number };
   /** queries sent with variables pinned to their current values */
   concretized: number;
   /** items deferred by the first pass (gave up within its budget) */
   deferred: number;
+  /** deferred items deferred again by the medium budget */
+  deferredAgain: number;
   /** runs of a model of the flipped branch alone (the full query failed) */
   optimistic: number;
+  /** queries without the loops' conditions (the full query failed) */
+  loopFree: LoopFreeStats;
   /** path constraints per query before slicing, after it, and as sent after refinement (sums) */
   assertsFull: number;
   assertsSliced: number;
@@ -212,10 +263,13 @@ function emptySolverStats(): SolverStats {
     calls: 0,
     ms: 0,
     byOutcome: { sat: { n: 0, ms: 0 }, unsat: { n: 0, ms: 0 }, unknown: { n: 0, ms: 0 }, error: { n: 0, ms: 0 } },
-    cacheHits: { exact: 0, core: 0 },
+    cacheHits: { exact: 0, core: 0, lift: 0 },
+    lifts: { n: 0, proven: 0, ms: 0 },
     concretized: 0,
     deferred: 0,
+    deferredAgain: 0,
     optimistic: 0,
+    loopFree: { tried: 0, sat: 0, reached: 0, proofs: 0 },
     assertsFull: 0,
     assertsSliced: 0,
     assertsRefined: 0,
@@ -231,10 +285,17 @@ function statsDelta(a: SolverStats, b: SolverStats): SolverStats {
   for (const k of Object.keys(out.byOutcome) as SolveOutcome[]) {
     out.byOutcome[k] = { n: a.byOutcome[k].n - b.byOutcome[k].n, ms: a.byOutcome[k].ms - b.byOutcome[k].ms };
   }
-  out.cacheHits = { exact: a.cacheHits.exact - b.cacheHits.exact, core: a.cacheHits.core - b.cacheHits.core };
+  out.cacheHits = {
+    exact: a.cacheHits.exact - b.cacheHits.exact,
+    core: a.cacheHits.core - b.cacheHits.core,
+    lift: a.cacheHits.lift - b.cacheHits.lift,
+  };
+  out.lifts = { n: a.lifts.n - b.lifts.n, proven: a.lifts.proven - b.lifts.proven, ms: a.lifts.ms - b.lifts.ms };
   out.concretized = a.concretized - b.concretized;
   out.deferred = a.deferred - b.deferred;
+  out.deferredAgain = a.deferredAgain - b.deferredAgain;
   out.optimistic = a.optimistic - b.optimistic;
+  for (const k of Object.keys(out.loopFree) as (keyof LoopFreeStats)[]) out.loopFree[k] = a.loopFree[k] - b.loopFree[k];
   out.assertsFull = a.assertsFull - b.assertsFull;
   out.assertsSliced = a.assertsSliced - b.assertsSliced;
   out.assertsRefined = a.assertsRefined - b.assertsRefined;
@@ -296,8 +357,8 @@ export interface SourceLoc {
 
 /** Status of one side of a branch in the execution tree. */
 /**
- * "deferred": the first pass's short budget did not settle the query; it is
- * retried with the full budget once no open item is left.
+ * "deferred": a short budget did not settle the query; it is retried with a
+ * larger one (see FrontierItem.rung) once no open item is left.
  */
 export type SideStatus = "seen" | "open" | "deferred" | "infeasible" | "unknown" | "diverged" | "unsupported";
 
@@ -332,6 +393,11 @@ export interface FrontierItem {
   dir: boolean;
   depth: number;
   status: SideStatus;
+  /**
+   * while deferred: 2 if the medium budget gave up too, so only the full one
+   * is left; otherwise unset
+   */
+  rung?: 2;
   /** run whose path prefix this item extends */
   fromRun: number;
   /** tree node of the branch (decision `depth`) */
@@ -578,8 +644,21 @@ const AUTO_PROBE_EVERY = 5;
  * are reachable with tiny inputs, and those queries are the cheapest)
  */
 const TINY = { strLen: 4, arrayLen: 3 };
-/** budget for checking a bit-vector unsat core without size bounds */
-const LIFT_MS = 100;
+/** attempts without the loops per branch side */
+const LOOP_TRIES = 2;
+/**
+ * budgets for checking a bit-vector unsat core without size bounds: Z3
+ * proves one almost at once or not at all, cvc5 often needs longer
+ */
+const LIFT_MS = { z3: 25, cvc5: 100 };
+
+/** the middle budget, or 0 where it would not lie between the other two */
+function mediumBudget(o: SessionOptions): number {
+  const full = o.solverTimeoutMs ?? 1000;
+  const quick = Math.min(o.quickTimeoutMs ?? 150, full);
+  const medium = o.mediumTimeoutMs ?? 300;
+  return quick > 0 && medium > quick && medium < full ? medium : 0;
+}
 
 /** longest string a seed widens the bit-vector tiers to */
 const SEED_STR_LEN = 64;
@@ -594,11 +673,16 @@ const LARGE = { strLen: 256, bvStrLen: 24, chars: ["\\u{0}", "\\u{ffff}"] };
 
 type VarLike = { name: string; kind: number };
 /** "scope": unsat within the first pass's size bounds only (not a proof) */
-/** "quick": first pass (short budget, small tier); "full": every tier, full budget */
-type SolveMode = "quick" | "full";
+/**
+ * "quick": first pass (short budget, small tier); "medium": a deferred item's
+ * first retry (every tier, middle budget); "full": every tier, full budget
+ */
+type SolveMode = "quick" | "medium" | "full";
+/** which retry a deferred item is waiting for (see FrontierItem.rung) */
+type Rung = 1 | 2;
 /** size limits of one solver check: tiny and small as bit-vectors, large as strings */
 type Tier = "tiny" | "small" | "large";
-type Plan = { input: RunInput; resume?: ResumePlan; optimistic?: boolean };
+type Plan = { input: RunInput; resume?: ResumePlan; optimistic?: boolean; loopFree?: boolean };
 type ResumePlan = { state: StateRef; vars: Record<string, unknown> };
 type Opts = Required<Omit<SessionOptions, "tsconfig" | "outDir" | "ledgerDir" | "metricsFile" | "workers">> & {
   workers: number;
@@ -653,8 +737,8 @@ export class Session {
   #solver: SmtSolver;
   /** one solver per worker (the first is #solver) */
   #solvers: SmtSolver[] = [];
-  /** a Z3 process per worker for bit-vector queries */
-  #bvSolvers = new Map<SmtSolver, Solver>();
+  /** per worker, the solver for bit-vector queries */
+  #bvSolvers = new Map<SmtSolver, SmtSolver>();
   #map: TraceMap;
   #mapDir: string;
   #siteKeys = new Map<string, string>();
@@ -672,8 +756,13 @@ export class Session {
   #coveredSides = 0;
   /** failed attempts per "site|dir" */
   readonly sideAttempts = new Map<string, number>();
+  /** attempts without the loops per "site|dir" */
+  #loopTries = new Map<string, number>();
+  #loopsByFile = new Map<string, StaticLoop[]>();
   /** sides an optimistic model was tried for */
   #optimisticTried = new Set<string>();
+  /** declared refinements compiled per schema node and variable */
+  #declaredTerms = new WeakMap<SchemaNode, Map<string, Declared | undefined>>();
   /** recent solver models, candidate answers for later queries (newest last) */
   #models: Map<string, ModelValue>[] = [];
   #rounds: RoundBudget;
@@ -739,9 +828,11 @@ export class Session {
       numberSort: o.numberSort ?? "Int",
       numberBound: o.numberBound ?? 2 ** 31,
       maxArrayLength: o.maxArrayLength ?? 6,
+      typeRefinements: o.typeRefinements ?? true,
       runTimeoutMs: o.runTimeoutMs ?? 2000,
       solverTimeoutMs: o.solverTimeoutMs ?? 1000,
       quickTimeoutMs: Math.min(o.quickTimeoutMs ?? 150, o.solverTimeoutMs ?? 1000),
+      mediumTimeoutMs: mediumBudget(o),
       maxDepth: o.maxDepth ?? 2000,
       workers: o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : Math.max(1, o.workers ?? 1),
       poolSize: Math.max(o.poolSize ?? 1, o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : (o.workers ?? 1)),
@@ -757,9 +848,11 @@ export class Session {
       concretize: o.concretize ?? true,
       unsatCores: o.unsatCores ?? true,
       optimistic: o.optimistic ?? true,
+      loopFree: o.loopFree ?? false,
       bv: o.bv ?? process.env.CONCOLIC_BV !== "0",
       refine: o.refine ?? true,
       refineRounds: o.refineRounds ?? 0,
+      refineHints: o.refineHints ?? true,
       refineCandidates: o.refineCandidates ?? 8,
       cache: o.cache ?? true,
       validators: o.validators ?? true,
@@ -774,13 +867,44 @@ export class Session {
     // the Node shims' symbolic sources (fs reads, process.env)
     schema.mocks = [...BUILTIN_MOCKS];
     const validators = opts.validators && schema.validators ? await loadValidators(schema.validators, { outDir: opts.outDir }) : undefined;
-    const shaped = validators ? refineSchema(schema, validatorShapes(schema, validators.loaded)) : schema;
-    const { pool, map, mapDir } = await Session.#start(shaped, opts);
-    const s = new Session(shaped, opts, pool, createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores }), map, mapDir);
+    const solver = createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores });
+    let s: Session;
+    try {
+      // before bundling: the harness takes the refined types' example values
+      const skipped = await Session.#declaredTypes(
+        schema.params.map((p) => ({ name: p.name, node: p.node })),
+        opts,
+        solver,
+      );
+      if (!opts.typeRefinements) for (const p of schema.params) p.node = stripRefinements(p.node);
+      const shaped = validators ? refineSchema(schema, validatorShapes(schema, validators.loaded)) : schema;
+      const { pool, map, mapDir } = await Session.#start(shaped, opts);
+      s = new Session(shaped, opts, pool, solver, map, mapDir);
+      s.#noteSkipped(skipped);
+    } catch (e) {
+      solver.close();
+      throw e;
+    }
     s.#validators = validators;
     s.#loadLedger();
     trackSession(s);
     return s;
+  }
+
+  static async #declaredTypes(
+    roots: { name: string; node: SchemaNode }[],
+    opts: Opts,
+    solver: SmtSolver,
+  ): Promise<SkippedRefinement[]> {
+    return opts.typeRefinements ? prepareRefinements(roots, opts.numberSort, solver) : [];
+  }
+
+  /** declared refinements that are not applied, listed with the unmodeled operations */
+  #noteSkipped(skipped: SkippedRefinement[]): void {
+    for (const x of skipped) {
+      const detail = `${x.at}: ${x.detail}`;
+      this.events.set(`unmodeled-refinement|${detail}`, { kind: "unmodeled-refinement", detail, count: 1 });
+    }
   }
 
   static async #start(schema: TargetSchema, opts: Opts) {
@@ -822,7 +946,10 @@ export class Session {
     if (current.some((m) => m.exportName === exportName && (m.module !== ms.module || m.builtin))) {
       throw new Error(`a different function named ${exportName} is already mocked`);
     }
+    const skipped = await Session.#declaredTypes([{ name: `${exportName}()`, node: ms.returns }], this.opts, this.#solver);
+    if (!this.opts.typeRefinements) ms.returns = stripRefinements(ms.returns);
     await this.#rebuild({ ...this.schema, mocks: [...current.filter((m) => m.exportName !== exportName), ms] });
+    this.#noteSkipped(skipped);
   }
 
   async unmock(exportName: string): Promise<void> {
@@ -1705,10 +1832,11 @@ export class Session {
     assumptions: Assumption[] = this.assumptions,
     solver: SmtSolver = this.#solver,
     mode: SolveMode = "full",
+    narrowed: Hint[] = [],
     near?: ReadonlyMap<string, ModelValue>,
   ): Promise<QueryResult> {
     const quick = mode === "quick";
-    const budget = quick ? this.opts.quickTimeoutMs : this.opts.solverTimeoutMs;
+    const budget = quick ? this.opts.quickTimeoutMs : mode === "medium" ? this.opts.mediumTimeoutMs : this.opts.solverTimeoutMs;
     const declared = new Set(traceVars.map((v) => v.name));
     const vars = [...traceVars];
     const decls = [...traceDecls];
@@ -1760,6 +1888,11 @@ export class Session {
     };
     const tiers: Tier[] = [...(this.opts.bv ? (["tiny"] as const) : []), "small", ...(quick ? [] : (["large"] as const))];
     for (const tier of tiers) {
+      // the path puts a variable outside this tier: nothing to find in it
+      if (tier !== "large" && narrowed.some((h) => this.#outside(h, tier, near?.get(h.name)))) {
+        if (quick && tier !== "tiny") return { fresh: "scope" };
+        continue;
+      }
       const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier, near?.get(v.name)));
       const layer = [...domains, ...bounds, ...assumed, ...extra];
       const layers = [layer];
@@ -1802,8 +1935,19 @@ export class Session {
       // string theory for what the encoding does not cover
       if (this.opts.bv) {
         try {
-          res = await checkBv(this.#bvFor(solver), decls, layers, names, { timeoutMs: budget });
-          for (const x of res) x.solver = "z3-bv";
+          // The ranges the path implies narrow the encoding. They add nothing
+          // to the query, so models, cache keys and cores stay those of the
+          // query itself: a core lists what a range follows from instead.
+          const inLayers = new Set(layers.flat());
+          const from = new Map(narrowed.filter((h) => !inLayers.has(h.text)).map((h) => [h.text, [...h.from, ...assumed]]));
+          const hinted = [[...layers[0]!, ...from.keys()], ...layers.slice(1)];
+          res = await checkBv(this.#bvFor(solver), decls, hinted, names, { timeoutMs: budget });
+          // not every solver reports cores (STP): all it was given is one
+          if (res[0]!.status === "unsat" && this.opts.unsatCores) res[0]!.core ??= hinted[0]!;
+          for (const x of res) {
+            x.solver = `${x.solver as SolverKind}-bv`;
+            if (x.core) x.core = [...new Set(x.core.flatMap((c) => from.get(c) ?? [c]))];
+          }
         } catch (e) {
           if (!(e instanceof BvUnsupported)) this.solverErrors.push(`bv: ${String((e as Error).message)}`);
           res = undefined;
@@ -1812,7 +1956,7 @@ export class Session {
         if (!res && tier === "tiny") continue;
         // gave up at tiny scope: the small tier decides
         if (res && tier === "tiny" && res[res.length - 1]!.status === "unknown") {
-          this.#noteQuery("unknown", "z3-bv", tier, performance.now() - tq);
+          this.#noteQuery("unknown", res[res.length - 1]!.solver, tier, performance.now() - tq);
           continue;
         }
         // A bit-vector unknown stays unknown: on the logged corpus, the string
@@ -1827,6 +1971,8 @@ export class Session {
       }
       const [f, r] = res;
       this.#noteQuery(f!.status, f!.solver, tier, performance.now() - tq);
+      // not every solver reports cores (STP): all of the layer is one
+      if (f!.status === "unsat" && this.opts.unsatCores) f!.core ??= layer;
       if (f!.status === "sat") this.#cache.set(key, { s: "sat", m: Object.fromEntries(f!.model) });
       else if (f!.status === "unknown") this.#cache.set(key, { s: "unknown", b: budget });
       else if (f!.core?.length) {
@@ -1836,8 +1982,16 @@ export class Session {
         // encoding needs them). Without them it is small: the string theory
         // often proves it unsat for every size at once, sparing the
         // remaining tiers.
-        if (f!.solver === "z3-bv" && (await this.#lift(decls, f!.core.filter((c) => !boundSet.has(c)), solver, budget, scoped))) {
-          return { fresh: "unsat" };
+        if (f!.solver?.endsWith("-bv")) {
+          const core = f!.core.filter((c) => !boundSet.has(c));
+          // the core's own declarations: the same core of another query is
+          // the same lift
+          const used = mentions(core);
+          const own = decls.filter((d) => {
+            const name = /^\((?:declare-const|define-fun) (\|[^|]*\|)/.exec(d)?.[1];
+            return !name || used.has(name);
+          });
+          if (await this.#lift(decls, core, queryKey(own, core), solver, budget, scoped)) return { fresh: "unsat" };
         }
       } else this.#cache.set(key, { s: "unsat" });
       if (resumeExtra && !resumeExtra.length && f!.status === "sat") {
@@ -1851,20 +2005,43 @@ export class Session {
     return { fresh: "unsat" };
   }
 
-  /** is `core` unsat without size bounds (string theory, short budget)? */
-  async #lift(decls: string[], core: string[], solver: SmtSolver, budget: number, scoped: (cs: string[]) => string[]): Promise<boolean> {
+  /** is `core` unsat without size bounds (string theory, short budgets)? */
+  async #lift(
+    decls: string[],
+    core: string[],
+    coreKey: string,
+    solver: SmtSolver,
+    budget: number,
+    scoped: (cs: string[]) => string[],
+  ): Promise<boolean> {
     if (!core.length) return false;
+    const budgets = { z3: Math.min(budget, LIFT_MS.z3), cvc5: Math.min(budget, LIFT_MS.cvc5) };
+    // most lifts fail, and a core fails again: remember which
+    const key = `lift:${coreKey}`;
+    const known = this.#cache.get(key);
+    if (known && (known.s !== "unknown" || known.b >= budgets.cvc5)) {
+      this.solverStats.cacheHits.lift++;
+      metrics.cacheHits.inc({ target: this.target, kind: "lift" });
+      return false;
+    }
     this.solverCalls++;
+    this.solverStats.lifts.n++;
     const t = performance.now();
     let r: SolveResult;
     try {
-      r = await solver.check(decls, core, [], { timeoutMs: Math.min(budget, LIFT_MS) });
+      r = await solver.check(decls, core, [], { timeoutMs: budgets.z3, budgets });
     } catch {
+      this.solverStats.lifts.ms += performance.now() - t;
       this.#noteQuery("error", undefined, "lift", performance.now() - t);
       return false;
     }
+    this.solverStats.lifts.ms += performance.now() - t;
     this.#noteQuery(r.status, r.solver, "lift", performance.now() - t);
-    if (r.status !== "unsat") return false;
+    if (r.status !== "unsat") {
+      this.#cache.set(key, r.status === "sat" ? { s: "sat", m: {} } : { s: "unknown", b: budgets.cvc5 });
+      return false;
+    }
+    this.solverStats.lifts.proven++;
     this.#cache.addCore(scoped(r.core?.length ? r.core : core));
     return true;
   }
@@ -1952,10 +2129,10 @@ export class Session {
     };
   }
 
-  #bvFor(solver: SmtSolver): Solver {
+  #bvFor(solver: SmtSolver): SmtSolver {
     let s = this.#bvSolvers.get(solver);
     if (!s) {
-      s = new Solver({ kind: "z3", timeoutMs: this.opts.solverTimeoutMs, unsatCores: this.opts.unsatCores });
+      s = createBvSolver({ timeoutMs: this.opts.solverTimeoutMs, unsatCores: this.opts.unsatCores });
       this.#bvSolvers.set(solver, s);
     }
     return s;
@@ -1976,6 +2153,8 @@ export class Session {
       item.status = "unsupported";
       return null;
     }
+    // the full budget after the medium one gave up
+    const lastRung = item.status === "deferred" && item.rung === 2;
     // auto mode keeps sampling fresh runs (first few items, then every
     // AUTO_PROBE_EVERY-th) so both run-time averages see the same load
     let probe = false;
@@ -2074,14 +2253,17 @@ export class Session {
     attempts.push({ pins: [] });
     // bit-vector queries have no refinements
     const refining = this.opts.refine && sort !== "BV";
-    const opaque = new Set(sliced.assumptions.flatMap((a) => a.compiled.vars.map((v) => v.name)));
+    const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
     const near = this.#near(sym.vars);
     /** the solver on these constraints: all variables when resuming, else the ones they use */
-    const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = []) => {
+    const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = [], narrowed: Hint[] = []) => {
       const aux = tr.auxFor(constraints);
       const qvars = used && !resumeExtra ? vars.filter((v) => used.has(v.name) || opaque.has(v.name)) : vars;
       const decls = [...qvars.map((v) => this.#declare(v, sort)), ...new Set([...aux.decls, ...auxR.decls])];
-      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode, near);
+      // a range follows from its constraints and the variables' domains
+      const domains = narrowed.length ? qvars.flatMap((v) => this.#domain(v, sort)) : [];
+      const hints = narrowed.map((h) => ({ ...h, from: [...h.from, ...domains] }));
+      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode, hints, near);
     };
     let q!: QueryResult;
     /** unsat without relying on pins */
@@ -2095,8 +2277,11 @@ export class Session {
       }
       if (refining) {
         const o = await this.#refine(
-          { tr, atoms: [...sliced.atoms, targetAtom], pins: a.pins, opaque, vars: this.#refineVars(vars, sort), minimizeOnly: !!st },
-          (s) => ask(s.constraints, s.vars),
+          {
+            tr, atoms: [...sliced.atoms, targetAtom], pins: a.pins, opaque, minimizeOnly: !!st,
+            vars: this.#refineVars(vars, sort, sliced.assumptions),
+          },
+          (s) => ask(s.constraints, s.vars, [], s.narrowed),
         );
         q = o.result;
         sent = o.sent;
@@ -2104,8 +2289,9 @@ export class Session {
         if (proven) break;
       } else q = await ask([...prefix, target], undefined, a.pins.map((p) => p.c));
       if (q.fresh instanceof Map || q.fresh === "error") break;
-      // the full query gave up: retry with only the target's variables free
-      else if (!a.reason && q.fresh === "unknown" && nonTarget.length && mode === "full") {
+      // the query gave up: retry with only the target's variables free (in
+      // the second pass, once per item)
+      else if (!a.reason && q.fresh === "unknown" && nonTarget.length && mode !== "quick" && !lastRung) {
         attempts.push({ pins: nonTarget, reason: "unknown" });
       }
     }
@@ -2131,23 +2317,129 @@ export class Session {
     item.status =
       q.fresh === "error"
         ? "unsupported"
-        : mode === "quick" && q.fresh !== "unsat"
-          ? "deferred"
-          : q.fresh === "unknown" || q.fresh === "scope"
+        : q.fresh === "unsat"
+          ? "infeasible"
+          : mode === "full"
             ? "unknown"
-            : "infeasible";
-    if (item.status === "deferred") this.solverStats.deferred++;
+            : "deferred";
+    if (item.status === "deferred") {
+      item.rung = mode === "medium" ? 2 : undefined;
+      if (mode === "medium") this.solverStats.deferredAgain++;
+      else this.solverStats.deferred++;
+      metrics.deferred.inc({ target: this.target, budget: mode });
+    }
     if (this.assumptions.length && q.fresh !== "error") item.blockedBy = this.assumptions.map((a) => a.id);
-    if (q.fresh === "error" || q.fresh === "unsat") return null;
+    if (q.fresh === "error") return null;
+    const free = await this.#loopFree(item, base, tr, sort, targetAtom, solver, q.fresh === "unsat");
+    if (free === "infeasible") item.status = "infeasible";
+    if (free) return free === "infeasible" ? null : free;
     return this.#optimistic(item, base, tr, sort, targetNode, target, solver);
   }
 
+  /** the loops branch `site`, going `taken`, lies in */
+  #loopsAt(site: string, taken: boolean): LoopAt[] {
+    const src = Session.#siteSource(site);
+    if (!src) return [];
+    let list = this.#loopsByFile.get(src.file);
+    if (!list) {
+      try {
+        list = staticLoops(src.file);
+      } catch {
+        list = [];
+      }
+      this.#loopsByFile.set(src.file, list);
+    }
+    return loopsAt(list, src.file, src.line, src.column, taken);
+  }
+
   /**
-   * Optimistic solving (QSYM, Kirenenko): when the full query fails, a model
-   * of the flipped branch alone, run as a plain input. It may not follow the
-   * item's prefix, but it reaches the branch's other side from somewhere
-   * else often enough to be worth one run per side. If even the branch alone
-   * is unsat, so is every query containing it: the item is infeasible.
+   * When the full query fails, the side may still be reachable with other
+   * iterations of the loops on the path: asks without their conditions
+   * (loops.ts). Unsat proves the item infeasible; a model is only a
+   * candidate, run as a plain input. Undefined if neither (or there was
+   * nothing to leave out).
+   */
+  async #loopFree(
+    item: FrontierItem,
+    base: RunRecord,
+    tr: SmtTranslator,
+    sort: NumberSort,
+    target: PathAtom,
+    solver: SmtSolver,
+    settled: boolean,
+  ): Promise<Plan | "infeasible" | undefined> {
+    const side = `${item.site}|${item.dir}`;
+    const tries = this.#loopTries.get(side) ?? 0;
+    if (!this.opts.loopFree || tries >= LOOP_TRIES || this.sites.get(item.site)?.covered[item.dir ? 1 : 0]) return undefined;
+    const sym = base.sym!;
+    const spans = findLoops(item.depth, (i) =>
+      this.#loopsAt(base.decisions[i]![0], i < item.depth ? base.decisions[i]![1] : item.dir),
+    );
+    if (!spans.length) return undefined;
+    const looped = loopEntries(spans);
+    const all: PathAtom[] = [];
+    const rest: PathAtom[] = [];
+    for (let i = 0; i < item.depth; i++) {
+      const [, , , node, taken] = sym.trace[i]!;
+      const c = tr.branch(node, taken === 1);
+      if (!c) continue;
+      const atom = { c, vars: tr.varsOf(node), node, taken: taken === 1 };
+      all.push(atom);
+      if (!looped.has(i)) rest.push(atom);
+    }
+    const sliced = this.#slice(target.vars, rest);
+    // no loop condition bears on the target: this is the query that failed
+    if (this.#slice(target.vars, all).atoms.length === sliced.atoms.length) return undefined;
+    this.#loopTries.set(side, tries + 1);
+
+    const ask = (constraints: string[], used: ReadonlySet<string>) => {
+      const vars = sym.vars.filter((v) => used.has(v.name));
+      const aux = tr.auxFor(constraints);
+      const decls = [...vars.map((v) => this.#declare(v, sort)), ...aux.decls];
+      const near = this.#near(sym.vars);
+      return this.#query(vars, decls, sort, [...constraints, ...aux.defs], undefined, sliced.assumptions, solver, "quick", [], near);
+    };
+    const atoms = [...sliced.atoms, target];
+    const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
+    const vars = sym.vars.filter((v) => sliced.vars.has(v.name));
+    const q =
+      this.opts.refine && sort !== "BV"
+        ? (
+            await this.#refine(
+              { tr, atoms, pins: [], opaque, vars: this.#refineVars(vars, sort, sliced.assumptions), minimizeOnly: false },
+              (s) => ask(s.constraints, new Set([...s.vars, ...opaque])),
+            )
+          ).result
+        : await ask(atoms.map((a) => a.c), sliced.vars);
+    const stats = this.solverStats.loopFree;
+    stats.tried++;
+    metrics.loopFree.inc({ target: this.target, result: q.fresh instanceof Map ? "sat" : q.fresh });
+    if (q.fresh === "unsat") {
+      if (!settled) stats.proofs++;
+      return "infeasible";
+    }
+    if (!(q.fresh instanceof Map)) return undefined;
+    stats.sat++;
+    return { input: applyModel(base.input, this.schema, q.fresh), optimistic: true, loopFree: true };
+  }
+
+  /** an optimistic run is a plain run: what it did for the item it came from */
+  #judgeOptimistic(item: FrontierItem, plan: Plan, rec: RunRecord): void {
+    if (!plan.optimistic) return;
+    if (item.status !== "infeasible" && this.#reached(rec, item)) item.status = "seen";
+    if (plan.loopFree && rec.decisions.some(([site, dir]) => site === item.site && dir === item.dir)) {
+      this.solverStats.loopFree.reached++;
+      metrics.loopFreeReached.inc({ target: this.target });
+    }
+  }
+
+  /**
+   * Optimistic solving (QSYM, Kirenenko): when the full query is unsat or
+   * gives up, a model of the flipped branch alone, run as a plain input. It
+   * may not follow the item's prefix (after unsat it cannot), but it reaches
+   * the branch's other side from somewhere else often enough to be worth one
+   * run per side. If even the branch alone is unsat, so is every query
+   * containing it: the item is infeasible.
    */
   async #optimistic(
     item: FrontierItem,
@@ -2167,13 +2459,17 @@ export class Session {
     const ask = () => {
       const aux = tr.auxFor([target]);
       const decls = [...vars.map((v) => this.#declare(v, sort)), ...aux.decls];
-      return this.#query(vars, decls, sort, [target, ...aux.defs], undefined, sliced.assumptions, solver, "quick", this.#near(base.sym!.vars));
+      const near = this.#near(base.sym!.vars);
+      return this.#query(vars, decls, sort, [target, ...aux.defs], undefined, sliced.assumptions, solver, "quick", [], near);
     };
     const atom: PathAtom = { c: target, vars: targetVars, node: targetNode, taken: item.dir };
-    const opaque = new Set(sliced.assumptions.flatMap((a) => a.compiled.vars.map((v) => v.name)));
+    const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
     const q =
       this.opts.refine && sort !== "BV"
-        ? (await this.#refine({ tr, atoms: [atom], pins: [], opaque, vars: this.#refineVars(vars, sort), minimizeOnly: false }, ask)).result
+        ? (await this.#refine(
+            { tr, atoms: [atom], pins: [], opaque, vars: this.#refineVars(vars, sort, sliced.assumptions), minimizeOnly: false },
+            ask,
+          )).result
         : await ask();
     metrics.optimistic.inc({ target: this.target, result: q.fresh instanceof Map ? "sat" : q.fresh });
     if (q.fresh === "unsat") {
@@ -2201,11 +2497,15 @@ export class Session {
   }
 
   /** what the refinement pass knows about each variable */
-  #refineVars(vars: SymVar[], sort: NumberSort): Map<string, RefineVar> {
+  #refineVars(vars: SymVar[], sort: NumberSort, assumptions: Assumption[]): Map<string, RefineVar> {
+    const assumed = assumptions.flatMap((a) => a.compiled.atoms(sort) ?? []);
     return new Map(
       vars.map((v) => {
         const length = nodeForVar(this.schema, v.name)?.path.role === "length";
-        const domain = this.#domainOf(v, sort);
+        let domain = this.#domainOf(v, sort);
+        const kinds = v.kind === SymKind.STR ? ["str", "len"] : v.kind === SymKind.BOOL ? ["bool"] : ["num"];
+        const facts = assumed.filter((a) => a.v === v.name && kinds.includes(a.kind));
+        if (facts.length) domain = { ...domain, atoms: [...(domain?.atoms ?? []), ...facts] };
         return [
           v.name,
           {
@@ -2221,6 +2521,26 @@ export class Session {
     );
   }
 
+  /**
+   * Variables of assumptions the refinement pass cannot take into account by
+   * itself: the assumption is more than facts about single variables, or the
+   * run the query starts from does not satisfy it, so the solver must.
+   */
+  #opaqueVars(assumptions: Assumption[], input: RunInput, sort: NumberSort): Set<string> {
+    const out = new Set<string>();
+    for (const a of assumptions) {
+      const atoms = a.compiled.atoms(sort);
+      for (const v of a.compiled.vars) {
+        const value = valueOfVar(input, this.schema, v.name);
+        const kind = Session.#assumptionVar(v).kind;
+        const ref = createRef(kind, sort === "Int");
+        const holds = atoms && value !== undefined && atoms.every((x) => x.v !== v.name || meet(ref, x)) && satisfies(ref, value);
+        if (!holds) out.add(v.name);
+      }
+    }
+    return out;
+  }
+
   /** refineSolve with this session's candidate models and round budget, counted */
   async #refine(q: RefineQuery, ask: (s: Selection) => Promise<QueryResult>): Promise<RefineOutcome> {
     const o = await refineSolve(
@@ -2233,7 +2553,7 @@ export class Session {
         }
         return r;
       },
-      { rounds: this.#rounds.rounds, models: this.#models, seeds: this.#seedModels },
+      { rounds: this.#rounds.rounds, models: this.#models, seeds: this.#seedModels, hints: this.opts.refineHints && this.opts.bv },
     );
     if (o.rounds) this.#rounds.note(o.stage !== "fallback");
     this.#noteRefine(o);
@@ -2250,7 +2570,7 @@ export class Session {
     metrics.refineSeconds.observe(t, o.ms / 1000);
     st.byStage[o.stage]++;
     metrics.refineResolved.inc({ ...t, stage: o.stage, outcome });
-    const solverFree = o.stage === "refine" || o.stage === "relate" || o.stage === "guess";
+    const solverFree = o.stage === "refine" || o.stage === "relate" || o.stage === "abstract" || o.stage === "guess";
     if (solverFree && (outcome === "sat" || outcome === "unsat")) {
       st.decided[outcome]++;
       const calls = this.solverStats.byOutcome[outcome];
@@ -2283,12 +2603,27 @@ export class Session {
     metrics.refineWitnessFailures.inc(t, o.witnessFailed);
     st.atomsDropped += o.dropped;
     metrics.refineAtomsDropped.inc(t, o.dropped);
+    st.atomsEntailed += o.entailed;
+    metrics.refineAtomsEntailed.inc(t, o.entailed);
     st.withheld += o.withheld;
     metrics.refineAtomsWithheld.inc(t, o.withheld);
   }
 
-  /** what every model must satisfy: literal unions, array lengths */
+  /** what every model must satisfy: literal unions, array lengths, declared refinements */
   #domainOf(v: VarLike, sort: NumberSort): Domain | undefined {
+    const base = this.#baseDomain(v, sort);
+    const r = nodeForVar(this.schema, v.name);
+    const kind = v.kind === SymKind.STR ? "string" : v.kind === SymKind.NUM ? "number" : undefined;
+    if (!r || r.path.role !== "value" || r.node.kind !== kind) return base;
+    let known = this.#declaredTerms.get(r.node);
+    if (!known) this.#declaredTerms.set(r.node, (known = new Map()));
+    const key = `${sort} ${v.name}`;
+    if (!known.has(key)) known.set(key, declaredFor(r.node, v.name, sort));
+    const d = known.get(key);
+    return d ? { ...base, smt: d.smt, atoms: d.atoms, ...(d.opaque ? { opaque: true } : {}) } : base;
+  }
+
+  #baseDomain(v: VarLike, sort: NumberSort): Domain | undefined {
     const r = nodeForVar(this.schema, v.name);
     if (!r) return undefined;
     if (r.path.role === "length" && r.node.kind === "array") return { lo: 0, hi: r.node.maxLength };
@@ -2316,9 +2651,26 @@ export class Session {
     const name = smtVarName(v.name);
     const lit = (x: ModelValue) =>
       typeof x === "string" ? strLit(x) : sort === "BV" ? numBV(x as number) : numInt(x as number, sort);
-    if (d.oneOf) return [`(or ${d.oneOf.map((x) => `(= ${name} ${lit(x)})`).join(" ")})`];
+    const declared = d.smt ?? [];
+    if (d.oneOf) return [`(or ${d.oneOf.map((x) => `(= ${name} ${lit(x)})`).join(" ")})`, ...declared];
+    if (d.lo === undefined) return declared;
     const [ge, le] = sort === "BV" ? ["bvsge", "bvsle"] : [">=", "<="];
-    return [`(${ge} ${name} ${lit(d.lo!)})`, `(${le} ${name} ${lit(d.hi!)})`];
+    return [`(${ge} ${name} ${lit(d.lo)})`, `(${le} ${name} ${lit(d.hi!)})`, ...declared];
+  }
+
+  /** is every value in the hint's range beyond the tier's bounds (widened to `near`) */
+  #outside(h: Hint, tier: "tiny" | "small", near?: ModelValue): boolean {
+    const number = typeof near === "number" ? near : 0;
+    if (h.kind === "num" && nodeForVar(this.schema, h.name)?.path.role === "length") {
+      return tier === "tiny" && h.lo > Math.max(TINY.arrayLen, number);
+    }
+    if (h.kind === "len") {
+      const widened = typeof near === "string" ? Math.min(near.length, SEED_STR_LEN) : 0;
+      return h.lo > Math.max(tier === "tiny" ? TINY.strLen : SMALL.strLen, widened);
+    }
+    // numbers are bounded alike in both
+    const b = Math.max(SMALL.number, Math.abs(number));
+    return h.lo > b || h.hi < -b;
   }
 
   /** size limits per solver tier, widened to hold `near` */
@@ -2428,7 +2780,13 @@ export class Session {
     return gain;
   }
 
-  #pick(strategy: Strategy, skipCovered = false, exclude?: Set<FrontierItem>, status: SideStatus = "open"): FrontierItem | undefined {
+  #pick(
+    strategy: Strategy,
+    skipCovered = false,
+    exclude?: Set<FrontierItem>,
+    status: SideStatus = "open",
+    rung?: Rung,
+  ): FrontierItem | undefined {
     const uncovered = (it: FrontierItem) => !this.sites.get(it.site)?.covered[it.dir ? 1 : 0];
     const lib = (it: FrontierItem) => (this.#isLibrarySite(it.site) ? 1 : 0);
     const capped = (it: FrontierItem) => ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) >= SIDE_ATTEMPTS ? 1 : 0);
@@ -2461,7 +2819,7 @@ export class Session {
     let best: FrontierItem | undefined;
     let bestScore: number[] = [];
     for (const it of this.items) {
-      if (it.status !== status || exclude?.has(it)) continue;
+      if (it.status !== status || exclude?.has(it) || (rung !== undefined && (it.rung ?? 1) !== rung)) continue;
       if (skipCovered && !uncovered(it)) continue;
       const s = score(it);
       if (!best || lexLess(s, bestScore)) {
@@ -2538,32 +2896,28 @@ export class Session {
       // a batch of the best items, one per worker: solved and run at once,
       // recorded in pick order (so the outcome does not depend on timing)
       const room = Math.min(this.opts.workers, maxRuns - (this.runs.length - runs0));
-      // open items get the first pass's short budget; deferred ones the full
-      // budget, once no open item is left or the first pass stopped paying off
+      // Open items get the first pass's short budget. Deferred ones get the
+      // medium budget once no open item is left or the first pass stopped
+      // paying off, and the full budget once nothing else is left.
       const batch = new Set<FrontierItem>();
       let mode: SolveMode = "quick";
       const stalled = tried - progressAt >= Math.max(5, Math.floor(plateauRuns / 5));
-      if (!(hardPass && stalled)) {
-        for (let k = 0; k < room; k++) {
-          const it = this.#pick(strategy, o.skipCovered, batch);
+      const fill = (status: SideStatus, rung?: Rung) => {
+        for (let k = batch.size; k < room; k++) {
+          const it = this.#pick(strategy, o.skipCovered, batch, status, rung);
           if (!it) break;
           batch.add(it);
         }
+      };
+      if (!(hardPass && stalled)) fill("open");
+      if (!batch.size && hardPass) {
+        mode = this.opts.mediumTimeoutMs ? "medium" : "full";
+        fill("deferred", 1);
       }
+      if (!batch.size && stalled) fill("open");
       if (!batch.size && hardPass) {
         mode = "full";
-        for (let k = 0; k < room; k++) {
-          const it = this.#pick(strategy, o.skipCovered, batch, "deferred");
-          if (!it) break;
-          batch.add(it);
-        }
-      }
-      if (!batch.size && stalled) {
-        for (let k = 0; k < room; k++) {
-          const it = this.#pick(strategy, o.skipCovered, batch);
-          if (!it) break;
-          batch.add(it);
-        }
+        fill("deferred", 2);
       }
       if (!batch.size) {
         // looking for a plateau, the pending seeds' sides matter only if one
@@ -2579,18 +2933,15 @@ export class Session {
       tried += items.length;
       // an optimistic run is a plain run: it is not judged against the item
       const forItem = (it: FrontierItem, p: Plan) => (p.optimistic ? undefined : it);
-      const optimisticReach = (it: FrontierItem, p: Plan, rec: RunRecord) => {
-        if (p.optimistic && it.status !== "infeasible" && this.#reached(rec, it)) it.status = "seen";
-      };
       if (items.length === 1) {
         const item = items[0]!;
         const plan = await this.#plan(item, this.#solver, mode);
-        if (plan) optimisticReach(item, plan, await this.runInput(plan.input, forItem(item, plan), plan.resume));
+        if (plan) this.#judgeOptimistic(item, plan, await this.runInput(plan.input, forItem(item, plan), plan.resume));
       } else {
         const plans = await Promise.all(items.map((it, k) => this.#plan(it, this.#solverFor(k), mode)));
         const results = await Promise.all(items.map((it, k) => (plans[k] ? this.#execute(plans[k].input, forItem(it, plans[k])) : undefined)));
         items.forEach((it, k) => {
-          if (plans[k] && results[k]) optimisticReach(it, plans[k], this.#record(plans[k].input, results[k], forItem(it, plans[k])));
+          if (plans[k] && results[k]) this.#judgeOptimistic(it, plans[k], this.#record(plans[k].input, results[k], forItem(it, plans[k])));
         });
       }
       for (const item of items) {
@@ -2635,7 +2986,7 @@ export class Session {
     const plan = await this.#plan(item);
     if (!plan) return { item };
     const run = await this.runInput(plan.input, plan.optimistic ? undefined : item, plan.resume);
-    if (plan.optimistic && (item.status as SideStatus) !== "infeasible" && this.#reached(run, item)) item.status = "seen";
+    this.#judgeOptimistic(item, plan, run);
     await this.#judgeRejections();
     return { item, run };
   }

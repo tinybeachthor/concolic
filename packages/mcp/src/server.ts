@@ -28,6 +28,9 @@ Steering tools:
   expected and ignored findings stop showing up as new.
 - mock: replace an imported dependency (e.g. one that needs a database) with a
   stub that returns symbolic values of its declared return type.
+- branded types (Refined<number, "n > 0">) and template literal types
+  (\`ord_\${string}\`) are preconditions: inputs always satisfy them
+  (open_target's type_refinements: false ignores them).
 - assume: constrain inputs with a TypeScript expression over parameter names,
   e.g. "order.items.length > 2 && order.id.startsWith(\\"ord_\\")".
 - focus: point exploration at a line range; explore then uses the directed strategy.
@@ -216,6 +219,10 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         tsconfig: z.string().optional(),
         number_sort: z.enum(["Int", "Real"]).optional().describe("model numbers as integers (default) or reals"),
         max_array_length: z.number().int().positive().optional(),
+        type_refinements: z
+          .boolean()
+          .optional()
+          .describe("treat branded and template literal types as preconditions on inputs (default true)"),
         run_timeout_ms: z.number().int().positive().optional(),
         resume: z
           .enum(["auto", "on", "off"])
@@ -237,6 +244,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         tsconfig: a.tsconfig,
         numberSort: a.number_sort,
         maxArrayLength: a.max_array_length,
+        typeRefinements: a.type_refinements,
         runTimeoutMs: a.run_timeout_ms,
         resume: a.resume === "on" ? true : a.resume === "off" ? false : "auto",
         validators: a.validators,
@@ -246,6 +254,8 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
       return {
         target: `${rel(s.opts.file)}#${s.opts.exportName}`,
         params: s.schema.params.map((p) => ({ name: p.name, type: p.tsType, modeled_as: p.node })),
+        // declared predicates exploration does not respect
+        ...(s.events.size ? { unmodeled_refinements: [...s.events.values()].map((e) => e.detail) } : {}),
         known_findings: s.findings().map((f) => findingView(f, s)),
         ...(schemas.length ? { validation_schemas: schemas } : {}),
         ...(s.validatorErrors.length ? { validation_schema_errors: s.validatorErrors } : {}),

@@ -2,7 +2,8 @@
 // solver time goes, on a fixed set of targets.
 //
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
-//                                 [--out file.json] [--compare base.json] [--no-refine] [--tests]
+//                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
+//                                 [--no-medium] [--loop-free] [--tests]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -54,6 +55,8 @@ export interface TargetResult {
   /** [elapsed ms, sides covered] whenever coverage grew */
   curve: [number, number][];
   solver: SolverStats;
+  /** frontier items by status when exploration stopped */
+  frontier: Record<string, number>;
 }
 
 function arg(name: string): string | undefined {
@@ -68,6 +71,9 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     ledgerDir: mkdtempSync(path.join(os.tmpdir(), "concolic-bench-")),
     replayOnV8: false,
     refine: !process.argv.includes("--no-refine"),
+    refineHints: !process.argv.includes("--no-hints"),
+    ...(process.argv.includes("--no-medium") ? { mediumTimeoutMs: 0 } : {}),
+    loopFree: process.argv.includes("--loop-free"),
   });
   try {
     if (capture) await s.seedFromTests({ capture });
@@ -96,6 +102,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
       findings,
       curve,
       solver: s.solverStats,
+      frontier: rep.frontier,
     };
   } finally {
     await s.close();
@@ -133,6 +140,21 @@ function refinement(r: TargetResult): string {
   ].join("  ");
 }
 
+/** core lifting and the two retry budgets (absent in older results) */
+function retries(r: TargetResult): string {
+  const l = r.solver.lifts;
+  if (!l || (!l.n && !r.solver.deferred)) return "";
+  return [
+    " ".repeat(4) + `lifts ${l.proven}/${l.n} proven in ${fmtMs(Math.round(l.ms))}, ${r.solver.cacheHits.lift} skipped`,
+    `deferred ${r.solver.deferred}, again ${r.solver.deferredAgain}`,
+  ].join("  ");
+}
+
+/** queries without loops, if any were made (absent in older results) */
+function loops(s: SolverStats["loopFree"] | undefined): string {
+  return s?.tried ? `loop-free: ${s.tried} (sat ${s.sat}, reached ${s.reached}, proofs ${s.proofs})` : "";
+}
+
 /** totals over targets, and the "?" ops that would pay most to model */
 function totals(results: TargetResult[]): string {
   const sum = (f: (r: TargetResult) => number) => results.reduce((n, r) => n + f(r), 0);
@@ -146,14 +168,24 @@ function totals(results: TargetResult[]): string {
   if (queries) {
     const ops = new Map<string, number>();
     for (const r of results) for (const [k, n] of Object.entries(r.solver.refine.unknownByOp)) ops.set(k, (ops.get(k) ?? 0) + n);
-    const stages = ["refine", "relate", "guess", "lazy", "repair", "fallback"] as const;
+    const stages = ["refine", "relate", "abstract", "guess", "lazy", "repair", "fallback"] as const;
     const stage = (k: (typeof stages)[number]) => `${k} ${sum((r) => r.solver.refine.byStage[k] ?? 0)}`;
     lines.push(
       `refinement: ${queries} queries (${stages.map(stage).join(", ")}), ` +
         `${fmtMs(Math.round(sum((r) => r.solver.refine.ms)))} in the pass`,
+      `"?" atoms entailed: ${sum((r) => r.solver.refine?.atomsEntailed ?? 0)}, ` +
+        `guesses ${(["witness", "implied", "cached"] as const).map((k) => `${k} ${sum((r) => r.solver.refine?.candidateHits[k] ?? 0)}`).join(", ")}`,
       `"?" atoms by op: ${[...ops].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(", ")}`,
     );
   }
+  const free = results.reduce<SolverStats["loopFree"] | undefined>((sum, r) => {
+    const x = r.solver.loopFree;
+    if (!x) return sum;
+    if (!sum) return { ...x };
+    for (const f of ["tried", "sat", "reached", "proofs"] as const) sum[f] += x[f];
+    return sum;
+  }, undefined);
+  if (loops(free)) lines.push(loops(free));
   return lines.join("\n");
 }
 
@@ -195,6 +227,8 @@ for (const t of chosen) {
   results.push(r);
   console.log(summary(r));
   if (refinement(r)) console.log(refinement(r));
+  if (retries(r)) console.log(retries(r));
+  if (loops(r.solver.loopFree)) console.log(" ".repeat(4) + loops(r.solver.loopFree));
 }
 console.log(totals(results));
 if (out) writeFileSync(out, JSON.stringify(results, null, 1));

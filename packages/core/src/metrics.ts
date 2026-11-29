@@ -37,7 +37,12 @@ export const metrics = {
     [1, 2, 4, 8, 16, 32, 64, 128, 256],
   ),
   cacheHits: counter("concolic_solver_cache_hits_total", "Queries answered without a solver.", ["target", "kind"]),
-  watchdogRestarts: counter("concolic_solver_watchdog_restarts_total", "Solver processes restarted after ignoring their limit.", ["solver"]),
+  deferred: counter(
+    "concolic_deferred_items_total",
+    "Frontier items put off for a larger budget, by the budget that gave up (quick, medium).",
+    ["target", "budget"],
+  ),
+  watchdogRestarts: counter("concolic_solver_watchdog_restarts_total", "Solver processes restarted at their wall-clock bound (past their resource limit, or without one).", ["solver"]),
   portfolioWins: counter("concolic_portfolio_wins_total", "Decisive answers per solver in a portfolio race.", ["solver"]),
   findings: counter("concolic_findings_total", "Distinct findings first seen in this process.", ["target", "kind"]),
   seeds: counter("concolic_seeds_total", "Seed inputs from tests and schemas (result: run, skipped, mismatch).", ["target", "kind", "result"]),
@@ -48,14 +53,20 @@ export const metrics = {
   unmodeled: counter("concolic_unmodeled_events_total", "Symbolic data lost to unmodeled operations.", ["target", "kind"]),
   optimistic: counter(
     "concolic_optimistic_queries_total",
-    "Queries for a flipped branch alone, after the full query failed (result: sat, unsat, scope, unknown, error).",
+    "Queries for a flipped branch alone, after the full query was unsat or gave up (result: sat, unsat, scope, unknown, error).",
     ["target", "result"],
   ),
+  loopFree: counter(
+    "concolic_loop_free_queries_total",
+    "Queries without the conditions of the loops on the path, after the full query failed.",
+    ["target", "result"],
+  ),
+  loopFreeReached: counter("concolic_loop_free_reached_total", "Runs of loop-free models that took the wanted side.", ["target"]),
   concretized: counter("concolic_concretized_queries_total", "Queries retried or sent with variables pinned to current values.", ["target", "reason"]),
   refineDecided: counter("concolic_refine_decided_total", "Queries the refinement pass answered with no solver call.", ["target", "outcome"]),
   refineResolved: counter(
     "concolic_refine_resolved_total",
-    "Queries by the stage of the refinement loop that resolved them (refine, relate, guess, lazy, repair, fallback).",
+    "Queries by the stage of the refinement loop that resolved them (refine, relate, abstract, guess, lazy, repair, fallback).",
     ["target", "stage", "outcome"],
   ),
   refineSeconds: histogram(
@@ -70,6 +81,7 @@ export const metrics = {
   refineStaticVars: counter("concolic_refine_static_vars_total", "Variables solved by a witness and removed from queries.", ["target"]),
   refineWitnessFailures: counter("concolic_refine_witness_failures_total", "Static variables sent to the solver: no witness found.", ["target"]),
   refineAtomsDropped: counter("concolic_refine_atoms_dropped_total", "Atoms removed because other atoms entail them.", ["target"]),
+  refineAtomsEntailed: counter("concolic_refine_atoms_entailed_total", "\"?\" atoms removed because precise atoms entail them.", ["target"]),
   refineAtomsWithheld: counter("concolic_refine_atoms_withheld_total", "Precise atoms the lazy stage never sent to the solver.", ["target"]),
   refineEvalInconclusive: counter(
     "concolic_refine_eval_inconclusive_total",

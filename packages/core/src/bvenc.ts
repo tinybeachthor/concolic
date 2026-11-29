@@ -2,7 +2,7 @@
 // each string input's length (and each number input's range), so it is a
 // finite problem: a string becomes a length and one 16-bit code unit per
 // position, and concatenation, indexOf, substr, charAt, regex membership and
-// friends become finite circuits over those (QF_BV, which Z3 bit-blasts).
+// friends become finite circuits over those (QF_BV, which solvers bit-blast).
 // That decides queries the string theories give up on, and answers the
 // common char-level ones several times faster.
 //
@@ -277,7 +277,8 @@ type Value = { k: "bool"; t: string } | { k: "int"; v: IntT } | { k: "str"; v: S
 interface VarInfo {
   name: string;
   sort: "String" | "Int" | "Bool";
-  /** String: max length; Int: range */
+  /** String: length range; Int: range */
+  min?: number;
   max?: number;
   lo?: bigint;
   hi?: bigint;
@@ -315,7 +316,7 @@ class Encoder {
     const lenW = bitsFor(0n, BigInt(max));
     return {
       id: this.nextId++,
-      len: { t: lenName(v.name), w: lenW, lo: 0n, hi: BigInt(max) },
+      len: { t: lenName(v.name), w: lenW, lo: BigInt(minLen(v)), hi: BigInt(max) },
       max,
       at: (k) => (k < max ? charName(v.name, k) : ZERO_CHAR),
     };
@@ -791,11 +792,16 @@ class Encoder {
   }
 }
 
+/** the length every value has at least (0 when the bounds contradict: the assertions say so) */
+const minLen = (v: VarInfo) => (v.min !== undefined && v.min <= v.max! ? v.min : 0);
+
 const bare = (v: string) => (v.startsWith("|") ? v.slice(1, -1) : v);
 const lenName = (v: string) => `|${bare(v)}#len|`;
 const charName = (v: string, k: number) => `|${bare(v)}#${k}|`;
 
 // ---- bounds ----------------------------------------------------------------
+
+const NEGATED: Record<string, string> = { "<": ">=", "<=": ">", ">": "<=", ">=": "<" };
 
 /**
  * Variable bounds stated by top-level assertions (conjunctions included).
@@ -826,6 +832,9 @@ function collectBounds(vars: Map<string, VarInfo>, asserts: SExpr[]): Map<string
   const lower = (v: VarInfo, x: bigint) => {
     if (v.lo === undefined || x > v.lo) (v.lo = x), note(v);
   };
+  const atLeast = (v: VarInfo, x: bigint) => {
+    if (Number(x) > (v.min ?? 0)) (v.min = Number(x)), note(v);
+  };
   const visit = (e: SExpr): void => {
     if (typeof e === "string") return;
     const [h, x, y] = e;
@@ -845,6 +854,7 @@ function collectBounds(vars: Map<string, VarInfo>, asserts: SExpr[]): Map<string
       if (v && vals.length) (lower(v, minB(...vals)), upper(v, maxB(...vals)));
       return;
     }
+    if (h === "not" && Array.isArray(x) && typeof x[0] === "string" && NEGATED[x[0]]) return visit([NEGATED[x[0]]!, ...x.slice(1)]);
     if (h === "<=" || h === "<" || h === ">=" || h === ">") {
       const strict = h === "<" || h === ">" ? 1n : 0n;
       // normalize to a <= b
@@ -856,6 +866,12 @@ function collectBounds(vars: Map<string, VarInfo>, asserts: SExpr[]): Map<string
         if (n !== undefined && (v.max === undefined || Number(n - strict) < v.max)) (v.max = Math.max(0, Number(n - strict))), note(v);
         return;
       }
+      // (<= n (str.len s))
+      if (Array.isArray(b) && b[0] === "str.len" && isVar(b[1]!, "String")) {
+        const n = num(a);
+        if (n !== undefined) atLeast(vars.get(b[1] as string)!, n + strict);
+        return;
+      }
       if (isVar(a, "Int")) {
         const n = num(b);
         if (n !== undefined) upper(vars.get(a as string)!, n - strict);
@@ -864,6 +880,14 @@ function collectBounds(vars: Map<string, VarInfo>, asserts: SExpr[]): Map<string
         const n = num(a);
         if (n !== undefined) lower(vars.get(b as string)!, n + strict);
       }
+      return;
+    }
+    if (h === "=" && Array.isArray(x) && x[0] === "str.len" && isVar(x[1]!, "String")) {
+      const n = num(y!);
+      const v = vars.get(x[1] as string)!;
+      if (n === undefined || n < 0n) return;
+      atLeast(v, n);
+      if (v.max === undefined || Number(n) < v.max) (v.max = Number(n)), note(v);
       return;
     }
     if (h === "=" && isVar(x!, "Int")) {
@@ -964,7 +988,7 @@ export function encodeBv(declarations: string[], layers: string[][], vars: strin
     } else {
       const lw = bitsFor(0n, BigInt(v.max!));
       decls.push(`(declare-const ${lenName(v.name)} (_ BitVec ${lw}))`);
-      decls.push(`(assert (and (bvsle ${bvLit(0n, lw)} ${lenName(v.name)}) (bvsle ${lenName(v.name)} ${bvLit(BigInt(v.max!), lw)})))`);
+      decls.push(`(assert (and (bvsle ${bvLit(BigInt(minLen(v)), lw)} ${lenName(v.name)}) (bvsle ${lenName(v.name)} ${bvLit(BigInt(v.max!), lw)})))`);
       for (let k = 0; k < v.max!; k++) decls.push(`(declare-const ${charName(v.name, k)} (_ BitVec ${CHAR_W}))`);
     }
   }
@@ -1036,7 +1060,7 @@ export function encodeBv(declarations: string[], layers: string[][], vars: strin
 }
 
 /**
- * Checks a query through its bit-vector encoding on `solver` (Z3); results
+ * Checks a query through its bit-vector encoding on `solver`; results
  * as checkLayers would give them for the original query.
  */
 export async function checkBv(

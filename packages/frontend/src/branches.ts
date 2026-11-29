@@ -80,6 +80,40 @@ export function staticBranches(file: string): StaticBranch[] {
   return out;
 }
 
+/** a stretch of source (1-based lines and columns; the end is exclusive) */
+export interface SourceRange {
+  line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+}
+
+/** a loop statement */
+export interface StaticLoop extends SourceRange {
+  /** its condition (`for`, `while` and `do`) */
+  condition?: SourceRange;
+}
+
+/** Every loop statement of a file, outer loops before the ones they contain. */
+export function staticLoops(file: string): StaticLoop[] {
+  const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+  const range = (n: ts.Node): SourceRange => {
+    const s = sf.getLineAndCharacterOfPosition(n.getStart(sf));
+    const e = sf.getLineAndCharacterOfPosition(n.getEnd());
+    return { line: s.line + 1, column: s.character + 1, endLine: e.line + 1, endColumn: e.character + 1 };
+  };
+  const out: StaticLoop[] = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isIterationStatement(n, false)) {
+      const cond = ts.isForStatement(n) ? n.condition : ts.isWhileStatement(n) || ts.isDoStatement(n) ? n.expression : undefined;
+      out.push({ ...range(n), ...(cond ? { condition: range(cond) } : {}) });
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return out;
+}
+
 /** The source line `line` (1-based) of `file`, trimmed. */
 export function sourceLine(file: string, line: number): string {
   try {

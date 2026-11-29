@@ -1,6 +1,9 @@
-// Minimal Z3 driver over SMT-LIB2 on stdin/stdout (`z3 -in`).
+// SMT-LIB2 solver processes on stdin/stdout (Z3, cvc5, Yices2, STP) and a
+// portfolio racing them, which Kissat (kissat.ts) can join on bit-vector
+// queries.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { appendFileSync } from "node:fs";
+import { kissatAvailable, KissatSolver } from "./kissat.ts";
 import { metrics } from "./metrics.ts";
 
 /** CONCOLIC_SMT_LOG=<file> appends every query with its time and results */
@@ -15,22 +18,27 @@ export interface SolveResult {
   model: Map<string, ModelValue>;
   ms: number;
   /** the solver that produced it ("z3-bv": Z3 on the bit-vector encoding) */
-  solver?: SolverKind | "z3-bv";
+  solver?: SolverKind | `${SolverKind}-bv`;
   /** unsat only, with unsatCores: assertions (as sent) that are unsat together */
   core?: string[];
 }
 
 export interface SolverOptions {
-  kind?: SolverKind;
+  kind?: SmtKind;
   /** name assertions and report unsat cores */
   unsatCores?: boolean;
   z3Path?: string;
   cvc5Path?: string;
+  yicesPath?: string;
+  stpPath?: string;
+  kissatPath?: string;
   /**
-   * Per check-sat budget, as milliseconds on an unloaded machine. Enforced
-   * as a deterministic resource limit (Z3 rlimit, cvc5 rlimit-per) so the
-   * outcome does not depend on load; a wall-clock watchdog at several times
-   * this catches solvers that stop counting.
+   * Per check-sat budget, as milliseconds on an unloaded machine. Z3 and cvc5
+   * enforce it as a deterministic resource limit (Z3 rlimit, cvc5
+   * rlimit-per) so their outcome does not depend on load; a wall-clock
+   * watchdog at several times this catches solvers that stop counting. Yices
+   * and STP have no per-query limit: the watchdog alone bounds them. Kissat
+   * takes a conflict limit, with the same watchdog as Z3.
    */
   timeoutMs?: number;
 }
@@ -98,9 +106,11 @@ function parenBalance(s: string): number {
   return d;
 }
 
-// ---- solver process --------------------------------------------------------
+// ---- solver kinds ----------------------------------------------------------
 
-export type SolverKind = "z3" | "cvc5";
+/** solvers that read SMT-LIB */
+export type SmtKind = "z3" | "cvc5" | "yices" | "stp";
+export type SolverKind = SmtKind | "kissat";
 
 /** syntax the translator emits that only Z3 accepts (cvc5 would stop parsing) */
 const Z3_ONLY = /\b(?:seq\.map|bv2int|char\.(?:<=|to_bv|from_bv))\b|\(_ Char /;
@@ -111,13 +121,112 @@ const Z3_RLIMIT_PER_MS = 2000;
 const Z3_BV_RLIMIT_PER_MS = 4000;
 const CVC5_RLIMIT_PER_MS = 220;
 
+/** beyond Yices: strings, sequences and conversions between Int and bit-vectors */
+const NOT_YICES = /\b(?:String|RegLan|Seq|Char)\b|\b(?:str|re|seq|char)\.|\b(?:int2bv|bv2nat|bv2int|ubv_to_int|sbv_to_int)\b/;
+/** beyond STP, which has booleans and bit-vectors only: also every number */
+const NOT_STP = /\b(?:Int|Real|div|mod|abs|to_real|to_int|is_int)\b|\((?:\+|-|\*|\/|<|>|<=|>=)[\s)]/;
+
+/** the query without quoted symbols and string literals: what is left are operators and sorts */
+const syntaxOf = (text: string) => text.replace(/\|[^|]*\||"(?:[^"]|"")*"/g, " ");
+
+/** booleans and bit-vectors only: all that STP and Kissat take */
+export function bitVectorsOnly(text: string): boolean {
+  const s = syntaxOf(text);
+  return !Z3_ONLY.test(s) && !NOT_YICES.test(s) && !NOT_STP.test(s);
+}
+
+/** what differs between the solvers */
+interface SolverSpec {
+  path(o: SolverOptions): string;
+  args: string[];
+  /** options set after each (reset): every query states its own */
+  prelude(t: number | undefined, cores: boolean, logic: string | undefined): string[];
+  /** whether it can handle a query containing `text` */
+  accepts(text: string): boolean;
+  /** supports named assertions and (get-unsat-core) */
+  cores: boolean;
+  /** wall-clock bound on one check with budget `t` ms */
+  watchdogMs(t: number): number;
+  /** errors that mean "not a query for this solver" rather than a bug */
+  declines?: RegExp;
+}
+
+/** past the resource limit: the solver stopped counting */
+const stuckMs = (t: number) => t * 10 + 2000;
+/** the only bound there is, so close to the budget, with room for a loaded machine */
+const budgetMs = (t: number) => t * 3 + 200;
+
+const SPECS: Record<SmtKind, SolverSpec> = {
+  z3: {
+    path: (o) => o.z3Path ?? "z3",
+    args: ["-in", "-smt2"],
+    prelude: (t, cores, logic) => [
+      `(set-option :print-success false)`,
+      `(set-option :produce-models true)`,
+      `(set-option :produce-unsat-cores ${cores})`,
+      `(set-option :rlimit ${t ? t * (logic === "QF_BV" ? Z3_BV_RLIMIT_PER_MS : Z3_RLIMIT_PER_MS) : 0})`,
+      ...(logic ? [`(set-logic ${logic})`] : []),
+    ],
+    accepts: () => true,
+    cores: true,
+    watchdogMs: stuckMs,
+  },
+  cvc5: {
+    path: (o) => o.cvc5Path ?? "cvc5",
+    args: ["--lang=smt2", "--incremental", "--strings-exp", "--produce-models"],
+    prelude: (t, cores, logic) => [
+      `(set-option :produce-unsat-cores ${cores})`,
+      `(set-option :rlimit-per ${t ? t * CVC5_RLIMIT_PER_MS : 0})`,
+      `(set-logic ${logic ?? "ALL"})`,
+    ],
+    accepts: (text) => !Z3_ONLY.test(text),
+    cores: true,
+    watchdogMs: stuckMs,
+  },
+  // booleans, linear integer and real arithmetic, bit-vectors; non-linear
+  // arithmetic only in builds with MCSAT, otherwise it says so
+  yices: {
+    path: (o) => o.yicesPath ?? "yices-smt2",
+    args: ["--incremental"],
+    prelude: (_t, cores, logic) => [
+      `(set-option :print-success false)`,
+      `(set-option :produce-models true)`,
+      `(set-option :produce-unsat-cores ${cores})`,
+      `(set-logic ${logic ?? "ALL"})`,
+    ],
+    accepts: (text) => {
+      const s = syntaxOf(text);
+      return !Z3_ONLY.test(s) && !NOT_YICES.test(s);
+    },
+    cores: true,
+    watchdogMs: budgetMs,
+    declines: /non-linear|not supported/i,
+  },
+  stp: {
+    path: (o) => o.stpPath ?? "stp",
+    args: ["--SMTLIB2"],
+    // knows no other logic
+    prelude: () => [`(set-option :produce-models true)`, `(set-logic QF_BV)`],
+    accepts: bitVectorsOnly,
+    cores: false,
+    watchdogMs: budgetMs,
+  },
+};
+
+// ---- solver process --------------------------------------------------------
+
 /** a query was cancelled because another solver answered first */
 export class SolverAborted extends Error {}
+
+/** the solver found out that it cannot handle the query (see accepts) */
+export class SolverUnsupported extends Error {}
 
 /** per-query overrides of the solver's options */
 export interface CheckOptions {
   /** budget for this query (default: the solver's timeoutMs) */
   timeoutMs?: number;
+  /** budgets per kind of solver, instead of timeoutMs for the kinds listed */
+  budgets?: Partial<Record<SolverKind, number>>;
   /** name assertions and read an unsat core (default: the solver's unsatCores) */
   cores?: boolean;
   /** SMT-LIB logic, e.g. QF_BV (default: none for Z3, ALL for cvc5) */
@@ -136,8 +245,17 @@ export interface SmtSolver {
   close(): void;
 }
 
-export class Solver implements SmtSolver {
+/** a solver that can take part in a portfolio race */
+export interface PortfolioMember extends SmtSolver {
   readonly kind: SolverKind;
+  /** whether this solver can handle a query containing `text` */
+  accepts(text: string): boolean;
+  /** cancels the running query (it rejects with SolverAborted) */
+  abort(): void;
+}
+
+export class Solver implements PortfolioMember {
+  readonly kind: SmtKind;
   /** checks cut off by the watchdog */
   hangs = 0;
   #opts: SolverOptions;
@@ -155,38 +273,9 @@ export class Solver implements SmtSolver {
     this.#start();
   }
 
-  /** options set after each (reset): every query states its own */
-  #prelude(t: number | undefined, cores: boolean, logic: string | undefined): string[] {
-    if (this.kind === "z3") {
-      return [
-        `(set-option :print-success false)`,
-        `(set-option :produce-models true)`,
-        `(set-option :produce-unsat-cores ${cores})`,
-        `(set-option :rlimit ${t ? t * (logic === "QF_BV" ? Z3_BV_RLIMIT_PER_MS : Z3_RLIMIT_PER_MS) : 0})`,
-        ...(logic ? [`(set-logic ${logic})`] : []),
-      ];
-    }
-    return [
-      `(set-option :produce-unsat-cores ${cores})`,
-      `(set-option :rlimit-per ${t ? t * CVC5_RLIMIT_PER_MS : 0})`,
-      `(set-logic ${logic ?? "ALL"})`,
-    ];
-  }
-
   #start(): void {
-    const proc =
-      this.kind === "z3"
-        ? spawn(this.#opts.z3Path ?? "z3", ["-in", "-smt2"], { stdio: "pipe" })
-        : spawn(
-            this.#opts.cvc5Path ?? "cvc5",
-            [
-              "--lang=smt2",
-              "--incremental",
-              "--strings-exp",
-              "--produce-models",
-            ],
-            { stdio: "pipe" },
-          );
+    const spec = SPECS[this.kind];
+    const proc = spawn(spec.path(this.#opts), spec.args, { stdio: "pipe" });
     this.#proc = proc;
     this.#dead = undefined;
     this.#buf = "";
@@ -197,9 +286,12 @@ export class Solver implements SmtSolver {
       this.#drain();
     });
     proc.stdin.on("error", () => {}); // EPIPE after a kill or crash; reported via exit
-    proc.on("exit", (code) => {
+    // "close", not "exit": by then its last words have been read
+    proc.on("close", (code) => {
       if (proc !== this.#proc) return;
-      this.#dead = new Error(`${this.kind} exited with code ${code}`);
+      // Yices and STP exit on some errors, after printing them
+      const said = /\(error "((?:[^"]|"")*)"\)/.exec(this.#buf)?.[1];
+      this.#dead = this.#fault(said ?? `exited with code ${code}`);
       for (const w of this.#waiters) w.reject(this.#dead);
       this.#waiters = [];
     });
@@ -208,9 +300,14 @@ export class Solver implements SmtSolver {
     });
   }
 
-  /** whether this solver can parse a query containing `text` */
+  /** whether this solver can handle a query containing `text` */
   accepts(text: string): boolean {
-    return this.kind === "z3" || !Z3_ONLY.test(text);
+    return SPECS[this.kind].accepts(text);
+  }
+
+  #fault(msg: string): Error {
+    const E = SPECS[this.kind].declines?.test(msg) ? SolverUnsupported : Error;
+    return new E(`${this.kind}: ${msg}`);
   }
 
   /** cancels the running query (it rejects with SolverAborted) and restarts */
@@ -275,11 +372,12 @@ export class Solver implements SmtSolver {
       const t0 = performance.now();
       const results: SolveResult[] = [];
       const log: string[] = [];
-      const t = opts.timeoutMs ?? this.#opts.timeoutMs;
-      const cores = opts.cores ?? !!this.#opts.unsatCores;
+      const t = opts.budgets?.[this.kind] ?? opts.timeoutMs ?? this.#opts.timeoutMs;
+      const spec = SPECS[this.kind];
+      const cores = spec.cores && (opts.cores ?? !!this.#opts.unsatCores);
       // A fresh context per query: Z3's string solver keeps state across
       // push/pop that makes later, unrelated queries much slower.
-      let cmds = ["(reset)", ...this.#prelude(t, cores, opts.logic), ...declarations];
+      let cmds = ["(reset)", ...spec.prelude(t, cores, opts.logic), ...declarations];
       const named: string[] = [];
       const scoped = opts.incremental !== false || layers.length > 1;
       for (const layer of layers) {
@@ -296,15 +394,15 @@ export class Solver implements SmtSolver {
         this.#send(cmds.join("\n"));
         log.push(...cmds);
         cmds = [];
-        // Solvers do not always honor their limit (e.g. while preprocessing):
-        // past a wall-clock bound the process is restarted and the layer
-        // counts as unknown.
+        // Past a wall-clock bound the process is restarted and the layer
+        // counts as unknown: solvers do not always honor their limit (e.g.
+        // while preprocessing), and some have none.
         let hung = false;
         const watchdog = t
           ? setTimeout(() => {
               hung = true;
               this.abort();
-            }, t * 10 + 2000)
+            }, spec.watchdogMs(t))
           : undefined;
         let r: SolveResult;
         const tl = performance.now();
@@ -315,7 +413,7 @@ export class Solver implements SmtSolver {
           observe(r.status);
         } catch (e) {
           if (!hung) {
-            observe(e instanceof SolverAborted ? "aborted" : "error");
+            observe(e instanceof SolverAborted ? "aborted" : e instanceof SolverUnsupported ? "unsupported" : "error");
             throw e;
           }
           this.hangs++;
@@ -377,7 +475,7 @@ export class Solver implements SmtSolver {
         }
       }
     }
-    if (errors.length || !cur) throw new Error(`${this.kind}: ${errors.join("; ") || "missing check-sat result"}`);
+    if (errors.length || !cur) throw this.#fault(errors.join("; ") || "missing check-sat result");
     return cur;
   }
 
@@ -396,12 +494,13 @@ function decisive(res: SolveResult[]): boolean {
  * Runs each query on several solvers and takes the first decisive answer;
  * the others are cancelled (and restarted). The first solver starts at once,
  * the rest only if it has not answered within `hedgeMs`, so easy queries
- * cost one solver. Solvers skip queries they cannot parse. String
+ * cost one solver. Solvers skip queries they cannot handle. String
  * constraints are where Z3 and cvc5 differ most: each settles queries the
- * other gives up on.
+ * other gives up on. Yices, STP and Kissat join on what they cover (STP and
+ * Kissat: bit-vectors).
  */
 export class SolverPortfolio implements SmtSolver {
-  readonly solvers: Solver[];
+  readonly solvers: PortfolioMember[];
   readonly hedgeMs: number;
   /** after one solver gives up, how long the others may still run */
   readonly graceMs: number;
@@ -409,7 +508,7 @@ export class SolverPortfolio implements SmtSolver {
   readonly wins: Record<string, number> = {};
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(solvers: Solver[], hedgeMs = 50, graceMs = 1000) {
+  constructor(solvers: PortfolioMember[], hedgeMs = 50, graceMs = 1000) {
     if (!solvers.length) throw new Error("empty solver portfolio");
     this.solvers = solvers;
     this.hedgeMs = hedgeMs;
@@ -431,7 +530,7 @@ export class SolverPortfolio implements SmtSolver {
     const text = declarations.join("\n") + "\n" + layers.map((l) => l.join("\n")).join("\n");
     const usable = this.solvers.filter((s) => s.accepts(text));
     return new Promise((resolve, reject) => {
-      const started: Solver[] = [];
+      const started: PortfolioMember[] = [];
       let finished = 0;
       let settled = false;
       let best: SolveResult[] | undefined;
@@ -450,7 +549,7 @@ export class SolverPortfolio implements SmtSolver {
         if (best) resolve(best);
         else reject(errors[0] ?? new Error("no solver accepted the query"));
       };
-      const start = (s: Solver) => {
+      const start = (s: PortfolioMember) => {
         started.push(s);
         s.checkLayers(declarations, layers, vars, opts).then(
           (res) => {
@@ -463,15 +562,20 @@ export class SolverPortfolio implements SmtSolver {
               resolve(res);
             } else {
               if (!best || res.length > best.length) best = res;
-              // one gave up: the others get a grace period, not their whole watchdog
-              grace ??= setTimeout(() => {
-                if (settled) return;
-                for (const o of started) if (o !== s) o.abort();
-              }, opts.timeoutMs ?? this.graceMs);
+              // one gave up: the others get a grace period (one more
+              // budget, theirs if larger), not their whole watchdog
+              const others = usable.filter((o) => o !== s).map((o) => opts.budgets?.[o.kind] ?? 0);
+              grace ??= setTimeout(
+                () => {
+                  if (settled) return;
+                  for (const o of started) if (o !== s) o.abort();
+                },
+                Math.max(opts.timeoutMs ?? this.graceMs, ...others),
+              );
             }
           },
           (e: Error) => {
-            if (!(e instanceof SolverAborted)) errors.push(e);
+            if (!(e instanceof SolverAborted || e instanceof SolverUnsupported)) errors.push(e);
           },
         ).finally(() => {
           finished++;
@@ -493,23 +597,58 @@ export class SolverPortfolio implements SmtSolver {
   }
 }
 
-let cvc5Available: boolean | undefined;
+/** whether each binary runs, probed once */
+const installed = new Map<string, boolean>();
+
+function available(kind: SolverKind, opts: SolverOptions): boolean {
+  if (kind === "z3") return true; // required
+  if (kind === "kissat") return kissatAvailable(opts.kissatPath);
+  const path = SPECS[kind].path(opts);
+  let ok = installed.get(path);
+  if (ok === undefined) installed.set(path, (ok = spawnSync(path, ["--version"], { stdio: "ignore" }).status === 0));
+  return ok;
+}
+
+/** used only when CONCOLIC_SOLVERS names them */
+const OPT_IN: readonly SolverKind[] = ["kissat"];
+
+const member = (kind: SolverKind, opts: SolverOptions): Solver | KissatSolver =>
+  kind === "kissat" ? new KissatSolver(opts) : new Solver({ ...opts, kind });
 
 /**
- * The solver a session uses: Z3, raced against cvc5 when it is installed.
- * CONCOLIC_SOLVERS (e.g. "z3" or "z3,cvc5") overrides the choice.
+ * The installed candidates, in the order CONCOLIC_SOLVERS names them (by
+ * default all but the opt-in ones, in the order given): the first starts each
+ * query, the others join when it takes long. Unless one of `general` (those
+ * that handle every query of this sort) is among them, Z3 goes first.
  */
-export function createSolver(opts: SolverOptions = {}): SmtSolver {
-  const want = (process.env.CONCOLIC_SOLVERS ?? "z3,cvc5").split(",").map((x) => x.trim()) as SolverKind[];
-  const kinds = want.filter((k) => {
-    if (k !== "cvc5") return k === "z3";
-    cvc5Available ??= spawnSync(opts.cvc5Path ?? "cvc5", ["--version"], { stdio: "ignore" }).status === 0;
-    return cvc5Available;
-  });
-  if (kinds.length <= 1) return new Solver({ ...opts, kind: kinds[0] ?? "z3" });
+function portfolio(opts: SolverOptions, candidates: readonly SolverKind[], general: readonly SolverKind[]): SmtSolver {
+  const want = process.env.CONCOLIC_SOLVERS?.split(",").map((x) => x.trim()) ?? candidates.filter((k) => !OPT_IN.includes(k));
+  const kinds = [...new Set(want)].filter((k): k is SolverKind => candidates.includes(k as SolverKind) && available(k as SolverKind, opts));
+  if (!kinds.some((k) => general.includes(k))) kinds.unshift("z3");
+  if (kinds.length === 1) return member(kinds[0]!, opts);
   return new SolverPortfolio(
-    kinds.map((kind) => new Solver({ ...opts, kind })),
+    kinds.map((kind) => member(kind, opts)),
     50,
     opts.timeoutMs ?? 1000,
   );
+}
+
+/**
+ * The solver a session uses for queries in their original theories (strings,
+ * numbers): Z3, raced against cvc5, Yices and STP when installed, each on the
+ * queries it covers. CONCOLIC_SOLVERS (e.g. "z3" or "z3,yices") overrides the
+ * choice, and is the only way to add Kissat.
+ */
+export function createSolver(opts: SolverOptions = {}): SmtSolver {
+  return portfolio(opts, ["z3", "cvc5", "yices", "stp", "kissat"], ["z3", "cvc5"]);
+}
+
+/**
+ * The solver for bit-vector encoded queries (bvenc.ts): Yices, Z3 and STP, as
+ * installed, and Kissat when named. Yices goes first: on the logged corpus it
+ * is several times faster than Z3 and STP. cvc5 is left to the string theory.
+ */
+export function createBvSolver(opts: SolverOptions = {}): SmtSolver {
+  const kinds = ["yices", "z3", "stp", "kissat"] as const;
+  return portfolio(opts, kinds, kinds);
 }

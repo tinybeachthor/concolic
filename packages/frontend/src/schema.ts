@@ -25,10 +25,30 @@ export interface ObjectSchema {
   index?: SchemaNode;
 }
 
+/** a predicate a declared type puts on a value, as TypeScript over `subject` */
+export interface Predicate {
+  subject: string;
+  expr: string;
+}
+
+/** what a branded or template literal type says beyond the base type */
+export interface Refinable {
+  /** predicates every value satisfies */
+  refine?: Predicate[];
+  /** declared predicates that could not be read, for reports */
+  skipped?: string[];
+}
+
 export type SchemaNode =
-  | { kind: "number"; literals?: number[] }
+  | ({ kind: "number"; literals?: number[]; example?: number } & Refinable)
   | { kind: "boolean" }
-  | { kind: "string"; literals?: string[] }
+  | ({
+      kind: "string";
+      literals?: string[];
+      /** regex source every value matches (template literal types) */
+      pattern?: string;
+      example?: string;
+    } & Refinable)
   | ObjectSchema
   | { kind: "array"; element: SchemaNode; maxLength: number }
   /** object union told apart by a literal-typed field */
@@ -128,6 +148,41 @@ export function loadCompilerOptions(file: string, tsconfig?: string): ts.Compile
   return parsed.options;
 }
 
+/** identifiers of a predicate that name no subject */
+const PREDICATE_GLOBALS = new Set(["Number", "String", "Math", "undefined", "NaN", "Infinity"]);
+
+/** the one free name a predicate string talks about */
+export function predicateSubject(expr: string): string | undefined {
+  const sf = ts.createSourceFile("predicate.ts", `(${expr});`, ts.ScriptTarget.Latest, true);
+  const names = new Set<string>();
+  const visit = (n: ts.Node): void => {
+    if (ts.isIdentifier(n)) {
+      const p = n.parent;
+      if (!(ts.isPropertyAccessExpression(p) && p.name === n) && !PREDICATE_GLOBALS.has(n.text)) names.add(n.text);
+    }
+    n.forEachChild(visit);
+  };
+  visit(sf);
+  return names.size === 1 ? [...names][0] : undefined;
+}
+
+const escapeRegex = (s: string) => s.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+
+const PRIMITIVE = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike;
+
+/** a primitive intersected with marker object types: a branded type */
+interface Branded {
+  base: ts.Type;
+  markers: ts.Type[];
+}
+
+function branded(t: ts.Type): Branded | undefined {
+  if (!t.isIntersection()) return undefined;
+  const bases = t.types.filter((u) => u.flags & PRIMITIVE);
+  const markers = t.types.filter((u) => u.flags & ts.TypeFlags.Object);
+  return bases.length === 1 && markers.length === t.types.length - 1 ? { base: bases[0]!, markers } : undefined;
+}
+
 export class SchemaBuilder {
   readonly checker: ts.TypeChecker;
   readonly maxArrayLength: number;
@@ -168,6 +223,10 @@ export class SchemaBuilder {
       }
       return this.buildUnion(rest, t, depth);
     }
+
+    const brand = branded(t);
+    if (brand) return this.refined(this.build(brand.base, depth), brand.markers);
+    if (t.flags & ts.TypeFlags.TemplateLiteral) return this.buildTemplate(t as ts.TemplateLiteralType);
 
     if (t.flags & ts.TypeFlags.NumberLike) {
       return t.isNumberLiteral() ? { kind: "number", literals: [t.value] } : { kind: "number" };
@@ -214,8 +273,103 @@ export class SchemaBuilder {
     return { kind: "object", fields };
   }
 
+  /**
+   * Adds the predicates brand markers declare to a number or string node.
+   * Known brands: ts-refinement's Refined<Base, "predicate"> and ts-refined's
+   * Refined<Base, Predicate class>; other brands only name the base type.
+   */
+  refined(node: SchemaNode, markers: ts.Type[]): SchemaNode {
+    if (node.kind !== "number" && node.kind !== "string") return node;
+    const refine: Predicate[] = [...(node.refine ?? [])];
+    const skipped: string[] = [...(node.skipped ?? [])];
+    const typeOf = (p: ts.Symbol) => this.checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration ?? this.at);
+    for (const marker of markers) {
+      for (const prop of this.checker.getPropertiesOfType(marker)) {
+        if (prop.name.startsWith("__@refinementBrand")) {
+          // the tag type's keys are the predicates
+          for (const tag of this.checker.getPropertiesOfType(typeOf(prop))) {
+            const subject = predicateSubject(tag.name);
+            if (subject) refine.push({ subject, expr: tag.name });
+            else skipped.push(tag.name);
+          }
+        } else if (prop.name === "@tag") {
+          const tag = typeOf(prop);
+          for (const cls of tag.isIntersection() ? tag.types : [tag]) {
+            const test = this.checker.getPropertyOfType(cls, "test");
+            if (!test) continue;
+            const read = this.testPredicate(test.valueDeclaration);
+            if (!read) skipped.push(this.checker.typeToString(cls));
+            else if (read.expr !== "true") refine.push(read);
+          }
+        }
+      }
+    }
+    return { ...node, ...(refine.length ? { refine } : {}), ...(skipped.length ? { skipped } : {}) };
+  }
+
+  /** `test = (a) => expr`, or a method that only returns an expression */
+  testPredicate(decl: ts.Declaration | undefined): Predicate | undefined {
+    if (!decl) return undefined;
+    let fn: ts.ArrowFunction | ts.FunctionExpression | ts.MethodDeclaration | undefined;
+    if (ts.isPropertyDeclaration(decl) && decl.initializer) {
+      const init = decl.initializer;
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) fn = init;
+    } else if (ts.isMethodDeclaration(decl)) fn = decl;
+    const param = fn?.parameters[0];
+    if (!fn?.body || (param && !ts.isIdentifier(param.name))) return undefined;
+    let body: ts.Expression | undefined;
+    if (!ts.isBlock(fn.body)) body = fn.body;
+    else if (fn.body.statements.length === 1) {
+      const s = fn.body.statements[0]!;
+      if (ts.isReturnStatement(s)) body = s.expression;
+    }
+    if (!body) return undefined;
+    const expr = body.getText();
+    if (!param) return expr === "true" ? { subject: "_", expr } : undefined;
+    return { subject: (param.name as ts.Identifier).text, expr };
+  }
+
+  /** the regex a part of a template literal type matches */
+  placeholder(t: ts.Type): string {
+    if (t.isStringLiteral()) return escapeRegex(t.value);
+    if (t.isNumberLiteral()) return escapeRegex(String(t.value));
+    if (t.flags & ts.TypeFlags.BooleanLiteral) return this.checker.typeToString(t);
+    if (t.flags & ts.TypeFlags.Null) return "null";
+    if (t.flags & ts.TypeFlags.Undefined) return "undefined";
+    if (t.isUnion()) return `(?:${t.types.map((u) => this.placeholder(u)).join("|")})`;
+    // canonical decimals: every match is such a number, not every number matches
+    if (t.flags & ts.TypeFlags.Number) return "-?(?:0|[1-9][0-9]*)(?:\\.[0-9]*[1-9])?";
+    if (t.flags & ts.TypeFlags.BigInt) return "-?(?:0|[1-9][0-9]*)";
+    return "[\\s\\S]*";
+  }
+
+  templateBody(t: ts.TemplateLiteralType): string {
+    return t.texts.map((text, i) => escapeRegex(text) + (i < t.types.length ? this.placeholder(t.types[i]!) : "")).join("");
+  }
+
+  buildTemplate(t: ts.TemplateLiteralType): SchemaNode {
+    // `prefix${string}suffix` is three facts a solver reads better than a regex
+    if (t.types.length === 1 && t.types[0]!.flags & ts.TypeFlags.String) {
+      const [head, tail] = [t.texts[0]!, t.texts[1]!];
+      const facts = [
+        ...(head ? [`s.startsWith(${JSON.stringify(head)})`] : []),
+        ...(tail ? [`s.endsWith(${JSON.stringify(tail)})`] : []),
+        ...(head && tail ? [`s.length >= ${head.length + tail.length}`] : []),
+      ];
+      return { kind: "string", ...(facts.length ? { refine: [{ subject: "s", expr: facts.join(" && ") }] } : {}) };
+    }
+    return { kind: "string", pattern: `^${this.templateBody(t)}$` };
+  }
+
   buildUnion(types: ts.Type[], whole: ts.Type, depth: number): SchemaNode {
     if (types.length === 1) return this.build(types[0]!, depth);
+    // a brand over a union (or over boolean) arrives distributed over it
+    const brands = types.map(branded);
+    if (brands.every((b) => b !== undefined)) {
+      return this.refined(this.buildUnion(brands.map((b) => b!.base), whole, depth), brands[0]!.markers);
+    }
+    // `"a" | (string & {})`: the brand only keeps the literal from being absorbed
+    types = types.map((u, i) => brands[i]?.base ?? u);
     if (types.every((u) => u.flags & ts.TypeFlags.BooleanLike)) return { kind: "boolean" };
     if (types.every((u) => u.isStringLiteral())) {
       return { kind: "string", literals: types.map((u) => (u as ts.StringLiteralType).value) };
@@ -270,6 +424,14 @@ export class SchemaBuilder {
           : { kind: "string" });
       }
       if (alts.length > 1) return { kind: "alts", alts };
+      const templates = strs.every((u) => u.isStringLiteral() || u.flags & ts.TypeFlags.TemplateLiteral);
+      if (strs.length === types.length && templates) {
+        const bodies = strs.map((u) =>
+          u.isStringLiteral() ? escapeRegex(u.value) : this.templateBody(u as ts.TemplateLiteralType),
+        );
+        return { kind: "string", pattern: `^(?:${bodies.join("|")})$` };
+      }
+      if (alts.length === 1) return alts[0]!;
     }
     return this.unsupported(whole);
   }
@@ -327,15 +489,41 @@ export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetS
   return { file, exportName: target.exportName, params, line, ...(validators.length ? { validators } : {}) };
 }
 
+/** the schema without declared refinements: base types only */
+export function stripRefinements(node: SchemaNode): SchemaNode {
+  switch (node.kind) {
+    case "number":
+      return { kind: "number", ...(node.literals ? { literals: node.literals } : {}) };
+    case "string":
+      return { kind: "string", ...(node.literals ? { literals: node.literals } : {}) };
+    case "object":
+      return {
+        ...node,
+        fields: node.fields.map((f) => ({ name: f.name, node: stripRefinements(f.node) })),
+        ...(node.index ? { index: stripRefinements(node.index) } : {}),
+      };
+    case "array":
+      return { ...node, element: stripRefinements(node.element) };
+    case "union":
+      return { ...node, variants: node.variants.map((v) => ({ tag: v.tag, node: stripRefinements(v.node) as ObjectSchema })) };
+    case "alts":
+      return { ...node, alts: node.alts.map((a) => stripRefinements(a) as PrimitiveSchema) };
+    case "optional":
+      return { ...node, inner: stripRefinements(node.inner) };
+    default:
+      return node;
+  }
+}
+
 /** Default concrete value for a schema node (absent for optionals). */
 export function defaultValue(node: SchemaNode): unknown {
   switch (node.kind) {
     case "number":
-      return node.literals?.[0] ?? 0;
+      return node.example ?? node.literals?.[0] ?? 0;
     case "boolean":
       return false;
     case "string":
-      return node.literals?.[0] ?? "";
+      return node.example ?? node.literals?.[0] ?? "";
     case "object":
       return node.open ? {} : Object.fromEntries(node.fields.map((f) => [f.name, defaultValue(f.node)]));
     case "array":

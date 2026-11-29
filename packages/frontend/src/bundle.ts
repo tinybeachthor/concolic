@@ -37,7 +37,7 @@ const __isU = (v) => v !== null && typeof v === "object" && v.$undefined === tru
 const __altOf = (node, v) => node.alts.findIndex((a) =>
   a.kind === "boolean" ? typeof v === "boolean"
   : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
-const __dflt = (a) => a.kind === "boolean" ? false : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
+const __dflt = (a) => a.kind === "boolean" ? false : a.example !== undefined ? a.example : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
 // a value outside the schema, passed through as it is
 const __raw = (v) => {
   if (__isU(v)) return undefined;
@@ -52,9 +52,9 @@ let __concrete = null;
 const __c = (name) => __concrete !== null && __concrete.has(name);
 function __sym(node, path, v) {
   switch (node.kind) {
-    case "number": { const x = typeof v === "number" ? v : 0; return __c(path) ? x : __cc.symNumber(path, x); }
+    case "number": { const x = typeof v === "number" ? v : node.example ?? 0; return __c(path) ? x : __cc.symNumber(path, x); }
     case "boolean": return __c(path) ? !!v : __cc.symBool(path, !!v);
-    case "string": { const x = typeof v === "string" ? v : ""; return __c(path) ? x : __cc.symString(path, x); }
+    case "string": { const x = typeof v === "string" ? v : node.example ?? ""; return __c(path) ? x : __cc.symString(path, x); }
     case "object": {
       const src = v !== null && typeof v === "object" ? v : {};
       const o = {};
@@ -272,7 +272,7 @@ const __isU = (v) => v !== null && typeof v === "object" && v.$undefined === tru
 const __altOf = (node, v) => node.alts.findIndex((a) =>
   a.kind === "boolean" ? typeof v === "boolean"
   : (a.kind === "number" ? typeof v === "number" : typeof v === "string") && (!a.literals || a.literals.includes(v)));
-const __dflt = (a) => a.kind === "boolean" ? false : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
+const __dflt = (a) => a.kind === "boolean" ? false : a.example !== undefined ? a.example : a.literals ? a.literals[0] : a.kind === "number" ? 0 : "";
 // a value outside the schema, passed through as it is
 const __raw = (v) => {
   if (__isU(v)) return undefined;
@@ -284,9 +284,9 @@ const __raw = (v) => {
 };
 function __val(node, v) {
   switch (node.kind) {
-    case "number": return typeof v === "number" ? v : 0;
+    case "number": return typeof v === "number" ? v : node.example ?? 0;
     case "boolean": return !!v;
-    case "string": return typeof v === "string" ? v : "";
+    case "string": return typeof v === "string" ? v : node.example ?? "";
     case "object": {
       const src = v !== null && typeof v === "object" ? v : {};
       const o = {};

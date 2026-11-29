@@ -6,8 +6,9 @@ snapshots for speed and an MCP server and library API for guided exploration.
 Status: **M5 Node layer and V8 replay**, plus solver speedups and a CI mode (see "Making solving cheap" and "CI"). Parameters typed as numbers, booleans,
 strings, literal unions, unions of primitive types (`boolean | "lax"`), plain
 objects, arrays, discriminated object unions and optionals (`T | undefined`,
-`T | null`, `x?:`) are symbolic. The explorer solves branch conditions with Z3
-(raced against cvc5 when installed), rebuilds structured inputs from the models,
+`T | null`, `x?:`) are symbolic. The explorer solves branch conditions with Z3,
+racing cvc5, Yices2 and STP against it when installed (see "Solvers"),
+rebuilds structured inputs from the models,
 and reports throws, timeouts and crashes. An operator or an agent steers it
 through the library API or the MCP server: mocks for dependencies, assumptions
 on inputs, a focus range, per-branch exploration, triage, path explanations and
@@ -15,8 +16,10 @@ vitest export. Solved inputs can resume from suspended processes left at
 symbolic branches instead of re-running from the start. Node built-ins are
 shimmed, with file reads and `process.env` as symbolic inputs, and every
 finding is replayed on real Node (V8) to tell bugs from engine artifacts. Types with methods
-(`Map`, `Date`, class instances) and other unions stay concrete. Exploration can start
-from the inputs of passing tests and from validation schemas (zod and similar); see
+(`Map`, `Date`, class instances) and other unions stay concrete. Branded
+primitives and template literal types are symbolic too, and what they declare
+holds for every input (see "Declared refinements"). Exploration can start from
+the inputs of passing tests and from validation schemas (zod and similar); see
 "Starting from tests and validation schemas".
 
 ## Layout
@@ -28,7 +31,7 @@ from the inputs of passing tests and from validation schemas (zod and similar); 
 | `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
-| `packages/core` | ccrun client, SMT translation, Z3 driver, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
+| `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
 | `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, for CI |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles |
@@ -70,14 +73,71 @@ problem, so it is solved as bit-vectors first (see "Making solving cheap").
 
 Each query runs in a fresh solver context (`(reset)`: Z3's string solver slows
 down a lot on state left by earlier queries) with a budget of about 1 s per
-check (`solverTimeoutMs`). The budget is a resource limit (Z3 `rlimit`, cvc5
-`rlimit-per`), so results do not depend on machine load; a wall-clock
-watchdog (10× the budget plus 2 s) restarts a solver that stops counting; in the race, once one solver gives up the others get one more budget of time.
-When `cvc5` is on the PATH, every query goes to both solvers and the first
-decisive answer wins; on string constraints each settles many queries the
-other times out on. Queries using Z3-only syntax (`seq.map` for case mapping,
-`seq.last_indexof`, `bv2int`) go to Z3 alone. `CONCOLIC_SOLVERS=z3` turns the
-race off; `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
+check (`solverTimeoutMs`).
+
+## Solvers
+
+Z3 is required; the others are used when their binary is on the PATH, and
+Kissat only when also named in `CONCOLIC_SOLVERS`. All but Kissat are a process
+reading SMT-LIB on stdin (`packages/core/src/solver.ts`).
+
+| Solver | Binary | Bit-vector queries (the encoded tiers) | Other queries |
+| --- | --- | --- | --- |
+| Z3 | `z3` | yes | all |
+| cvc5 | `cvc5` | no | all but Z3-only syntax (`seq.map` for case mapping, `seq.last_indexof`, `bv2int`) |
+| [Yices2](https://yices.csl.sri.com) | `yices-smt2` | yes, first | booleans, linear integer and real arithmetic, bit-vectors; no strings, and non-linear arithmetic only in builds with MCSAT |
+| [STP](https://stp.github.io) | `stp` | yes | booleans and bit-vectors only |
+| [Kissat](https://github.com/arminbiere/kissat) (opt-in) | `kissat` | yes | booleans and bit-vectors only |
+
+A query goes to the first solver that covers it; if that has not answered after
+50 ms, the others that cover it start too, and the first decisive answer wins.
+Once one gives up, the others get one more budget of time. Bit-vector queries
+start on Yices (then Z3, STP), the rest on Z3 (then cvc5, Yices, STP): cvc5 is
+there for string constraints, where it and Z3 each settle many queries the other
+times out on, while Yices is several times faster than Z3 on the logged
+bit-vector corpus. A solver that finds it cannot do a query after all (Yices on
+non-linear arithmetic) hands it on at once.
+
+Kissat is a SAT solver, so `packages/core/src/bitblast.ts` turns the QF_BV text
+into clauses and `kissat.ts` runs one process per check, with a conflict limit
+as its budget. To add it, name it, as in
+`CONCOLIC_SOLVERS=yices,z3,cvc5,stp,kissat`. Bit-blasting runs on the main
+thread.
+
+STP and Kissat report no unsat cores; their unsat queries count as their own
+core.
+
+The budget of Z3 and cvc5 is a resource limit (Z3 `rlimit`, cvc5 `rlimit-per`),
+so their results do not depend on machine load; a wall-clock watchdog (10× the
+budget plus 2 s) restarts a solver that stops counting, and Kissat likewise,
+past its conflict limit. Yices and STP have no
+per-query limit, so wall-clock time is their budget (3× plus 200 ms). Which
+solver wins a race, and so which model a query gets, can vary between runs.
+
+`CONCOLIC_SOLVERS` picks the solvers and their order, for both kinds of query:
+`z3` turns racing off, `z3,cvc5` leaves out Yices and STP, `z3,yices` starts
+bit-vector queries on Z3. Z3 is added back for a kind of query nothing listed
+covers in full. `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
+
+## Declared refinements
+
+A parameter, field or mocked return type may say more than its base type.
+Exploration treats that as a precondition, like a literal union: every input
+satisfies it, so code only invalid values reach is not explored.
+
+| Type | Read as |
+| --- | --- |
+| `Refined<number, "n >= 0 && n <= 100">` ([ts-refinement](https://github.com/trvswgnr/ts-refinement)) | the predicate, over the one name it uses; nested `Refined`s add up |
+| `Refined<string, NotBlank>` ([ts-refined](https://github.com/jedahu/ts-refined)) | `NotBlank.test`, when it is an expression in the source |
+| `` `ord_${string}` ``, `` `sku-${number}` `` | a prefix and suffix, or a regex (numbers: canonical decimals) |
+| any other brand (`string & { __brand: "id" }`) | the base type |
+
+Predicates are the expressions assumptions take (comparisons, `&&`, `||`,
+`!`, `+ - * %`, `.length`, `startsWith`/`endsWith`/`includes`,
+`/re/.test(x)`, `Number.isInteger`). One that cannot be read, or that no
+value is found for, is left out and listed by `unmodeled()` as
+`unmodeled-refinement`. `typeRefinements: false` (MCP `open_target`:
+`type_refinements`) ignores them all. `examples/refined.ts` shows each kind.
 
 ## Starting from tests and validation schemas
 
@@ -312,8 +372,8 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   finite problem. A string becomes a length plus one 16-bit code unit per
   position; concatenation, `indexOf`, `substr`, `charAt`, comparison,
   `str.from_int`/`str.to_int` and regex membership (an NFA unrolled over the
-  positions) become circuits Z3 bit-blasts. Integer widths follow the value
-  ranges, so arithmetic never wraps and the encoding is exact within the
+  positions) become circuits the solvers bit-blast. Integer widths follow the
+  value ranges, so arithmetic never wraps and the encoding is exact within the
   bounds. On logged queries the median sat answer drops from 24 ms to 5 ms,
   and most queries the string theories give up on (parsers re-reading what a
   serializer wrote) are decided. The large tier caps strings at 24 units;
@@ -322,18 +382,54 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   `CONCOLIC_BV=0`) turns it off.
 - **Core lifting**: a bit-vector unsat core includes the size bounds of its
   variables (the encoding relies on them). Without them it is small, and the
-  string theory often proves it unsat for every size at once (100 ms budget),
-  which settles the item without the bigger tiers.
-- **Two passes**: items are first solved with a short budget (150 ms,
-  `quickTimeoutMs`) and only the tiny and small tiers. One whose query gives
-  up, or is unsat only within those bounds, is `deferred` and retried with
-  the full budget and the large tier once no open item is left, or the
-  first pass has stopped paying off. `explore({ hardPass: false })` skips the
-  second pass.
-- **Optimistic solving** (as in QSYM and Kirenenko): when the full query
-  fails, a model of the flipped branch alone is run once per branch side. It
-  may leave the item's path but often reaches the side from elsewhere; if
-  even the branch alone is unsat, the item is infeasible.
+  string theory often proves it unsat for every size at once, which settles
+  the item without the bigger tiers. Z3 gets 25 ms (it proves most of what
+  it can almost at once), cvc5 100 ms. On 442 logged lifts this took 24% less
+  time than 50 ms for Z3 and proved 196 instead of 197; without cvc5 it took
+  about half the time and proved 149 instead of 153. In an earlier comparison
+  on 474 lifts, 250 ms for cvc5 proved 205 instead of 161 but took 56%
+  longer. A core that did not lift is remembered in the cache, since the same
+  cores come back.
+- **Budgets by likelihood of sat**: items are first solved with a short
+  budget (150 ms, `quickTimeoutMs`) and only the tiny and small tiers. One
+  whose query gives up, or is unsat only within those bounds, is `deferred`
+  and retried with every tier and a middle budget (300 ms,
+  `mediumTimeoutMs`) once no open item is left, or the first pass has stopped
+  paying off. Only what gives up there too gets the full budget, after
+  everything else: in a logged benchmark run no bit-vector sat answer took
+  longer than about 100 ms, so longer solves mostly end in unsat or unknown.
+  On the two cookie round trips, which run out their 60 s, this tries about
+  13% more items for the same coverage, settles about 6% fewer (items still
+  waiting for the full budget stay `deferred`), and an exploration that
+  stops at the plateau may leave a few such items.
+  `explore({ hardPass: false })` skips both retries, `mediumTimeoutMs: 0`
+  the middle one.
+- **Optimistic solving** (as in QSYM and Kirenenko): when the full query is
+  unsat or gives up, a model of the flipped branch alone is run once per
+  branch side. It may leave the item's path (an unsat path cannot be
+  followed) but often reaches the side from elsewhere; if even the branch
+  alone is unsat, the item is infeasible.
+
+- **Leaving loops out** (`packages/core/src/loops.ts`; off by default,
+  `loopFree: true` turns it on): a trace is one path, so a failed query may
+  only mean the loops on it went round the wrong number of times. Before the
+  branch-alone attempt, a side that is still uncovered is asked for without
+  the conditions of the loops on the path (calls made from a loop body count
+  as the loop). Unsat proves the item infeasible, since the query is only
+  weaker; a model is run as a plain input. At most twice per branch side.
+  This does not make exact queries cheaper (dropping loop conditions and
+  then falling back to the full query was slower on the logged corpus), and
+  it cannot add iterations to a value the loop accumulates, such as a
+  running total. Invariants for the integers a loop computes (bounds the
+  path entails, a counter's stride) in place of their terms were tried too
+  and removed: of 29 such queries per benchmark run none gave an input that
+  reached its side. It is off because it does not pay on the benchmarks
+  (stopping at the coverage plateau, one run each way): no added coverage or
+  findings, and the config loader lost 6 branch sides (35 to 29, in each of
+  three runs). Its runs change the search path and the plateau comes before
+  those sides; with a fixed 30 s budget both reach 35. Of 92 attempts, 7
+  took the wanted side and none proved an open item infeasible.
+  `parseDuration` reached its plateau about twice as soon.
 
 - **Gradual refinements** (`packages/core/src/refine.ts`, after the
   refinement types of [Flux](https://flux-rs.github.io/flux/)): each input
@@ -351,33 +447,61 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
      of integers, string equalities and truth of whole conditions. A
      contradiction there is a proof; on the benchmarks this settles about
      half the unsat queries that would otherwise reach a solver.
-  3. *guess*: a witness near the run's values, or a recent solver model, is
-     checked against the "?" constraints by evaluating them
-     (`evaluate.ts`, with SMT-LIB semantics).
-  4. *lazy* (off by default; `refineRounds: 3` turns it on): the solver
+  3. *abstract* (`absint.ts`, integer queries): terms are evaluated over
+     abstract values (numbers as intervals with a congruence, strings as
+     parts with a length range and character sets), so a constraint such as
+     `(name + ";").charCodeAt(k) === 61` says something about `name`. A "?"
+     constraint that can only go the other way is a proof of unsat; one the
+     precise constraints entail is dropped. Each remaining one is also read
+     backwards into necessary facts about its variables (a character at a
+     position, a length range, a residue), which with the ranges `relate`
+     derives can expose further contradictions.
+  4. *guess*: a witness near the run's values, a value that also meets the
+     facts learned backwards, or a recent solver model is checked against the
+     "?" constraints by evaluating them (`evaluate.ts`, with SMT-LIB
+     semantics).
+  5. *lazy* (off by default; `refineRounds: 3` turns it on): the solver
      gets the "?" constraints without the string facts; its model is checked
      against them, moved into the refinements if that keeps the "?"
      constraints true (*repair*), and only violated facts are added (one
      round at most while rounds rarely settle queries). On the benchmarks it
      slowed jshttp/cookie's parser (a round that answers can cost more than
      the full query) and gained one branch side on the config loader.
-  5. *fallback*: the whole minimized query.
+  6. *fallback*: the whole minimized query. The bit-vector encoding also
+     gets the ranges step 3 inferred from the path (`refineHints`), so it
+     builds shorter strings and narrower numbers, and a tier the path rules
+     out (say, a string of at least 5 units in the tiny tier) is skipped.
+     Ranges are never part of the query: its cache key is unchanged, and an
+     unsat core lists the constraints a range follows from.
+
+  Declared refinements and assumptions that are facts about single variables
+  (`n <= 40`, `id.startsWith("ord_")`) are part of the refinements, so they
+  take part in every step; the solver answers for the others.
 
   Unsat is only taken from a subset of the constraints and sat only from a
   model checked against all of them. Bit-vector (bitwise) queries skip the
   pass, and resume queries only drop entailed constraints.
 
+Stochastic local search (a probabilistic solver) does not help here: the
+search finds models but cannot prove unsat, and unsat and unknown queries
+are most of the solver time. Measured on logged queries (Z3 5.1.0),
+`qfbv-sls` and `sls-smt` solved 43 and 46 of 66 satisfiable ones, more slowly
+in total than bit-blasting, which solved all of them; 32 sampled queries that
+had given up turned out unsat given 30 s; and `smt.sls.enable` changed
+nothing measurable.
+
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
-`concretize`, `bv`, `optimistic`, `refine`, `quickTimeoutMs: 0`) for
-comparison;
-`scripts/bench-explore.ts` (`--tests` seeds from `examples/targets.test.ts`)
-measures time to coverage plateau and to findings
-on the examples and jshttp/cookie, and `--compare` prints the difference to
-an earlier run. `scripts/bench-queries.ts` replays logged queries
+`concretize`, `bv`, `optimistic`, `refine`, `refineHints`,
+`quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
+`scripts/bench-explore.ts` measures time to coverage plateau and to findings
+on the examples and jshttp/cookie (`--loop-free` turns that attempt on,
+`--tests` seeds from `examples/targets.test.ts`), and `--compare` prints the
+difference to an earlier run. `scripts/bench-queries.ts` replays logged queries
 (`CONCOLIC_SMT_LOG`) through the string theory and the bit-vector encoding
-and reports time per outcome and any disagreement (a bit-vector model that
-fails the original query, or bit-vector unsat where the string theory finds
-a model); `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
+(`--bv-solver` picks who solves the latter, Kissat included) and reports time per outcome and
+any disagreement (a bit-vector model that fails the original query, or
+bit-vector unsat where the string theory finds a model);
+`packages/core/test/fixtures/queries/corpus.smt2` is such a log.
 
 ## Metrics
 
@@ -385,9 +509,9 @@ a model); `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
 labeled by target (`file#export`): runs and run durations, solver queries by
 solver/outcome/tier and their durations, cache hits, watchdog restarts,
 portfolio wins, findings, V8 replay verdicts, resume results, unmodeled
-operations, seeds (run, skipped, mismatched, answering queries) and test
-capture time, query sizes before slicing, after it and after refinement, the
-refinement loop (`concolic_refine_*`: queries by resolving stage, queries
+operations, loop-free attempts, seeds (run, skipped, mismatched, answering
+queries) and test capture time, query sizes before slicing, after it and
+after refinement, the refinement loop (`concolic_refine_*`: queries by resolving stage, queries
 decided without a solver, time in the pass, atoms by class, "?" atoms and
 undecided checks by op, lazy rounds), explore durations, and
 gauges for covered branch sides, frontier items, live states and
