@@ -141,8 +141,8 @@ export interface SessionOptions {
   /** name assertions and learn from unsat cores (default true) */
   unsatCores?: boolean;
   /**
-   * when a query fails, run a model of the flipped branch alone, once per
-   * branch side (default true)
+   * when a query is unsat or gives up, run a model of the flipped branch
+   * alone, once per branch side (default true)
    */
   optimistic?: boolean;
   /**
@@ -1857,7 +1857,6 @@ export class Session {
     const free = await this.#loopFree(item, base, tr, sort, targetAtom, solver, q.fresh === "unsat");
     if (free === "infeasible") item.status = "infeasible";
     if (free) return free === "infeasible" ? null : free;
-    if (q.fresh === "unsat") return null;
     return this.#optimistic(item, base, tr, sort, targetNode, target, solver);
   }
 
@@ -1958,11 +1957,12 @@ export class Session {
   }
 
   /**
-   * Optimistic solving (QSYM, Kirenenko): when the full query fails, a model
-   * of the flipped branch alone, run as a plain input. It may not follow the
-   * item's prefix, but it reaches the branch's other side from somewhere
-   * else often enough to be worth one run per side. If even the branch alone
-   * is unsat, so is every query containing it: the item is infeasible.
+   * Optimistic solving (QSYM, Kirenenko): when the full query is unsat or
+   * gives up, a model of the flipped branch alone, run as a plain input. It
+   * may not follow the item's prefix (after unsat it cannot), but it reaches
+   * the branch's other side from somewhere else often enough to be worth one
+   * run per side. If even the branch alone is unsat, so is every query
+   * containing it: the item is infeasible.
    */
   async #optimistic(
     item: FrontierItem,

@@ -314,10 +314,11 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   stops at the plateau may leave a few such items.
   `explore({ hardPass: false })` skips both retries, `mediumTimeoutMs: 0`
   the middle one.
-- **Optimistic solving** (as in QSYM and Kirenenko): when the full query
-  fails, a model of the flipped branch alone is run once per branch side. It
-  may leave the item's path but often reaches the side from elsewhere; if
-  even the branch alone is unsat, the item is infeasible.
+- **Optimistic solving** (as in QSYM and Kirenenko): when the full query is
+  unsat or gives up, a model of the flipped branch alone is run once per
+  branch side. It may leave the item's path (an unsat path cannot be
+  followed) but often reaches the side from elsewhere; if even the branch
+  alone is unsat, the item is infeasible.
 
 - **Leaving loops out** (`packages/core/src/loops.ts`; off by default,
   `loopFree: true` turns it on): a trace is one path, so a failed query may
