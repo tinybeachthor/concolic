@@ -276,3 +276,46 @@ describe("retry budgets", () => {
     expect(rep.frontier.deferred).toBe(rep.solver.deferred);
   });
 });
+
+describe("strings of any length", () => {
+  async function explore(body: string, extra: Partial<SessionOptions> = {}) {
+    const file = target(`export function f(s: string) { ${body} }`);
+    const s = await Session.create({ file, exportName: "f", ledgerDir: tmp(), replayOnV8: false, ...extra });
+    try {
+      return await s.explore({ maxRuns: 40 });
+    } finally {
+      await s.close();
+    }
+  }
+
+  // refinement answers some of these by itself: with and without it
+  for (const refine of [true, false]) {
+    const how = refine ? "" : " without refinement";
+    it(`reaches branches that need long strings${how}`, async () => {
+      for (const condition of [
+        `s.length > 30 && s.length < 40 && s.indexOf("k=") > 25`,
+        `s.length > 60 && s.indexOf("#") === 55`,
+        `s.indexOf("!") > 320`,
+      ]) {
+        const rep = await explore(`if (${condition}) return 1; return 0;`, { refine });
+        expect(`${condition}: ${rep.coverage.sidesCovered}/${rep.coverage.sidesTotal}`).toBe(
+          `${condition}: ${rep.coverage.sidesTotal}/${rep.coverage.sidesTotal}`,
+        );
+      }
+    }, 60_000);
+
+    it(`calls infeasible what no length satisfies${how}`, async () => {
+      const rep = await explore(`if (s.indexOf("x") >= 0) { if (!s.includes("x")) return 1; } return 0;`, { refine });
+      expect(rep.frontier.infeasible).toBe(1);
+      expect(rep.frontier.unknown).toBe(0);
+    });
+  }
+
+  it("calls unknown what is unsat within the bounds only, as far as anything shows", async () => {
+    // the solutions are b, bab, babab, ...: none has an even length, which no
+    // bounded or open encoding shows and the string theory does not find
+    const rep = await explore(`if (s + "ab" === "ba" + s) { if (s.length % 2 === 0) return 1; } return 0;`);
+    expect(rep.frontier.infeasible).toBe(0);
+    expect(rep.frontier.unknown).toBe(1);
+  }, 60_000);
+});
