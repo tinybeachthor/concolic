@@ -87,7 +87,7 @@ import {
   type SeedReport,
 } from "./seeds.ts";
 import { rangeSuggestions, schemaSuggestions, type Suggestion } from "./suggest.ts";
-import { BvUnsupported, checkBv } from "./bvenc.ts";
+import { BvUnsupported, checkBv, proveBv } from "./bvenc.ts";
 import { createBvSolver, createSolver, type ModelValue, type SmtSolver, type SolverKind, type SolveResult } from "./solver.ts";
 import { numLit, SmtTranslator, smtVarName, strLit, SymKind, usesBitwise, type NumberSort, type SymTrace, type SymVar } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
@@ -177,8 +177,10 @@ export interface SessionOptions {
   /**
    * Solve as bit-vectors (bounded strings as arrays of code units; see
    * bvenc.ts), with a tiny tier first (strings of at most 4 units, arrays of
-   * at most 3 elements) and the large tier's strings capped at 24 units; the
-   * string theory takes what the encoding does not cover. Default true;
+   * at most 3 elements); the large tier's strings start at 24 units. What is
+   * unsat within these bounds is proven for every length by an open-tail
+   * encoding, or searched by the string theory without them; the string
+   * theory also takes what the encoding does not cover. Default true;
    * CONCOLIC_BV=0 turns it off.
    */
   bv?: boolean;
@@ -242,6 +244,8 @@ export interface SolverStats {
   cacheHits: { exact: number; core: number; lift: number };
   /** checks of bit-vector cores without size bounds (also counted in calls) */
   lifts: { n: number; proven: number; ms: number };
+  /** open-tail checks for strings of every length (also counted in calls) */
+  proofs: { n: number; proven: number; ms: number };
   /** queries sent with variables pinned to their current values */
   concretized: number;
   /** items deferred by the first pass (gave up within its budget) */
@@ -266,6 +270,7 @@ function emptySolverStats(): SolverStats {
     byOutcome: { sat: { n: 0, ms: 0 }, unsat: { n: 0, ms: 0 }, unknown: { n: 0, ms: 0 }, error: { n: 0, ms: 0 } },
     cacheHits: { exact: 0, core: 0, lift: 0 },
     lifts: { n: 0, proven: 0, ms: 0 },
+    proofs: { n: 0, proven: 0, ms: 0 },
     concretized: 0,
     deferred: 0,
     deferredAgain: 0,
@@ -292,6 +297,7 @@ function statsDelta(a: SolverStats, b: SolverStats): SolverStats {
     lift: a.cacheHits.lift - b.cacheHits.lift,
   };
   out.lifts = { n: a.lifts.n - b.lifts.n, proven: a.lifts.proven - b.lifts.proven, ms: a.lifts.ms - b.lifts.ms };
+  out.proofs = { n: a.proofs.n - b.proofs.n, proven: a.proofs.proven - b.proofs.proven, ms: a.proofs.ms - b.proofs.ms };
   out.concretized = a.concretized - b.concretized;
   out.deferred = a.deferred - b.deferred;
   out.deferredAgain = a.deferredAgain - b.deferredAgain;
@@ -668,14 +674,24 @@ const SMALL = { number: 10_000, strLen: 12, chars: ["\\u{20}", "\\u{7e}"] };
 /** Date times in the first two tiers: about 1843 to 2103 */
 const SMALL_TIME = { lo: -4e12, hi: 4.2e12 };
 /**
- * second tier (character bounds are SMT-LIB escapes); as bit-vectors strings
- * stay shorter: past a few dozen units the encoding grows faster than the
- * string theory slows down
+ * second tier (character bounds are SMT-LIB escapes). As bit-vectors strings
+ * start shorter, since solver time grows with them: bvStrLen units, or
+ * bvStrSpare beyond a length the path demands (starting at 32, 40 or 48 units
+ * cost more time and reached no more branches). Being unsat within these
+ * bounds proves nothing about longer strings (see #query).
  */
-const LARGE = { strLen: 256, bvStrLen: 24, chars: ["\\u{0}", "\\u{ffff}"] };
+const LARGE = { strLen: 256, bvStrLen: 24, bvStrSpare: 16, chars: ["\\u{0}", "\\u{ffff}"] };
+/** budget of an open-tail proof: one is found quickly or hardly at all */
+const PROVE_MS = 100;
+
+/** the large tier's bound on a string variable encoded as bit-vectors */
+function largeLength(name: string, narrowed: Hint[]): number {
+  const demanded = Math.max(0, ...narrowed.filter((h) => h.kind === "len" && h.name === name).map((h) => h.lo));
+  return Math.min(LARGE.strLen, Math.max(LARGE.bvStrLen, demanded + LARGE.bvStrSpare));
+}
 
 type VarLike = { name: string; kind: number };
-/** "scope": unsat within the first pass's size bounds only (not a proof) */
+/** "scope": unsat within size bounds only, which is not a proof */
 /**
  * "quick": first pass (short budget, small tier); "medium": a deferred item's
  * first retry (every tier, middle budget); "full": every tier, full budget
@@ -1840,6 +1856,12 @@ export class Session {
    * assumptions and `extra` asserted; small values tried first. With
    * `resumeExtra`, a second, incremental layer adds those constraints (a
    * state's pins and structure). Returns models by variable name.
+   *
+   * "unsat" holds for strings of every length: where only the tiers' size
+   * bounds make a query unsat, an open-tail check has to prove it, or the
+   * string theory gets the query without them, and "scope" comes back when
+   * neither settles it. `pinned`: some of `extra` are guesses, so none of this
+   * is worth doing.
    */
   async #query(
     traceVars: VarLike[],
@@ -1852,6 +1874,7 @@ export class Session {
     mode: SolveMode = "full",
     narrowed: Hint[] = [],
     near?: ReadonlyMap<string, ModelValue>,
+    pinned = false,
   ): Promise<QueryResult> {
     const quick = mode === "quick";
     const budget = quick ? this.opts.quickTimeoutMs : mode === "medium" ? this.opts.mediumTimeoutMs : this.opts.solverTimeoutMs;
@@ -1904,6 +1927,19 @@ export class Session {
       }
       return out;
     };
+    // cores are per number sort: the same text means different things in Int
+    // and Real
+    const scoped = (cs: string[]) => cs.map((c) => `${sort}\u0000${c}`);
+    /** is there any size bound on strings to see past */
+    const strings = !pinned && vars.some((v) => v.kind === SymKind.STR);
+    // the query whatever the strings' lengths: the large tier's other bounds
+    const anyLength = [
+      ...domains,
+      ...vars.flatMap((v) => (v.kind === SymKind.STR ? [] : this.#bounds(v, sort, "large", near?.get(v.name)))),
+      ...assumed,
+      ...extra,
+    ];
+    const proven = async () => this.opts.bv && strings && (await this.#prove(decls, anyLength, solver, budget, scoped));
     const tiers: Tier[] = [...(this.opts.bv ? (["tiny"] as const) : []), "small", ...(quick ? [] : (["large"] as const))];
     for (const tier of tiers) {
       // the path puts a variable outside this tier: nothing to find in it
@@ -1911,7 +1947,7 @@ export class Session {
         if (quick && tier !== "tiny") return { fresh: "scope" };
         continue;
       }
-      const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier, near?.get(v.name)));
+      const bounds = vars.flatMap((v) => this.#bounds(v, sort, tier, near?.get(v.name), narrowed));
       const layer = [...domains, ...bounds, ...assumed, ...extra];
       const layers = [layer];
       // an empty resume layer would re-check the same constraints
@@ -1919,9 +1955,6 @@ export class Session {
       if (resuming) layers.push(resumeExtra!);
 
       // known answers: an unsat core inside this query, or the same query
-      // (cores are per number sort: the same text means different things in
-      // Int and Real)
-      const scoped = (cs: string[]) => cs.map((c) => `${sort}\u0000${c}`);
       const boundSet = new Set(bounds);
       const core = this.#cache.unsatCore(scoped(layer));
       if (core) {
@@ -2000,7 +2033,8 @@ export class Session {
         // encoding needs them). Without them it is small: the string theory
         // often proves it unsat for every size at once, sparing the
         // remaining tiers.
-        if (f!.solver?.endsWith("-bv")) {
+        if (f!.solver?.endsWith("-bv") && !pinned) {
+          if (await proven()) return { fresh: "unsat" };
           const core = f!.core.filter((c) => !boundSet.has(c));
           // the core's own declarations: the same core of another query is
           // the same lift
@@ -2020,7 +2054,94 @@ export class Session {
       if (f!.status === "unknown") return { fresh: "unknown" };
       if (quick && tier !== "tiny") return { fresh: "scope" };
     }
-    return { fresh: "unsat" };
+    // unsat within every tier's size bounds
+    if (!strings || (await proven())) return { fresh: "unsat" };
+    if (mode !== "full") return { fresh: "scope" };
+
+    // the last look: no bound on any string
+    const layers = resumeExtra?.length ? [anyLength, resumeExtra] : [anyLength];
+    const answer = (fresh: Map<string, ModelValue>, resume?: Map<string, ModelValue>): QueryResult => ({
+      fresh: byName(fresh, freshMentioned),
+      ...(resume ? { resume: byName(resume, resumeMentioned) } : {}),
+    });
+    if (this.#cache.unsatCore(scoped(anyLength))) {
+      this.solverStats.cacheHits.core++;
+      metrics.cacheHits.inc({ target: this.target, kind: "core" });
+      return { fresh: "unsat" };
+    }
+    const key = queryKey(decls, anyLength);
+    const known = this.#cache.get(key);
+    if (known && (known.s === "unsat" || (known.s === "unknown" && known.b >= budget) || (known.s === "sat" && layers.length === 1))) {
+      this.solverStats.cacheHits.exact++;
+      metrics.cacheHits.inc({ target: this.target, kind: "exact" });
+      if (known.s !== "sat") return { fresh: known.s === "unsat" ? "unsat" : "scope" };
+      const m = new Map(Object.entries(known.m));
+      return answer(m, resumeExtra ? m : undefined);
+    }
+    this.solverCalls++;
+    const t = performance.now();
+    let res: SolveResult[];
+    try {
+      res = await solver.checkLayers(decls, layers, names, { timeoutMs: budget });
+    } catch (e) {
+      this.solverErrors.push(String((e as Error).message));
+      this.#noteQuery("error", undefined, "unbounded", performance.now() - t);
+      return { fresh: "scope" };
+    }
+    const [f, r] = res;
+    this.#noteQuery(f!.status, f!.solver, "unbounded", performance.now() - t);
+    if (f!.status === "unsat") {
+      if (f!.core?.length) this.#cache.addCore(scoped(f!.core));
+      else this.#cache.set(key, { s: "unsat" });
+      return { fresh: "unsat" };
+    }
+    if (f!.status === "unknown") {
+      this.#cache.set(key, { s: "unknown", b: budget });
+      return { fresh: "scope" };
+    }
+    this.#cache.set(key, { s: "sat", m: Object.fromEntries(f!.model) });
+    if (resumeExtra && !resumeExtra.length) return answer(f!.model, f!.model);
+    return answer(f!.model, r?.status === "sat" ? r.model : undefined);
+  }
+
+  /**
+   * Is the query unsat for strings of every length? An open-tail bit-vector
+   * check (see proveBv) of its constraints without the strings' size bounds;
+   * the core of a proof joins the others.
+   */
+  async #prove(
+    decls: string[],
+    layer: string[],
+    solver: SmtSolver,
+    budget: number,
+    scoped: (cs: string[]) => string[],
+  ): Promise<boolean> {
+    const key = `prove:${queryKey(decls, layer)}`;
+    const ms = Math.min(budget, PROVE_MS);
+    const known = this.#cache.get(key);
+    // ("sat" here: no proof to be had)
+    if (known && (known.s !== "unknown" || known.b >= ms)) return known.s === "unsat";
+    const t = performance.now();
+    let r: SolveResult;
+    try {
+      r = await proveBv(this.#bvFor(solver), decls, layer, { timeoutMs: ms });
+    } catch (e) {
+      if (!(e instanceof BvUnsupported)) this.solverErrors.push(`prove: ${String((e as Error).message)}`);
+      this.#cache.set(key, { s: "sat", m: {} });
+      return false;
+    }
+    this.solverCalls++;
+    this.solverStats.proofs.n++;
+    this.solverStats.proofs.ms += performance.now() - t;
+    this.#noteQuery(r.status, r.solver && `${r.solver}-bv`, "prove", performance.now() - t);
+    if (r.status !== "unsat") {
+      this.#cache.set(key, { s: "unknown", b: ms });
+      return false;
+    }
+    this.solverStats.proofs.proven++;
+    this.#cache.set(key, { s: "unsat" });
+    if (r.core?.length) this.#cache.addCore(scoped(r.core));
+    return true;
   }
 
   /** is `core` unsat without size bounds (string theory, short budgets)? */
@@ -2273,15 +2394,19 @@ export class Session {
     const refining = this.opts.refine && sort !== "BV";
     const opaque = this.#opaqueVars(sliced.assumptions, base.input, sort);
     const near = this.#near(sym.vars);
+    /** the current attempt's pins: a query with one proves nothing by being unsat */
+    let pinning = new Set<string>();
     /** the solver on these constraints: all variables when resuming, else the ones they use */
     const ask = (constraints: string[], used: ReadonlySet<string> | undefined, extra: string[] = [], narrowed: Hint[] = []) => {
+      const pinned = [...constraints, ...extra].some((c) => pinning.has(c));
       const aux = tr.auxFor(constraints);
       const qvars = used && !resumeExtra ? vars.filter((v) => used.has(v.name) || opaque.has(v.name)) : vars;
       const decls = [...qvars.map((v) => this.#declare(v, sort)), ...new Set([...aux.decls, ...auxR.decls])];
       // a range follows from its constraints and the variables' domains
       const domains = narrowed.length ? qvars.flatMap((v) => this.#domain(v, sort)) : [];
       const hints = narrowed.map((h) => ({ ...h, from: [...h.from, ...domains] }));
-      return this.#query(qvars, decls, sort, [...constraints, ...aux.defs, ...extra], resumeExtra, sliced.assumptions, solver, mode, hints, near);
+      const all = [...constraints, ...aux.defs, ...extra];
+      return this.#query(qvars, decls, sort, all, resumeExtra, sliced.assumptions, solver, mode, hints, near, pinned);
     };
     let q!: QueryResult;
     /** unsat without relying on pins */
@@ -2289,6 +2414,7 @@ export class Session {
     let sent = prefix.length + 1;
     for (let i = 0; i < attempts.length; i++) {
       const a = attempts[i]!;
+      pinning = new Set(a.pins.map((p) => p.c));
       if (a.reason) {
         this.solverStats.concretized++;
         metrics.concretized.inc({ target: this.target, reason: a.reason });
@@ -2696,11 +2822,11 @@ export class Session {
   }
 
   /** size limits per solver tier, widened to hold `near` */
-  #bounds(v: VarLike, sort: NumberSort, tier: Tier, near?: ModelValue): string[] {
+  #bounds(v: VarLike, sort: NumberSort, tier: Tier, near?: ModelValue, narrowed: Hint[] = []): string[] {
     const name = smtVarName(v.name);
     if (v.kind === SymKind.STR) {
       const t = tier === "large" ? LARGE : SMALL;
-      let len = tier === "tiny" ? TINY.strLen : tier === "large" && this.opts.bv ? LARGE.bvStrLen : t.strLen;
+      let len = tier === "tiny" ? TINY.strLen : tier === "large" && this.opts.bv ? largeLength(v.name, narrowed) : t.strLen;
       let [lo, hi] = t.chars as [string, string];
       if (typeof near === "string") {
         len = Math.max(len, Math.min(near.length, tier === "large" && !this.opts.bv ? LARGE.strLen : SEED_STR_LEN));

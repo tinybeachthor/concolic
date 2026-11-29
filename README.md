@@ -71,6 +71,8 @@ at growing size bounds (tiers): tiny (strings of at most 4 units, arrays of at
 most 3 elements), small (numbers within ±10,000, printable strings of at most
 12 units), then large (wide numbers, any code unit). Every tier is a bounded
 problem, so it is solved as bit-vectors first (see "Making solving cheap").
+The string bounds only say where inputs are looked for: strings can be of any
+length ("No length limit" below).
 
 Each query runs in a fresh solver context (`(reset)`: Z3's string solver slows
 down a lot on state left by earlier queries) with a budget of about 1 s per
@@ -399,7 +401,7 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
 - **Cache**: answers (models, unknowns with their budget) and unsat cores are
   kept in `.concolic/cache/solver.jsonl` and reused across runs, sessions and
   CI jobs. A query containing a known unsat core is unsat without solving; a
-  core without size bounds also skips the second (large values) tier.
+  core without size bounds also skips the remaining tiers.
 - **Concretization**: variables under number-to-string conversions are
   pinned to their run values first (the full query is the fallback, and a
   pinned unsat proves nothing). With a focus, once it has been reached,
@@ -421,14 +423,30 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   finite problem. A string becomes a length plus one 16-bit code unit per
   position; concatenation, `indexOf`, `substr`, `charAt`, comparison,
   `str.from_int`/`str.to_int` and regex membership (an NFA unrolled over the
-  positions) become circuits the solvers bit-blast. Integer widths follow the
-  value ranges, so arithmetic never wraps and the encoding is exact within the
-  bounds. On logged queries the median sat answer drops from 24 ms to 5 ms,
-  and most queries the string theories give up on (parsers re-reading what a
-  serializer wrote) are decided. The large tier caps strings at 24 units;
-  what the encoding does not cover (`str.replace`, reals, bit-vector
-  numbers) goes to the string theory as before. `bv: false` (or
+  positions) become circuits the solvers bit-blast. Reads at symbolic
+  offsets go through a barrel shifter, and bounded repetitions unroll in
+  space linear in their count. Integer widths follow the value ranges, so
+  arithmetic never wraps and the encoding is exact within the bounds. On
+  logged queries the median sat answer drops from 24 ms to 5 ms, and most
+  queries the string theories give up on (parsers re-reading what a serializer
+  wrote) are decided. What the encoding does not cover (`str.replace`, reals,
+  bit-vector numbers) goes to the string theory. `bv: false` (or
   `CONCOLIC_BV=0`) turns it off.
+- **No length limit**: the tiers' size bounds are where models are searched,
+  not what is claimed. The large tier's strings start at 24 units, or 16 beyond
+  a length the path demands (up to 256); starting at 32 to 48 units cost more
+  time and reached no more branches. An item is `infeasible` only if that holds
+  for strings of every length:
+  1. *open tail*: the first 4 units of each string stay exact, its length is
+     any a JavaScript string can have, and whether a match, comparison or
+     regex succeeds further out is a fresh unknown. Every real string fits
+     this, so unsat is a proof; its size does not depend on lengths, and it
+     gets 100 ms.
+  2. *core lifting* (below).
+  3. the *string theory* with no bound on any string, in the full-budget pass:
+     it finds the strings longer than the tiers hold.
+
+  A query none of these settles is `unknown`.
 - **Core lifting**: a bit-vector unsat core includes the size bounds of its
   variables (the encoding relies on them). Without them it is small, and the
   string theory often proves it unsat for every size at once, which settles

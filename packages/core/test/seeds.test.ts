@@ -23,13 +23,14 @@ const TOKEN = "session:abcdefghijkl#mnopqrstuvwxyz01234";
 const messages = (s: Session) => s.findings().map((f) => f.message);
 
 describe("seeds", () => {
-  it("reaches code behind validation that exploration alone does not", async () => {
+  it("reaches code behind validation from a seed, and a 40-unit token without one", async () => {
     expect(TOKEN.length).toBe(40);
     const plain = await open("session");
     const seeded = await open("session");
     try {
+      // strings have no length limit, so the solver finds such a token too
       await plain.explore({ maxRuns: 40, timeMs: 20_000 });
-      expect(messages(plain)).not.toContain("planted: deep");
+      expect(messages(plain)).toContain("planted: deep");
       const added = await seeded.addSeeds([seed([TOKEN, 1])]);
       expect(added.run).toBe(1);
       expect(added.seeds.mismatches).toEqual([]);
