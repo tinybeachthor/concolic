@@ -29,7 +29,7 @@ holds for every input (see "Declared refinements").
 | `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
-| `packages/core` | ccrun client, SMT translation, solver drivers, input paths/models, assumptions, `Session` |
+| `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
 | `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, for CI |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles |
@@ -75,8 +75,9 @@ check (`solverTimeoutMs`).
 
 ## Solvers
 
-Z3 is required; the others are used when their binary is on the PATH. Each is a
-process reading SMT-LIB on stdin (`packages/core/src/solver.ts`).
+Z3 is required; the others are used when their binary is on the PATH, and
+Kissat only when also named in `CONCOLIC_SOLVERS`. All but Kissat are a process
+reading SMT-LIB on stdin (`packages/core/src/solver.ts`).
 
 | Solver | Binary | Bit-vector queries (the encoded tiers) | Other queries |
 | --- | --- | --- | --- |
@@ -84,6 +85,7 @@ process reading SMT-LIB on stdin (`packages/core/src/solver.ts`).
 | cvc5 | `cvc5` | no | all but Z3-only syntax (`seq.map` for case mapping, `seq.last_indexof`, `bv2int`) |
 | [Yices2](https://yices.csl.sri.com) | `yices-smt2` | yes, first | booleans, linear integer and real arithmetic, bit-vectors; no strings, and non-linear arithmetic only in builds with MCSAT |
 | [STP](https://stp.github.io) | `stp` | yes | booleans and bit-vectors only |
+| [Kissat](https://github.com/arminbiere/kissat) (opt-in) | `kissat` | yes | booleans and bit-vectors only |
 
 A query goes to the first solver that covers it; if that has not answered after
 50 ms, the others that cover it start too, and the first decisive answer wins.
@@ -94,11 +96,19 @@ times out on, while Yices is several times faster than Z3 on the logged
 bit-vector corpus. A solver that finds it cannot do a query after all (Yices on
 non-linear arithmetic) hands it on at once.
 
-STP reports no unsat cores; its unsat queries count as their own core.
+Kissat is a SAT solver, so `packages/core/src/bitblast.ts` turns the QF_BV text
+into clauses and `kissat.ts` runs one process per check, with a conflict limit
+as its budget. To add it, name it, as in
+`CONCOLIC_SOLVERS=yices,z3,cvc5,stp,kissat`. Bit-blasting runs on the main
+thread.
+
+STP and Kissat report no unsat cores; their unsat queries count as their own
+core.
 
 The budget of Z3 and cvc5 is a resource limit (Z3 `rlimit`, cvc5 `rlimit-per`),
 so their results do not depend on machine load; a wall-clock watchdog (10× the
-budget plus 2 s) restarts a solver that stops counting. Yices and STP have no
+budget plus 2 s) restarts a solver that stops counting, and Kissat likewise,
+past its conflict limit. Yices and STP have no
 per-query limit, so wall-clock time is their budget (3× plus 200 ms). Which
 solver wins a race, and so which model a query gets, can vary between runs.
 
@@ -396,7 +406,7 @@ nothing measurable.
 on the examples and jshttp/cookie (`--loop-free` turns that attempt on), and
 `--compare` prints the difference to an earlier run. `scripts/bench-queries.ts` replays logged queries
 (`CONCOLIC_SMT_LOG`) through the string theory and the bit-vector encoding
-(`--bv-solver` picks who solves the latter) and reports time per outcome and
+(`--bv-solver` picks who solves the latter, Kissat included) and reports time per outcome and
 any disagreement (a bit-vector model that fails the original query, or
 bit-vector unsat where the string theory finds a model);
 `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
