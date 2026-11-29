@@ -76,3 +76,23 @@ const Custom = { parse: (v: unknown) => v as number, safeParse: (v: unknown) => 
 export function custom(raw: unknown): number {
   return Custom.safeParse(raw).success ? 1 : 0;
 }
+
+const Input = z.union([z.string(), z.object({ count: z.number().int() })]);
+
+export function either(raw: unknown): string {
+  const v = Input.parse(raw);
+  if (typeof v === "string") {
+    if (v === "all") throw new Error("planted: all");
+    return v;
+  }
+  if (v.count === 4096) throw new Error("planted: count");
+  return String(v.count);
+}
+
+const Booking = z.object({ at: z.date(), seats: z.map(z.string(), z.number().int()), tags: z.set(z.string()) });
+
+export function booking(raw: unknown): number {
+  const b = Booking.parse(raw);
+  if (b.seats.get("window") === 31 && b.tags.has("vip")) throw new Error("planted: booking");
+  return b.at.getTime();
+}

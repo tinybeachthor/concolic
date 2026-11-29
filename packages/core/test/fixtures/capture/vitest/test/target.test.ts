@@ -29,6 +29,6 @@ describe("others", () => {
     await expect(later("")).rejects.toThrow("empty");
   });
   it("unrepresentable", () => {
-    expect(pick({ k: "m", v: new Date(0) as unknown as number })).toBeTruthy();
+    expect(pick({ k: "m", v: new URL("x:y") as unknown as number })).toBeTruthy();
   });
 });

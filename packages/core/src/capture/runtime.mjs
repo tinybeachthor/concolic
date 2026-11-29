@@ -42,7 +42,22 @@ function encode(value, at, seen, budget) {
   if (seen.has(value)) no("a cycle");
   seen.add(value);
   let out;
-  if (Array.isArray(value)) {
+  // by tag, so that those of another realm (jsdom, vm) count
+  const tag = Object.prototype.toString.call(value);
+  const plainClass = (name) => Object.getPrototypeOf(value)?.constructor?.name === name;
+  if (tag === "[object Date]" && plainClass("Date")) {
+    const time = Date.prototype.getTime.call(value);
+    out = { $date: Number.isNaN(time) ? null : time };
+  } else if (tag === "[object Map]" && plainClass("Map")) {
+    out = { $map: [] };
+    for (const [k, v] of Map.prototype.entries.call(value)) {
+      const i = out.$map.length;
+      out.$map.push([encode(k, `${at} key ${i}`, seen, budget), encode(v, `${at} value ${i}`, seen, budget)]);
+    }
+  } else if (tag === "[object Set]" && plainClass("Set")) {
+    out = { $set: [] };
+    for (const v of Set.prototype.values.call(value)) out.$set.push(encode(v, `${at}[${out.$set.length}]`, seen, budget));
+  } else if (Array.isArray(value)) {
     out = [];
     for (let i = 0; i < value.length; i++) out.push(encode(value[i], `${at}[${i}]`, seen, budget));
   } else {

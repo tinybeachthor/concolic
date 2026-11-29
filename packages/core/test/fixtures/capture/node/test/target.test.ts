@@ -29,5 +29,5 @@ test("async", async () => {
 });
 
 test("unrepresentable", () => {
-  assert.ok(pick({ k: "m", v: new Date(0) as unknown as number }));
+  assert.ok(pick({ k: "m", v: new URL("x:y") as unknown as number }));
 });

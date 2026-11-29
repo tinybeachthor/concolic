@@ -64,11 +64,29 @@ export function declaredFor(node: SchemaNode, name: string, sort: NumberSort): D
   return out;
 }
 
+/** the parts of the declared types that no input is generated for */
+export function leftOut(roots: readonly { name: string; node: SchemaNode }[]): string[] {
+  const out = new Set<string>();
+  for (const root of roots) {
+    for (const [node, at] of nodes(root.node, root.name)) {
+      if (node.kind === "unsupported") out.add(`${at}: ${node.tsType}`);
+      for (const type of node.dropped ?? []) out.add(`${at}: ${type}`);
+    }
+  }
+  return [...out];
+}
+
 /** every node of a schema, with a name for reports */
 function* nodes(node: SchemaNode, at: string): Generator<[SchemaNode, string]> {
   yield [node, at];
   if (node.kind === "object") for (const f of node.fields) yield* nodes(f.node, `${at}.${f.name}`);
   else if (node.kind === "array") yield* nodes(node.element, `${at}[]`);
+  else if (node.kind === "tuple") for (const [i, e] of node.elements.entries()) yield* nodes(e, `${at}[${i}]`);
+  else if (node.kind === "set") yield* nodes(node.element, `${at}<>`);
+  else if (node.kind === "map") {
+    yield* nodes(node.key, `${at}<key>`);
+    yield* nodes(node.value, `${at}<value>`);
+  }
   else if (node.kind === "union") for (const v of node.variants) yield* nodes(v.node, at);
   else if (node.kind === "alts") for (const a of node.alts) yield* nodes(a, at);
   else if (node.kind === "optional") yield* nodes(node.inner, at);

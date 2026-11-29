@@ -7,7 +7,7 @@
 // solver query then includes them.
 import ts from "typescript";
 import type { TargetSchema } from "../../frontend/src/index.ts";
-import { nodeForVar } from "./inputs.ts";
+import { isAmbiguousPath, nodeForVar } from "./inputs.ts";
 import type { Atom, NumOp } from "./refine.ts";
 import { LRE_FLAG, RegexUnsupported, regexFlagString, regexTestTerm } from "./regex.ts";
 import { smtVarName, strLit, type NumberSort } from "./sym.ts";
@@ -94,12 +94,18 @@ export function compileAssumption(expr: string, schema: TargetSchema): CompiledA
     if (p === undefined) throw new AssumptionError(`unknown input: ${n.getText(sf)}`);
     const r = nodeForVar(schema, p);
     if (r?.path.role === "length") return useVar(p, "num");
+    // "<map or set>.size" names the size variable
+    const size = p.endsWith(".size") ? `${p.slice(0, -".size".length)}$size` : undefined;
+    if (!r && size && nodeForVar(schema, size)) return useVar(size, "num");
     // "<string>.length"
     if (p.endsWith(".length")) {
       const base = p.slice(0, -".length".length);
       if (nodeForVar(schema, base)?.node.kind === "string") {
         return { s: `(str.len ${useVar(base, "str").s})`, sort: "Num" };
       }
+    }
+    if (!r && isAmbiguousPath(schema, p)) {
+      throw new AssumptionError(`${n.getText(sf)} is typed differently by the alternatives of a union: it cannot be assumed on`);
     }
     if (!r) throw new AssumptionError(`unknown input: ${n.getText(sf)}`);
     switch (r.node.kind) {

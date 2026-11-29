@@ -21,6 +21,8 @@ export interface Seed {
   direct?: boolean;
   /** modules the test replaces with mocks */
   mocks?: string[];
+  /** input.args are as the call passed them: rest arguments not yet gathered */
+  call?: boolean;
 }
 
 /** a seed whose run here did not end as the call did where it came from */
@@ -64,7 +66,11 @@ export function countSkip(skipped: Record<string, number>, reason: string, n = 1
 export function prepareSeeds(schema: TargetSchema, seeds: Seed[], skipped: Record<string, number>): Seed[] {
   const byInput = new Map<string, Seed>();
   const asserted = (s: Seed) => s.direct === true && s.outcome?.status === "throw";
-  for (const seed of seeds) {
+  for (const { call, ...seed } of seeds) {
+    if (call && schema.params.at(-1)?.rest) {
+      const at = schema.params.length - 1;
+      seed.input = { ...seed.input, args: [...seed.input.args.slice(0, at), seed.input.args.slice(at)] };
+    }
     const why = misfitArgs(schema, seed.input.args);
     if (why) {
       countSkip(skipped, why);

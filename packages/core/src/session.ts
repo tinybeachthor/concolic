@@ -31,6 +31,7 @@ import {
   inferNode,
   readTestCalls,
   isUndefinedMarker,
+  markerOf,
   sourceLine,
   staticBranches,
   refineSchema,
@@ -44,7 +45,7 @@ import {
   type TargetSchema,
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
-import { declaredFor, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
+import { declaredFor, leftOut, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
 import { applyModel, isStructuralVar, nodeForVar, valueOfVar, type RunInput } from "./inputs.ts";
 import { findLoops, loopEntries, loopsAt, type LoopAt } from "./loops.ts";
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
@@ -670,6 +671,8 @@ function mediumBudget(o: SessionOptions): number {
 const SEED_STR_LEN = 64;
 /** first solver tier: small numbers and short printable strings */
 const SMALL = { number: 10_000, strLen: 12, chars: ["\\u{20}", "\\u{7e}"] };
+/** Date times in the first two tiers: about 1843 to 2103 */
+const SMALL_TIME = { lo: -4e12, hi: 4.2e12 };
 /**
  * second tier (character bounds are SMT-LIB escapes). As bit-vectors strings
  * start shorter, since solver time grows with them: bvStrLen units, or
@@ -897,6 +900,7 @@ export class Session {
       const { pool, map, mapDir } = await Session.#start(shaped, opts);
       s = new Session(shaped, opts, pool, solver, map, mapDir);
       s.#noteSkipped(skipped);
+      s.#noteLeftOut();
     } catch (e) {
       solver.close();
       throw e;
@@ -921,6 +925,16 @@ export class Session {
       const detail = `${x.at}: ${x.detail}`;
       this.events.set(`unmodeled-refinement|${detail}`, { kind: "unmodeled-refinement", detail, count: 1 });
     }
+  }
+
+  /** types no input is generated for, listed with the unmodeled operations */
+  #noteLeftOut(): void {
+    for (const key of this.events.keys()) if (key.startsWith("unmodeled-type|")) this.events.delete(key);
+    const roots = [
+      ...this.schema.params.map((p) => ({ name: p.name, node: p.node })),
+      ...(this.schema.mocks ?? []).filter((m) => !m.builtin).map((m) => ({ name: `${m.exportName}()`, node: m.returns })),
+    ];
+    for (const detail of leftOut(roots)) this.events.set(`unmodeled-type|${detail}`, { kind: "unmodeled-type", detail, count: 1 });
   }
 
   static async #start(schema: TargetSchema, opts: Opts) {
@@ -987,6 +1001,7 @@ export class Session {
     this.#mapDir = mapDir;
     this.#siteKeys.clear();
     this.schema = schema;
+    this.#noteLeftOut();
     this.#replayBundle = undefined;
     // items that failed under the old bundle may be reachable now
     for (const it of this.items) if (it.status === "diverged" || it.status === "unsupported") it.status = "open";
@@ -1618,7 +1633,10 @@ export class Session {
       }
       const next = rec.decisions[c.depth];
       if (node && next) node = this.#at(node, next[0]);
-      if (!node || node.state || !r.zygote) {
+      // a state at a branch of the harness is partway through building an
+      // input: resumed, it would finish with the old values
+      const harness = next && this.#isHarnessSite(next[0]);
+      if (!node || node.state || !r.zygote || harness) {
         r.zygote?.drop(c.state);
         continue;
       }
@@ -1872,7 +1890,7 @@ export class Session {
         decls.push(this.#declare(v, sort));
       }
     }
-    const domains = vars.flatMap((v) => this.#domain(v, sort));
+    const domains = [...vars.flatMap((v) => this.#domain(v, sort)), ...distinctKeys(vars)];
     const assumed = assumptions.map((a) => a.compiled.smt(sort));
     const names = vars.map((v) => smtVarName(v.name));
     // Only variables the constraints mention take model values; the rest
@@ -2627,7 +2645,7 @@ export class Session {
     const assumed = assumptions.flatMap((a) => a.compiled.atoms(sort) ?? []);
     return new Map(
       vars.map((v) => {
-        const length = nodeForVar(this.schema, v.name)?.path.role === "length";
+        const role = nodeForVar(this.schema, v.name)?.path.role;
         let domain = this.#domainOf(v, sort);
         const kinds = v.kind === SymKind.STR ? ["str", "len"] : v.kind === SymKind.BOOL ? ["bool"] : ["num"];
         const facts = assumed.filter((a) => a.v === v.name && kinds.includes(a.kind));
@@ -2639,8 +2657,8 @@ export class Session {
             kind: v.kind,
             concrete: runValue(v.kind, v.concrete),
             ...(domain ? { domain } : {}),
-            // a length's domain is its bound
-            bound: length ? Infinity : this.opts.numberBound,
+            // a length's, size's or time's domain is its bound
+            bound: role === "length" || role === "size" || role === "time" ? Infinity : this.opts.numberBound,
           },
         ];
       }),
@@ -2740,11 +2758,13 @@ export class Session {
     const base = this.#baseDomain(v, sort);
     const r = nodeForVar(this.schema, v.name);
     const kind = v.kind === SymKind.STR ? "string" : v.kind === SymKind.NUM ? "number" : undefined;
-    if (!r || r.path.role !== "value" || r.node.kind !== kind) return base;
-    let known = this.#declaredTerms.get(r.node);
-    if (!known) this.#declaredTerms.set(r.node, (known = new Map()));
+    // in a union, the declared type of the alternative this variable belongs to
+    const node = r?.node.kind === "alts" ? r.node.alts.find((a) => a.kind === kind) : r?.node;
+    if (!r || r.path.role !== "value" || !node || (node.kind !== "number" && node.kind !== "string") || node.kind !== kind) return base;
+    let known = this.#declaredTerms.get(node);
+    if (!known) this.#declaredTerms.set(node, (known = new Map()));
     const key = `${sort} ${v.name}`;
-    if (!known.has(key)) known.set(key, declaredFor(r.node, v.name, sort));
+    if (!known.has(key)) known.set(key, declaredFor(node, v.name, sort));
     const d = known.get(key);
     return d ? { ...base, smt: d.smt, atoms: d.atoms, ...(d.opaque ? { opaque: true } : {}) } : base;
   }
@@ -2752,7 +2772,9 @@ export class Session {
   #baseDomain(v: VarLike, sort: NumberSort): Domain | undefined {
     const r = nodeForVar(this.schema, v.name);
     if (!r) return undefined;
-    if (r.path.role === "length" && r.node.kind === "array") return { lo: 0, hi: r.node.maxLength };
+    if (r.path.role === "length" && r.node.kind === "array") return { lo: r.node.minLength ?? 0, hi: r.node.maxLength };
+    if (r.path.role === "size" && (r.node.kind === "map" || r.node.kind === "set")) return { lo: 0, hi: r.node.maxLength };
+    if (r.path.role === "time") return { lo: -MAX_TIME, hi: MAX_TIME };
     if (r.path.role === "alt" && r.node.kind === "alts") return { lo: 0, hi: r.node.alts.length - 1 };
     if (r.path.role !== "value") return undefined;
     let node = r.node;
@@ -2787,9 +2809,9 @@ export class Session {
   /** is every value in the hint's range beyond the tier's bounds (widened to `near`) */
   #outside(h: Hint, tier: "tiny" | "small", near?: ModelValue): boolean {
     const number = typeof near === "number" ? near : 0;
-    if (h.kind === "num" && nodeForVar(this.schema, h.name)?.path.role === "length") {
-      return tier === "tiny" && h.lo > Math.max(TINY.arrayLen, number);
-    }
+    const role = h.kind === "num" ? nodeForVar(this.schema, h.name)?.path.role : undefined;
+    if (role === "length" || role === "size") return tier === "tiny" && h.lo > Math.max(TINY.arrayLen, number);
+    if (role === "time") return h.lo > Math.max(SMALL_TIME.hi, number) || h.hi < Math.min(SMALL_TIME.lo, number);
     if (h.kind === "len") {
       const widened = typeof near === "string" ? Math.min(near.length, SEED_STR_LEN) : 0;
       return h.lo > Math.max(tier === "tiny" ? TINY.strLen : SMALL.strLen, widened);
@@ -2819,7 +2841,17 @@ export class Session {
       return [`(<= (str.len ${name}) ${len})`, `(str.in_re ${name} (re.* (re.range "${lo}" "${hi}")))`];
     }
     if (v.kind === SymKind.NUM) {
-      if (nodeForVar(this.schema, v.name)?.path.role === "length") {
+      const role = nodeForVar(this.schema, v.name)?.path.role;
+      if (role === "time") {
+        // the large tier has the domain only: every time a Date can hold
+        if (tier === "large") return [];
+        const value = typeof near === "number" ? near : 0;
+        const [lo, hi] = [Math.min(SMALL_TIME.lo, value), Math.max(SMALL_TIME.hi, value)];
+        const le = sort === "BV" ? "bvsle" : "<=";
+        const lit = (n: number) => (sort === "BV" ? numBV(n) : numInt(n, sort));
+        return [`(and (${le} ${lit(lo)} ${name}) (${le} ${name} ${lit(hi)}))`];
+      }
+      if (role === "length" || role === "size") {
         // a tier bound, not a domain: a core with it holds only in this tier
         if (tier !== "tiny") return [];
         const len = typeof near === "number" ? Math.max(TINY.arrayLen, near) : TINY.arrayLen;
@@ -2845,6 +2877,12 @@ export class Session {
     const all: number[] = [];
     for (let l = f.startLine; l <= f.endLine; l++) all.push(l);
     return all;
+  }
+
+  /** branches the harness takes while it builds inputs (see bundle.ts) */
+  #isHarnessSite(site: string): boolean {
+    const file = this.sites.get(site)?.source?.file ?? "";
+    return decodeURIComponent(file).endsWith("<harness>");
   }
 
   /** branches in dependencies and shims rank below the target's own code */
@@ -3365,7 +3403,7 @@ export class Session {
       ``,
       `it(${JSON.stringify(`finding #${f.id} ${title}`)}, async () => {`,
       ...env,
-      `  await ${this.opts.exportName}(${f.input.args.map(jsLiteral).join(", ")});`,
+      `  await ${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")});`,
       `}${f.kind === "timeout" ? `, ${this.opts.runTimeoutMs * 5}` : ""});`,
       ``,
     );
@@ -3376,6 +3414,28 @@ export class Session {
   }
 }
 
+/** the arguments of the call an input stands for (rest elements one by one) */
+function callArgs(schema: TargetSchema, args: unknown[]): unknown[] {
+  const rest = args[schema.params.length - 1];
+  if (!schema.params.at(-1)?.rest) return args;
+  return [...args.slice(0, schema.params.length - 1), ...(Array.isArray(rest) ? rest : [])];
+}
+
+/** the furthest a Date's time can be from the epoch */
+const MAX_TIME = 8.64e15;
+
+/** the keys of each Map (and primitive elements of each Set) differ */
+function distinctKeys(vars: readonly VarLike[]): string[] {
+  const groups = new Map<string, string[]>();
+  for (const v of vars) {
+    const at = /^(.*)\$key\[\d+\]$/.exec(v.name);
+    // variables of one collection with different sorts are alternatives of one key type
+    if (at) groups.set(`${at[1]} ${v.kind}`, [...(groups.get(`${at[1]} ${v.kind}`) ?? []), smtVarName(v.name)]);
+  }
+  // pair by pair: the bit-vector encoding takes no longer `distinct`
+  return [...groups.values()].flatMap((g) => g.flatMap((a, i) => g.slice(i + 1).map((b) => `(distinct ${a} ${b})`)));
+}
+
 function lexLess(a: number[], b: number[]): boolean {
   for (let i = 0; i < a.length; i++) {
     if (a[i]! < b[i]!) return true;
@@ -3384,9 +3444,14 @@ function lexLess(a: number[], b: number[]): boolean {
   return false;
 }
 
-/** JS source for an input value (the $undefined marker becomes undefined) */
+/** JS source for an input value (markers become what they stand for) */
 export function jsLiteral(v: unknown): string {
   if (isUndefinedMarker(v) || v === undefined) return "undefined";
+  const marker = markerOf(v);
+  const held = marker && (v as Record<string, unknown>)[marker];
+  if (marker === "$date") return `new Date(${held === null ? "NaN" : held})`;
+  if (marker === "$map") return `new Map(${jsLiteral(held)})`;
+  if (marker === "$set") return `new Set(${jsLiteral(held)})`;
   if (Array.isArray(v)) return `[${v.map(jsLiteral).join(", ")}]`;
   if (v !== null && typeof v === "object") {
     const fields = Object.entries(v).map(([k, x]) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}: ${jsLiteral(x)}`);

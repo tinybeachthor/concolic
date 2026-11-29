@@ -56,6 +56,9 @@ describe("validators in a session", () => {
     ["inline", "planted: inline"],
     ["zod3", "planted: zod3"],
     ["viaAjv", "planted: ajv"],
+    ["either", "planted: all"],
+    ["either", "planted: count"],
+    ["booking", "planted: booking"],
     ["typed", "planted: typed"],
   ] as const) {
     it(`reaches the planted bug of ${exportName}()`, async () => {

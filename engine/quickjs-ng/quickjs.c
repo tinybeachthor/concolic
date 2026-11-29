@@ -666,6 +666,8 @@ typedef struct JSMapState {
     uint32_t hash_size; /* must be a power of two */
     uint32_t record_count_threshold; /* count at which a hash table
                                         resize is needed */
+    uint32_t size_sym; /* CONCOLIC: shadow of record_count, 0 if concrete */
+    uint32_t sym_keys; /* CONCOLIC: records whose key has a shadow */
 } JSMapState;
 
 enum
@@ -18164,11 +18166,42 @@ static uint32_t sym_operand(JSContext *ctx, JSValueConst v)
 
 static JSAtom sym_skip_atom = JS_ATOM_NULL;
 
+/* the time of a Date that depends on inputs, or NULL */
+static JSValue *sym_date_slot(JSValueConst v)
+{
+    JSObject *p;
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id != JS_CLASS_DATE || !p->u.object_data.sym)
+        return NULL;
+    return &p->u.object_data;
+}
+
+/* an operator on an object in a symbolic run: converted first, so that what
+   its valueOf returns keeps its shadow */
+#define SYM_OBJECTS(a, b) \
+    (unlikely(sym_active) && (JS_VALUE_GET_TAG(a) == JS_TAG_OBJECT || JS_VALUE_GET_TAG(b) == JS_TAG_OBJECT))
+
 static void sym_checkpoint(JSContext *ctx, JSFunctionBytecode *b,
                            JSStackFrame *sf, JSValue *sp);
 
 /* records that v's symbolic value was used concretely (see sym_pin) */
 static void sym_pin_value(JSContext *ctx, JSValueConst v);
+
+/* the function the harness is about to call with its rest arguments spread,
+   how many there are, and the shadow of that count: OP_rest gives it to the
+   array the function collects them in */
+static const void *sym_rest_func;
+static uint32_t sym_rest_sym;
+static int sym_rest_count;
+
+void JS_SymSetRest(const void *func, uint32_t sym, int count)
+{
+    sym_rest_func = sym ? func : NULL;
+    sym_rest_sym = sym;
+    sym_rest_count = count;
+}
 
 void JS_SymSetSkipFilename(JSContext *ctx, const char *name)
 {
@@ -18225,6 +18258,34 @@ static no_inline void sym_record_event(JSContext *ctx, const char *kind,
     sym_event(kind, detail, line, col);
 }
 
+/* records a condition a native method decides, at the instruction that called
+   it; `tag` (below 64) tells apart the conditions of one method */
+static no_inline void sym_native_branch(JSContext *ctx, uint32_t node,
+                                        int taken, uint32_t tag)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    for (; sf; sf = sf->prev_frame) {
+        JSObject *p;
+        JSFunctionBytecode *b;
+        uint32_t pc;
+        int line, col;
+        if (JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+            continue;
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (!js_class_has_bytecode(p->class_id) || !sf->cur_pc)
+            continue;
+        b = p->u.func.function_bytecode;
+        /* the prelude's own use of a collection is not the target's */
+        if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
+            return;
+        pc = sf->cur_pc - b->byte_code_buf - 1;
+        line = find_line_num(ctx, b, pc, &col);
+        /* no instruction offset reaches this range */
+        sym_branch(line, col, 0x40000000u + pc * 64 + tag, node, taken);
+        return;
+    }
+}
+
 static no_inline void sym_record_branch(JSContext *ctx, JSFunctionBytecode *b,
                                         const uint8_t *insn, JSValueConst v,
                                         int taken)
@@ -18251,6 +18312,8 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
                                          JSValueConst *argv, int flags)
 {
     JSValue ret;
+    /* a Date receiver's time before the method, which may change it */
+    JSValue held = JS_UNDEFINED;
     bool has_sym = false;
     bool is_c = p->class_id == JS_CLASS_C_FUNCTION ||
                 p->class_id == JS_CLASS_C_FUNCTION_DATA ||
@@ -18258,7 +18321,11 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
     if (is_c) {
         has_sym = this_obj.sym != 0;
         for (int i = 0; i < argc && !has_sym; i++)
-            has_sym = argv[i].sym != 0;
+            has_sym = argv[i].sym != 0 || sym_date_slot(argv[i]);
+        if (sym_date_slot(this_obj)) {
+            held = *sym_date_slot(this_obj);
+            has_sym = true;
+        }
     }
     sym_keep_ret = false;
     if (has_sym && p->class_id == JS_CLASS_C_FUNCTION && argc >= 1 && argc <= 4 &&
@@ -18287,6 +18354,7 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
                 if (!modeled || (!node && !sym_model_nopin)) {
                     /* the result depends on symbolic inputs we did not model */
                     sym_pin_value(ctx, this_obj);
+                    sym_pin_value(ctx, held);
                     for (int i = 0; i < argc; i++)
                         sym_pin_value(ctx, argv[i]);
                 }
@@ -18645,6 +18713,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 *sp++ = js_create_array(ctx, n, n ? &argv[i] : NULL);
                 if (unlikely(JS_IsException(sp[-1])))
                     goto exception;
+                if (unlikely(sym_rest_func) &&
+                    JS_VALUE_GET_PTR(sf->cur_func) == sym_rest_func) { /* CONCOLIC */
+                    if (n == sym_rest_count)
+                        sp[-1].sym = sym_rest_sym;
+                    sym_rest_func = NULL;
+                }
             }
             BREAK;
 
@@ -20673,6 +20747,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_pow):
             if (unlikely(sp[-2].sym | sp[-1].sym)) goto sym_binary; /* CONCOLIC */
         binary_arith_slow:
+            if (SYM_OBJECTS(sp[-2], sp[-1])) goto sym_binary; /* CONCOLIC */
             sf->cur_pc = pc;
             if (js_binary_arith_slow(ctx, sp, opcode))
                 goto exception;
@@ -20688,6 +20763,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 tag = JS_VALUE_GET_TAG(op1);
                 if (tag == JS_TAG_INT || JS_TAG_IS_FLOAT64(tag)) {
                 } else {
+                    if (SYM_OBJECTS(sp[-1], sp[-1])) goto sym_unary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_unary_arith_slow(ctx, sp, opcode))
                         goto exception;
@@ -20720,6 +20796,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 neg_fp_res:
                     sp[-1] = js_float64(d);
                 } else {
+                    if (SYM_OBJECTS(sp[-1], sp[-1])) goto sym_unary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_unary_arith_slow(ctx, sp, opcode))
                         goto exception;
@@ -20739,6 +20816,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-1] = js_int32(val + 1);
                 } else {
                 inc_slow:
+                    if (SYM_OBJECTS(sp[-1], sp[-1])) goto sym_unary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_unary_arith_slow(ctx, sp, opcode))
                         goto exception;
@@ -20758,6 +20836,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-1] = js_int32(val - 1);
                 } else {
                 dec_slow:
+                    if (SYM_OBJECTS(sp[-1], sp[-1])) goto sym_unary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_unary_arith_slow(ctx, sp, opcode))
                         goto exception;
@@ -20766,6 +20845,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_post_inc):
             {
+                if (unlikely(sym_active) && JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT) { /* CONCOLIC */
+                    sf->cur_pc = pc;
+                    JSValue prim = JS_ToPrimitive(ctx, sp[-1], HINT_NUMBER);
+                    if (JS_IsException(prim))
+                        goto exception;
+                    set_value(ctx, &sp[-1], prim);
+                }
                 if (unlikely(sp[-1].sym)) goto sym_post; /* CONCOLIC */
                 JSValue op1;
                 int val;
@@ -20786,6 +20872,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_post_dec):
             {
+                if (unlikely(sym_active) && JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT) { /* CONCOLIC */
+                    sf->cur_pc = pc;
+                    JSValue prim = JS_ToPrimitive(ctx, sp[-1], HINT_NUMBER);
+                    if (JS_IsException(prim))
+                        goto exception;
+                    set_value(ctx, &sp[-1], prim);
+                }
                 if (unlikely(sp[-1].sym)) goto sym_post; /* CONCOLIC */
                 JSValue op1;
                 int val;
@@ -20811,6 +20904,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = *pc;
                 pc += 1;
+                if (unlikely(sym_active) && JS_VALUE_GET_TAG(var_buf[idx]) == JS_TAG_OBJECT) { /* CONCOLIC */
+                    sf->cur_pc = pc;
+                    JSValue prim = JS_ToPrimitive(ctx, var_buf[idx], HINT_NUMBER);
+                    if (JS_IsException(prim))
+                        goto exception;
+                    set_value(ctx, &var_buf[idx], prim);
+                }
                 if (unlikely(var_buf[idx].sym)) { /* CONCOLIC */
                     uint32_t sa = sym_is_num_or_bool(var_buf[idx]) ? var_buf[idx].sym : 0;
                     sf->cur_pc = pc;
@@ -20849,6 +20949,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = *pc;
                 pc += 1;
+                if (unlikely(sym_active) && JS_VALUE_GET_TAG(var_buf[idx]) == JS_TAG_OBJECT) { /* CONCOLIC */
+                    sf->cur_pc = pc;
+                    JSValue prim = JS_ToPrimitive(ctx, var_buf[idx], HINT_NUMBER);
+                    if (JS_IsException(prim))
+                        goto exception;
+                    set_value(ctx, &var_buf[idx], prim);
+                }
                 if (unlikely(var_buf[idx].sym)) { /* CONCOLIC */
                     uint32_t sa = sym_is_num_or_bool(var_buf[idx]) ? var_buf[idx].sym : 0;
                     sf->cur_pc = pc;
@@ -20888,6 +20995,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (JS_VALUE_GET_TAG(op1) == JS_TAG_INT) {
                     sp[-1] = js_int32(~JS_VALUE_GET_INT(op1));
                 } else {
+                    if (SYM_OBJECTS(sp[-1], sp[-1])) goto sym_unary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_not_slow(ctx, sp))
                         goto exception;
@@ -20908,6 +21016,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = js_int32(v1 << v2);
                     sp--;
                 } else {
+                    if (SYM_OBJECTS(sp[-2], sp[-1])) goto sym_binary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_binary_logic_slow(ctx, sp, opcode))
                         goto exception;
@@ -20928,6 +21037,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = js_uint32((uint32_t)JS_VALUE_GET_INT(op1) >> v2);
                     sp--;
                 } else {
+                    if (SYM_OBJECTS(sp[-2], sp[-1])) goto sym_binary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_shr_slow(ctx, sp))
                         goto exception;
@@ -20950,6 +21060,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = js_int32((int)JS_VALUE_GET_INT(op1) >> v2);
                     sp--;
                 } else {
+                    if (SYM_OBJECTS(sp[-2], sp[-1])) goto sym_binary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_binary_logic_slow(ctx, sp, opcode))
                         goto exception;
@@ -20967,6 +21078,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = js_int32(JS_VALUE_GET_INT(op1) & JS_VALUE_GET_INT(op2));
                     sp--;
                 } else {
+                    if (SYM_OBJECTS(sp[-2], sp[-1])) goto sym_binary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_binary_logic_slow(ctx, sp, opcode))
                         goto exception;
@@ -20984,6 +21096,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = js_int32(JS_VALUE_GET_INT(op1) | JS_VALUE_GET_INT(op2));
                     sp--;
                 } else {
+                    if (SYM_OBJECTS(sp[-2], sp[-1])) goto sym_binary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_binary_logic_slow(ctx, sp, opcode))
                         goto exception;
@@ -21001,6 +21114,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = js_int32(JS_VALUE_GET_INT(op1) ^ JS_VALUE_GET_INT(op2));
                     sp--;
                 } else {
+                    if (SYM_OBJECTS(sp[-2], sp[-1])) goto sym_binary; /* CONCOLIC */
                     sf->cur_pc = pc;
                     if (js_binary_logic_slow(ctx, sp, opcode))
                         goto exception;
@@ -21021,6 +21135,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = js_bool(JS_VALUE_GET_INT(op1) binary_op JS_VALUE_GET_INT(op2)); \
                     sp--;                                               \
                 } else {                                                \
+                    if (opcode != OP_eq && opcode != OP_neq &&          \
+                        opcode != OP_strict_eq && opcode != OP_strict_neq && \
+                        SYM_OBJECTS(op1, op2))                          \
+                        goto sym_binary;                                \
                     sf->cur_pc = pc;                                    \
                     if (slow_call)                                      \
                         goto exception;                                 \
@@ -21118,9 +21236,24 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         BREAK;
                     }
                 }
-                sa = sym_operand(ctx, sp[-2]);
-                sb = sym_operand(ctx, sp[-1]);
-                if (!(sa && sb)) {
+                if (opcode != OP_add && opcode != OP_eq && opcode != OP_neq &&
+                    opcode != OP_strict_eq && opcode != OP_strict_neq) {
+                    for (int k = -2; k < 0; k++) {
+                        if (JS_VALUE_GET_TAG(sp[k]) != JS_TAG_OBJECT)
+                            continue;
+                        JSValue prim = JS_ToPrimitiveFree(ctx, sp[k], HINT_NUMBER);
+                        if (JS_IsException(prim)) {
+                            sp[k] = JS_UNDEFINED;
+                            goto exception;
+                        }
+                        sp[k] = prim;
+                    }
+                }
+                /* converted objects may turn out to depend on no input */
+                bool any = sp[-2].sym || sp[-1].sym;
+                sa = any ? sym_operand(ctx, sp[-2]) : 0;
+                sb = any ? sym_operand(ctx, sp[-1]) : 0;
+                if (any && !(sa && sb)) {
                     is_eq = opcode == OP_eq || opcode == OP_neq ||
                             opcode == OP_strict_eq || opcode == OP_strict_neq;
                     if (!(is_eq && (sym_eq_is_constant(sp[-2]) ||
@@ -21162,12 +21295,27 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 sp--;
                 if (sop == S_ADD && sym_tag_is_string(JS_VALUE_GET_TAG(sp[-1])))
                     sk = SK_STR;
-                if (sa && sb && sym_is_prim(sp[-1]))
+                if (any && sa && sb && sym_is_prim(sp[-1]))
                     sp[-1].sym = sym_node(sop, sk, sa, sb);
             }
             BREAK;
         sym_unary:
             {
+                sf->cur_pc = pc;
+                if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT) {
+                    JSValue prim = JS_ToPrimitiveFree(ctx, sp[-1], HINT_NUMBER);
+                    if (JS_IsException(prim)) {
+                        sp[-1] = JS_UNDEFINED;
+                        goto exception;
+                    }
+                    sp[-1] = prim;
+                    if (!sp[-1].sym) {
+                        if (opcode == OP_not ? js_not_slow(ctx, sp)
+                                             : js_unary_arith_slow(ctx, sp, opcode))
+                            goto exception;
+                        BREAK;
+                    }
+                }
                 uint32_t sa = sym_is_num_or_bool(sp[-1]) ? sp[-1].sym : 0;
                 if (!sa && sym_is_prim(sp[-1])) {
                     sym_record_event(ctx, "unsupported-operand", "unary on string");
@@ -21251,13 +21399,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         sym_post:
             {
                 uint32_t sa = sym_is_num_or_bool(sp[-1]) ? sp[-1].sym : 0;
+                if (!sa && sym_is_prim(sp[-1]) && sp[-1].sym) {
+                    sym_record_event(ctx, "unsupported-operand", "unary on string");
+                    sym_pin_value(ctx, sp[-1]);
+                }
                 sp[-1].sym = 0;
                 sf->cur_pc = pc;
                 if (js_post_inc_slow(ctx, sp, opcode))
                     goto exception;
-                if (sym_is_prim(sp[-1]))
+                if (sa && sym_is_prim(sp[-1]))
                     sp[-1].sym = sym_node(S_TONUM, SK_NUM, sa, 0);
-                if (sym_is_prim(sp[0]))
+                if (sa && sym_is_prim(sp[0]))
                     sp[0].sym = sym_node(opcode == OP_post_inc ? S_ADD : S_SUB,
                                          SK_NUM, sa, sym_num(1));
                 sp++;
@@ -54237,6 +54389,14 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
     list_add_tail(&mr->hash_link, &s->hash_table[h]);
     list_add_tail(&mr->link, &s->records);
     s->record_count++;
+    if (unlikely(sym_active) && !s->is_weak) { /* CONCOLIC */
+        if (sym_is_prim(mr->key) && mr->key.sym) {
+            sym_pin_value(ctx, mr->key);
+            s->sym_keys++;
+        }
+        if (s->size_sym)
+            s->size_sym = sym_node(S_ADD, SK_NUM, s->size_sym, sym_num(1));
+    }
     if (s->record_count >= s->record_count_threshold) {
         map_hash_resize(ctx, s);
     }
@@ -54268,6 +54428,12 @@ static void map_delete_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)
     if (mr->empty)
         return;
     list_del(&mr->hash_link);
+    if (unlikely(sym_active) && !s->is_weak) { /* CONCOLIC */
+        if (sym_is_prim(mr->key) && mr->key.sym)
+            s->sym_keys--;
+        if (s->size_sym)
+            s->size_sym = sym_node(S_SUB, SK_NUM, s->size_sym, sym_num(1));
+    }
     if (s->is_weak) {
         delete_map_weak_ref(rt, mr);
     } else {
@@ -54296,6 +54462,100 @@ static void map_decref_record(JSRuntime *rt, JSMapRecord *mr)
     }
 }
 
+/* CONCOLIC: comparisons one lookup may add to the path */
+#define SYM_MAP_COMPARISONS 32
+
+/* how keys of different sorts compare without looking at their values */
+static int sym_key_sort(JSValueConst v)
+{
+    uint32_t tag = JS_VALUE_GET_TAG(v);
+    if (tag == JS_TAG_INT)
+        return 1;
+    if (tag == JS_TAG_FLOAT64)
+        return isnan(JS_VALUE_GET_FLOAT64(v)) ? 0 : 1;
+    if (tag == JS_TAG_BOOL)
+        return 2;
+    return sym_tag_is_string(tag) ? 3 : 0;
+}
+
+/* the condition "there is an entry after the first `seen`" of an input
+   collection */
+static void sym_map_more(JSContext *ctx, JSMapState *s, uint32_t seen)
+{
+    sym_native_branch(ctx, sym_node(S_GT, SK_BOOL, s->size_sym, sym_num(seen)),
+                      seen < s->record_count, 33);
+}
+
+/* CONCOLIC: a lookup compares the key with those stored, in order, until one
+   matches. When inputs are involved each comparison is a condition on the
+   path, so that a run can be made to hit another entry, or none. A `query` of
+   an input collection is a loop over it, as far as its size goes: a miss
+   depends on there being no further entry, and one more is tried. Returns
+   whether the key is of a sort that is followed. */
+static bool sym_map_search(JSContext *ctx, JSMapState *s, JSValueConst key, bool query)
+{
+    struct list_head *el;
+    JSMapRecord *found, *mr;
+    int sort, n = 0;
+    bool sized = query && s->size_sym;
+
+    if (!sym_active || s->is_weak)
+        return false;
+    sort = sym_key_sort(key);
+    if (!sort)
+        return false;
+    /* nothing to record: leave the lookup to the caller alone */
+    if (!key.sym && !s->sym_keys && !sized)
+        return true;
+    found = map_find_record(ctx, s, map_normalize_key_const(ctx, key));
+    if (!key.sym && !s->sym_keys)
+        goto missed;
+    for (int record = 0; record < 2; record++) {
+        int j = 0;
+        uint32_t seen = 0;
+        list_for_each(el, &s->records) {
+            mr = list_entry(el, JSMapRecord, link);
+            if (mr->empty)
+                continue;
+            if (record && sized)
+                sym_map_more(ctx, s, seen);
+            seen++;
+            if (sym_key_sort(mr->key) != sort || !(key.sym || mr->key.sym)) {
+                if (mr == found)
+                    break;
+                continue;
+            }
+            if (!record) {
+                n++;
+            } else {
+                uint32_t a = sym_operand(ctx, key), b = sym_operand(ctx, mr->key);
+                if (a && b)
+                    sym_native_branch(ctx, sym_node(S_SEQ, SK_BOOL, a, b), mr == found, j);
+                j++;
+            }
+            if (mr == found)
+                break;
+        }
+        if (!record && n > SYM_MAP_COMPARISONS) {
+            sym_record_event(ctx, "symbolic-key", "a Map or Set lookup among more than 32 keys");
+            sym_pin_value(ctx, key);
+            list_for_each(el, &s->records) {
+                mr = list_entry(el, JSMapRecord, link);
+                if (!mr->empty)
+                    sym_pin_value(ctx, mr->key);
+            }
+            break;
+        }
+    }
+    if (sized && !found && n <= SYM_MAP_COMPARISONS)
+        sym_map_more(ctx, s, s->record_count);
+    return true;
+ missed:
+    if (sized && !found)
+        sym_map_more(ctx, s, s->record_count);
+    return true;
+}
+
 static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
                           int argc, JSValueConst *argv, int magic)
 {
@@ -54308,6 +54568,8 @@ static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     is_set = (magic & MAGIC_SET);
     key = map_normalize_key_const(ctx, argv[0]);
+    if (unlikely(sym_active) && sym_map_search(ctx, s, argv[0], false))
+        sym_keep_ret = true; /* CONCOLIC: followed; a stored value keeps its shadow */
     if (s->is_weak && !is_valid_weakref_target(key))
         return JS_ThrowTypeError(ctx, "invalid value used as %s key", is_set ? "WeakSet" : "WeakMap");
     if (is_set)
@@ -54336,6 +54598,8 @@ static JSValue js_map_get(JSContext *ctx, JSValueConst this_val,
     if (!s)
         return JS_EXCEPTION;
     key = map_normalize_key_const(ctx, argv[0]);
+    if (unlikely(sym_active) && sym_map_search(ctx, s, argv[0], true))
+        sym_keep_ret = true; /* CONCOLIC: followed; a stored value keeps its shadow */
     mr = map_find_record(ctx, s, key);
     if (!mr)
         return JS_UNDEFINED;
@@ -54358,6 +54622,8 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
     if (computed && check_function(ctx, argv[1]))
         return JS_EXCEPTION;
     key = map_normalize_key_const(ctx, argv[0]);
+    if (unlikely(sym_active))
+        sym_map_search(ctx, s, argv[0], false); /* CONCOLIC */
     if (s->is_weak && !is_valid_weakref_target(key))
         return JS_ThrowTypeError(ctx, "invalid value used as WeakMap key");
     mr = map_find_record(ctx, s, key);
@@ -54379,6 +54645,8 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
         }
         mr->value = value;
     }
+    if (unlikely(sym_active) && !s->is_weak)
+        sym_keep_ret = true;
     return js_dup(mr->value);
 }
 
@@ -54392,6 +54660,8 @@ static JSValue js_map_has(JSContext *ctx, JSValueConst this_val,
     if (!s)
         return JS_EXCEPTION;
     key = map_normalize_key_const(ctx, argv[0]);
+    if (unlikely(sym_active) && sym_map_search(ctx, s, argv[0], true))
+        sym_keep_ret = true; /* CONCOLIC: followed; a stored value keeps its shadow */
     mr = map_find_record(ctx, s, key);
     return js_bool(mr != NULL);
 }
@@ -54406,6 +54676,8 @@ static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val,
     if (!s)
         return JS_EXCEPTION;
     key = map_normalize_key_const(ctx, argv[0]);
+    if (unlikely(sym_active) && sym_map_search(ctx, s, argv[0], true))
+        sym_keep_ret = true; /* CONCOLIC: followed; a stored value keeps its shadow */
     mr = map_find_record(ctx, s, key);
     if (!mr)
         return JS_FALSE;
@@ -54426,7 +54698,44 @@ static JSValue js_map_clear(JSContext *ctx, JSValueConst this_val,
         mr = list_entry(el, JSMapRecord, link);
         map_delete_record(ctx->rt, s, mr);
     }
+    s->size_sym = 0; /* CONCOLIC: empty whatever it held */
     return JS_UNDEFINED;
+}
+
+JSValue JS_SymNewCollection(JSContext *ctx, bool is_set, JSValueConst entries)
+{
+    int64_t len;
+    JSValue obj;
+    JSMapState *s;
+
+    if (JS_GetLength(ctx, entries, &len))
+        return JS_EXCEPTION;
+    obj = js_map_constructor(ctx, JS_UNDEFINED, 0, NULL, is_set ? MAGIC_SET : 0);
+    if (JS_IsException(obj))
+        return obj;
+    s = JS_GetOpaque(obj, JS_CLASS_MAP + (is_set ? MAGIC_SET : 0));
+    for (int64_t i = 0; i < len; i++) {
+        JSValue item = JS_GetPropertyInt64(ctx, entries, i);
+        JSValue key = is_set ? js_dup(item) : JS_GetPropertyUint32(ctx, item, 0);
+        JSValue value = is_set ? JS_UNDEFINED : JS_GetPropertyUint32(ctx, item, 1);
+        JSValueConst k = map_normalize_key_const(ctx, key);
+        if (!map_find_record(ctx, s, k)) {
+            JSMapRecord *mr = map_add_record(ctx, s, k);
+            if (mr)
+                mr->value = js_dup(value);
+        }
+        JS_FreeValue(ctx, value);
+        JS_FreeValue(ctx, key);
+        JS_FreeValue(ctx, item);
+    }
+    return obj;
+}
+
+void JS_SymSetSize(JSValueConst collection, uint32_t sym)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(collection);
+    if (p->class_id == JS_CLASS_MAP || p->class_id == JS_CLASS_SET)
+        p->u.map_state->size_sym = sym;
 }
 
 static JSValue js_map_get_size(JSContext *ctx, JSValueConst this_val, int magic)
@@ -54434,7 +54743,14 @@ static JSValue js_map_get_size(JSContext *ctx, JSValueConst this_val, int magic)
     JSMapState *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
     if (!s)
         return JS_EXCEPTION;
-    return js_uint32(s->record_count);
+    {
+        JSValue r = js_uint32(s->record_count);
+        if (unlikely(sym_active) && s->size_sym) { /* CONCOLIC */
+            r.sym = s->size_sym;
+            sym_keep_ret = true;
+        }
+        return r;
+    }
 }
 
 static JSValue js_map_forEach(JSContext *ctx, JSValueConst this_val,
@@ -54445,6 +54761,7 @@ static JSValue js_map_forEach(JSContext *ctx, JSValueConst this_val,
     JSValue ret, args[3];
     struct list_head *el;
     JSMapRecord *mr;
+    uint32_t seen = 0; /* CONCOLIC */
 
     if (!s)
         return JS_EXCEPTION;
@@ -54461,6 +54778,9 @@ static JSValue js_map_forEach(JSContext *ctx, JSValueConst this_val,
     while (el != &s->records) {
         mr = list_entry(el, JSMapRecord, link);
         if (!mr->empty) {
+            if (unlikely(sym_active) && s->size_sym && seen < s->record_count) /* CONCOLIC */
+                sym_native_branch(ctx, sym_node(S_GE, SK_BOOL, sym_num(seen), s->size_sym), 0, 32);
+            seen++;
             mr->ref_count++;
             /* must duplicate in case the record is deleted */
             args[1] = js_dup(mr->key);
@@ -54482,6 +54802,8 @@ static JSValue js_map_forEach(JSContext *ctx, JSValueConst this_val,
             el = el->next;
         }
     }
+    if (unlikely(sym_active) && s->size_sym && seen >= s->record_count) /* CONCOLIC */
+        sym_native_branch(ctx, sym_node(S_GE, SK_BOOL, sym_num(seen), s->size_sym), 1, 32);
     return JS_UNDEFINED;
 }
 
@@ -54632,6 +54954,7 @@ typedef struct JSMapIteratorData {
     JSValue obj;
     JSIteratorKindEnum kind;
     JSMapRecord *cur_record;
+    uint32_t index; /* CONCOLIC: records yielded so far */
 } JSMapIteratorData;
 
 static void js_map_iterator_finalizer(JSRuntime *rt, JSValueConst val)
@@ -54688,6 +55011,7 @@ static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val,
     it->obj = js_dup(this_val);
     it->kind = kind;
     it->cur_record = NULL;
+    it->index = 0;
     JS_SetOpaqueInternal(enum_obj, it);
     return enum_obj;
  fail:
@@ -54721,6 +55045,8 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
     }
     for(;;) {
         if (el == &s->records) {
+            if (unlikely(sym_active) && s->size_sym && it->index >= s->record_count) /* CONCOLIC */
+                sym_iter_done = sym_node(S_GE, SK_BOOL, sym_num(it->index), s->size_sym);
             /* no more record  */
             it->cur_record = NULL;
             JS_FreeValue(ctx, it->obj);
@@ -54737,6 +55063,9 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
         el = mr->link.next;
     }
 
+    if (unlikely(sym_active) && s->size_sym && it->index < s->record_count) /* CONCOLIC */
+        sym_iter_done = sym_node(S_GE, SK_BOOL, sym_num(it->index), s->size_sym);
+    it->index++;
     /* lock the record so that it won't be freed */
     mr->ref_count++;
     it->cur_record = mr;
@@ -58040,6 +58369,45 @@ static __exception int JS_ThisTimeValue(JSContext *ctx, double *valp,
     return -1;
 }
 
+/* CONCOLIC: the shadow a Date gets from the number (or Date) `from`, which
+   gave it the time `time`; 0 if none */
+static uint32_t sym_time_source(JSValueConst from, double time)
+{
+    JSValue *slot = sym_date_slot(from);
+    JSValue v = slot ? *slot : from;
+    double d;
+    if (!v.sym || !sym_is_num_or_bool(v) || sym_kind(v.sym) != SK_NUM || isnan(time))
+        return 0;
+    d = JS_VALUE_GET_TAG(v) == JS_TAG_INT ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v);
+    return d == time ? v.sym : sym_node(S_TRUNC, SK_NUM, v.sym, 0);
+}
+
+/* CONCOLIC: a Euclidean remainder, as a floored division leaves it */
+static uint32_t sym_time_mod(uint32_t t, double m)
+{
+    uint32_t n = sym_num(m);
+    uint32_t r = sym_node(S_MOD, SK_NUM, t, n);
+    return sym_node(S_MOD, SK_NUM, sym_node(S_ADD, SK_NUM, r, n), n);
+}
+
+static uint32_t sym_floor_div(uint32_t x, double m)
+{
+    return sym_node(S_FLOOR, SK_NUM, sym_node(S_DIV, SK_NUM, x, sym_num(m)), 0);
+}
+
+/* CONCOLIC: field 3 (hours) to 7 (weekday) of the time `t` in UTC */
+static uint32_t sym_date_field(uint32_t t, int n)
+{
+    switch (n) {
+    case 3: return sym_floor_div(sym_time_mod(t, 86400000), 3600000);
+    case 4: return sym_floor_div(sym_time_mod(t, 3600000), 60000);
+    case 5: return sym_floor_div(sym_time_mod(t, 60000), 1000);
+    case 6: return sym_time_mod(t, 1000);
+    default: /* 1970-01-01 was a Thursday */
+        return sym_time_mod(sym_node(S_ADD, SK_NUM, sym_floor_div(t, 86400000), sym_num(4)), 7);
+    }
+}
+
 static JSValue JS_SetThisTimeValue(JSContext *ctx, JSValueConst this_val, double v)
 {
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
@@ -58232,7 +58600,17 @@ static JSValue get_date_field(JSContext *ctx, JSValueConst this_val,
     if (magic & 0x100) {    // getYear
         fields[0] -= 1900;
     }
-    return js_number(fields[n]);
+    {
+        JSValue r = js_number(fields[n]);
+        JSValue *slot;
+        /* CONCOLIC: the UTC time of day and weekday are arithmetic on the time */
+        if (unlikely(sym_active) && !is_local && n >= 3 && n <= 7 &&
+            (slot = sym_date_slot(this_val))) {
+            r.sym = sym_date_field(slot->sym, n);
+            sym_keep_ret = true;
+        }
+        return r;
+    }
 }
 
 static JSValue set_date_field(JSContext *ctx, JSValueConst this_val,
@@ -58452,6 +58830,21 @@ has_val:
     rv = js_create_from_ctor(ctx, new_target, JS_CLASS_DATE);
     if (!JS_IsException(rv))
         JS_SetObjectData(ctx, rv, js_float64(val));
+    /* CONCOLIC: constructors bypass sym_call_native, so inputs that are not
+       followed are pinned here */
+    if (unlikely(sym_active) && !JS_IsException(rv) && !JS_IsUndefined(new_target)) {
+        uint32_t source = argc == 1 ? sym_time_source(argv[0], val) : 0;
+        if (source) {
+            JS_VALUE_GET_OBJ(rv)->u.object_data.sym = source;
+        } else {
+            for (i = 0; i < argc; i++) {
+                if (argv[i].sym || sym_date_slot(argv[i])) {
+                    sym_record_event(ctx, "unmodeled-call", "Date");
+                    sym_pin_value(ctx, argv[i]);
+                }
+            }
+        }
+    }
     if (!JS_IsException(rv) && JS_IsUndefined(new_target)) {
         /* invoked as a function, return (new Date()).toString(); */
         JSValue s;
@@ -58988,7 +59381,14 @@ static JSValue js_date_Symbol_toPrimitive(JSContext *ctx, JSValueConst this_val,
     default:
         return JS_ThrowTypeError(ctx, "invalid hint");
     }
-    return JS_ToPrimitive(ctx, obj, hint_num | HINT_FORCE_ORDINARY);
+    {
+        JSValue r = JS_ToPrimitive(ctx, obj, hint_num | HINT_FORCE_ORDINARY);
+        /* CONCOLIC: valueOf's shadow, or none; what toString loses is
+           reported there */
+        if (unlikely(sym_active))
+            sym_keep_ret = true;
+        return r;
+    }
 }
 
 static JSValue js_date_getTimezoneOffset(JSContext *ctx, JSValueConst this_val,
@@ -59014,7 +59414,15 @@ static JSValue js_date_getTime(JSContext *ctx, JSValueConst this_val,
 
     if (JS_ThisTimeValue(ctx, &v, this_val))
         return JS_EXCEPTION;
-    return js_float64(v);
+    {
+        JSValue r = js_float64(v);
+        JSValue *slot;
+        if (unlikely(sym_active) && (slot = sym_date_slot(this_val))) {
+            r.sym = slot->sym;
+            sym_keep_ret = true;
+        }
+        return r;
+    }
 }
 
 static JSValue js_date_setTime(JSContext *ctx, JSValueConst this_val,
@@ -59025,7 +59433,21 @@ static JSValue js_date_setTime(JSContext *ctx, JSValueConst this_val,
 
     if (JS_ThisTimeValue(ctx, &v, this_val) || JS_ToFloat64(ctx, &v, argv[0]))
         return JS_EXCEPTION;
-    return JS_SetThisTimeValue(ctx, this_val, time_clip(v));
+    {
+        double t = time_clip(v);
+        uint32_t source = unlikely(sym_active) ? sym_time_source(argv[0], t) : 0;
+        JSValue r = JS_SetThisTimeValue(ctx, this_val, t);
+        if (unlikely(sym_active) && !JS_IsException(r)) {
+            if (source) {
+                JS_VALUE_GET_OBJ(this_val)->u.object_data.sym = source;
+                r.sym = source;
+            } else {
+                sym_pin_value(ctx, argv[0]);
+            }
+            sym_keep_ret = true;
+        }
+        return r;
+    }
 }
 
 static JSValue js_date_setYear(JSContext *ctx, JSValueConst this_val,
@@ -65710,6 +66132,37 @@ static bool sym_regexp_plain(JSContext *ctx, JSValueConst v)
     return ok;
 }
 
+static bool sym_tests_finite(void *fn)
+{
+    return fn == (void *)js_global_isNaN || fn == (void *)js_global_isFinite ||
+           fn == (void *)js_number_isNaN || fn == (void *)js_number_isFinite;
+}
+
+static bool sym_takes_numbers(void *fn)
+{
+    JSCFunctionType n = { .constructor_or_func = js_number_constructor };
+    JSCFunctionType r = { .f_f = js_math_floor }, c = { .f_f = js_math_ceil };
+    JSCFunctionType t = { .f_f = js_math_trunc }, a = { .f_f = js_math_fabs };
+    JSCFunctionType m = { .generic_magic = js_math_min_max };
+    return fn == (void *)n.generic || fn == (void *)r.generic || fn == (void *)c.generic ||
+           fn == (void *)t.generic || fn == (void *)a.generic || fn == (void *)m.generic ||
+           sym_tests_finite(fn);
+}
+
+/* a number that is an input, or one truncated: neither NaN nor infinite */
+static bool sym_is_finite_input(JSValueConst v)
+{
+    int op, kind;
+    uint32_t a, b, id = v.sym;
+    double c;
+    if (!id || !sym_is_num_or_bool(v))
+        return false;
+    sym_node_info(id, &op, &kind, &a, &b, &c);
+    if (op == S_TRUNC)
+        sym_node_info(a, &op, &kind, &a, &b, &c);
+    return op == S_VAR;
+}
+
 static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
                                  JSValueConst this_obj, int argc,
                                  JSValueConst *argv, JSValueConst ret,
@@ -65728,6 +66181,22 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
         return 0;
     f = p->u.cfunc.c_function;
     magic = p->u.cfunc.magic;
+
+    /* builtins that take numbers see a Date as its time */
+    JSValue times[4];
+    if (argc <= 4 && sym_takes_numbers((void *)f.generic)) {
+        for (int i = 0; i < argc; i++) {
+            JSValue *slot = sym_date_slot(argv[i]);
+            times[i] = slot ? *slot : argv[i];
+        }
+        argv = times;
+        if (sym_tests_finite((void *)f.generic) && argc >= 1 && sym_is_finite_input(argv[0])) {
+            /* inputs are finite, so the answer does not depend on them */
+            *modeled = true;
+            sym_model_nopin = true;
+            return 0;
+        }
+    }
 
     /* String.prototype methods on a string receiver */
     if (sym_tag_is_string(JS_VALUE_GET_TAG(this_obj))) {
@@ -65905,8 +66374,12 @@ void JS_SymSetHostHooks(const SymHostHooks *hooks)
 
 static void sym_pin_value(JSContext *ctx, JSValueConst v)
 {
-    JSValue copy = v;
+    JSValue *slot = sym_date_slot(v);
+    JSValue copy;
     uint32_t c;
+    if (slot)
+        v = *slot;
+    copy = v;
     if (!v.sym || !sym_is_prim(v))
         return;
     copy.sym = 0;
@@ -66005,6 +66478,9 @@ static void sym_collect_slots(JSContext *ctx, SymSlots *ss)
             case JS_CLASS_PROMISE:
                 if (p->u.promise_data)
                     sym_slot(ss, &p->u.promise_data->promise_result);
+                break;
+            case JS_CLASS_DATE:
+                sym_slot(ss, &p->u.object_data);
                 break;
             case JS_CLASS_MAP:
             case JS_CLASS_SET: {
