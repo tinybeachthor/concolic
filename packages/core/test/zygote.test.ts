@@ -26,6 +26,12 @@ describe("zygote", () => {
     expect(r.value).toBe(5);
   });
 
+  it("carries Unicode line separators, which end no protocol line", async () => {
+    const z = await open("add");
+    const r = await z.run({ args: ["a\u2028", "\u2029b"] });
+    expect(r.value).toBe("a\u2028\u2029b");
+  });
+
   it("reports thrown errors", async () => {
     const z = await open("classify");
     expect((await z.run({ args: [-1] })).value).toBe("negative");

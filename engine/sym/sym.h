@@ -97,6 +97,14 @@ extern bool sym_cov_on;
 /* counts one execution of the branch side hashed to `key` */
 void sym_cover(uint32_t key);
 
+/* ---- shape: which way a run went where no input is in sight ------------- */
+/* A parser branches on token kinds: concrete values, picked by earlier
+   symbolic branches. The shape is a fingerprint of the branches on concrete
+   values, in order, taken while sym_cov_on, so the controller can tell inputs
+   the program treats alike from ones that took it somewhere new. */
+/* mixes in one branch side, hashed to `key` */
+void sym_shape_add(uint32_t key);
+
 /* informational: symbolic data was lost or not modeled at line:col */
 void sym_event(const char *kind, const char *detail, int line, int col);
 
@@ -135,8 +143,9 @@ typedef struct SymHostHooks {
 void JS_SymSetHostHooks(const SymHostHooks *hooks);
 
 /* {"vars":[..],"nodes":[..],"strs":[..],"trace":[..],"events":[..],
-    "cov":[..],"truncated":b}; each cov entry is slot * 8 + hit class
-    (1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+ executions) */
+    "cov":[..],"shape":n,"truncated":b}; each cov entry is
+    slot * 8 + hit class (1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+
+    executions) */
 void sym_dump_json(FILE *f);
 
 /* The next time the function object `func` collects its rest arguments,

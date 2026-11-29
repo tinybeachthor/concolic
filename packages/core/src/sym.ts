@@ -63,6 +63,8 @@ export interface SymTrace {
   /** [trace length when recorded, boolean node]: concretizations to keep */
   pins?: [number, number][];
   events: SymEvent[];
+  /** fingerprint of the branches on concrete conditions, in order */
+  shape?: number;
   /** branch sides executed, on symbolic data or not (see sym_dump_json) */
   cov?: number[];
   truncated: boolean;

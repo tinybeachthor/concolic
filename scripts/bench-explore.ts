@@ -3,7 +3,8 @@
 //
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
-//                                 [--no-medium] [--loop-free] [--tests] [--no-resume] [--no-mutate] [--seed N]
+//                                 [--no-medium] [--no-shape] [--loop-free] [--tests] [--no-resume]
+//                                 [--no-mutate] [--seed N]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -35,6 +36,7 @@ const TARGETS: Target[] = [
   ["text.ts", "total"],
   ["text.ts", "strictness"],
   ["node/config.ts", "loadPort"],
+  ["tokens.ts", "parseList"],
   ["tokens-mini.ts", "evaluate"],
   ["real/cookie/harness.ts", "parseCookieTarget"],
   ["real/cookie/harness.ts", "parseSetCookieTarget"],
@@ -78,6 +80,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     refine: !process.argv.includes("--no-refine"),
     refineHints: !process.argv.includes("--no-hints"),
     ...(process.argv.includes("--no-medium") ? { mediumTimeoutMs: 0 } : {}),
+    shapeGuidance: !process.argv.includes("--no-shape"),
     loopFree: process.argv.includes("--loop-free"),
     ...(process.argv.includes("--no-resume") ? { resume: false } : {}),
     mutate: !process.argv.includes("--no-mutate"),

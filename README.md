@@ -34,7 +34,7 @@ the inputs of passing tests and from validation schemas (zod and similar); see
 | `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
 | `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, for CI |
-| `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles |
+| `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles, `examples/real/jsonc-parser` microsoft/node-jsonc-parser (MIT) likewise |
 
 ## How it works
 
@@ -417,6 +417,19 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   The directed strategy ranks by call
   distance to the focus (a name-based call graph of the bundled sources),
   then by line distance.
+- **Run shapes**: the trace only has branches on input data, but a parser
+  branches on token kinds, concrete values that earlier symbolic branches
+  picked, and breadth first alone ends up enumerating its inputs. The engine
+  fingerprints the branches on concrete values, in order (a run's *shape*),
+  so inputs the program treats alike share one. Once coverage stops growing
+  (by default 10 items in a row added none, which also brings deferred items
+  forward), the coverage strategy takes, among items of equal worth on covered
+  sides, those of runs with a new shape first, then those of runs solved from
+  them, up to two generations on, shallowest first. Where those branches never
+  differ between runs, nothing changes. A plateau still counts only branch
+  sides and findings, so on a parser `stopWhen: "plateau"` can stop while new
+  shapes keep coming. On `examples/tokens.ts` the planted bug turns up after
+  about 400 runs, and not in 6,000 with `shapeGuidance: false`.
 - **Workers**: `workers: n` solves and runs `n` items at once, each with its
   own solver, recording results in pick order. Several workers turn
   resuming off.
@@ -560,7 +573,7 @@ had given up turned out unsat given 30 s; and `smt.sls.enable` changed
 nothing measurable.
 
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
-`concretize`, `bv`, `optimistic`, `refine`, `refineHints`,
+`concretize`, `bv`, `optimistic`, `refine`, `refineHints`, `shapeGuidance`,
 `quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
 on the examples and jshttp/cookie (`--loop-free` turns that attempt on,

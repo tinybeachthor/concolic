@@ -150,7 +150,9 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     lines.push(`const __mocks = ${JSON.stringify(mocks)};`);
     lines.push(`let __mockInput = {};`);
     lines.push(`const __mockCalls = {};`);
-    // building inputs is not the target's doing: its branches stay out of coverage
+    // building inputs is not the target's doing: its branches stay out of
+    // coverage and the run's shape (and a resumed run takes other ones here
+    // than a fresh run)
     lines.push(`const __quiet = (make) => { __cc.symCover(false); const v = make(); __cc.symCover(true); return v; };`);
     lines.push(`globalThis.__ccMock = (name) => __quiet(() => {
   const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;

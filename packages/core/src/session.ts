@@ -218,6 +218,14 @@ export interface SessionOptions {
   /** recent solver models tried as candidate answers (default 8) */
   refineCandidates?: number;
   /**
+   * once coverage stops growing, try first the items of runs that went
+   * somewhere new where no input is in sight (branches on concrete values, as
+   * in a parser over token kinds), and of runs solved from those. It reorders
+   * items of equal worth in the coverage strategy; where those branches never
+   * differ between runs it changes nothing. Default true.
+   */
+  shapeGuidance?: boolean;
+  /**
    * once solving alone stalls, also run random changes of earlier inputs
    * between solver items, and keep those that execute a branch side no run has
    * (on input data or not) or hit a new finding (see mutate.ts). Exploration
@@ -415,6 +423,9 @@ interface TreeNode {
   alts?: Map<string, TreeNode>;
 }
 
+/** how many generations after a new shape a run's items still go first */
+const MAX_SHAPE_DISTANCE = 3;
+
 /** a diverged side is retried from later runs reaching it this many times */
 const MAX_SIDE_RETRIES = 2;
 
@@ -462,6 +473,11 @@ export interface RunRecord {
   /** SMT translators by number encoding, created on demand */
   translators: Map<NumberSort, SmtTranslator>;
   sym?: SymTrace;
+  /**
+   * runs solved one after another since a run with a new shape (see
+   * SymTrace.shape): 0 had one itself, MAX_SHAPE_DISTANCE is that or further
+   */
+  shapeDistance: number;
   /** branch sides (see SymTrace.cov) no earlier run had executed */
   newEdges: number;
 }
@@ -835,6 +851,8 @@ export class Session {
   #concreteStale = true;
   // search
   #coveredSides = 0;
+  /** shapes of the runs so far */
+  #shapes = new Set<number>();
   /** branch sides executed by some run (see SymTrace.cov) */
   #edges = new Set<number>();
   // mutation
@@ -945,6 +963,7 @@ export class Session {
       refineRounds: o.refineRounds ?? 0,
       refineHints: o.refineHints ?? true,
       refineCandidates: o.refineCandidates ?? 8,
+      shapeGuidance: o.shapeGuidance ?? true,
       mutate: o.mutate ?? true,
       mutateSeed: o.mutateSeed ?? 1,
       cache: o.cache ?? true,
@@ -1074,8 +1093,9 @@ export class Session {
     this.#map = map;
     this.#mapDir = mapDir;
     this.#siteKeys.clear();
-    // coverage keys name places in the old bundle
+    // coverage keys and shapes name places in the old bundle
     this.#edges.clear();
+    this.#shapes.clear();
     this.#constantsByFile.clear();
     this.schema = schema;
     this.#noteLeftOut();
@@ -1178,6 +1198,10 @@ export class Session {
     metrics.runSeconds.observe({ target: this.target, mode }, r.ms / 1000);
     if (forItem) this.#noteRunTime(r); // the seed run is not typical
     const sym = r.sym;
+    // the first shape is no news: where they are all alike, none ever is
+    const newShape = sym?.shape !== undefined && this.#shapes.size > 0 && !this.#shapes.has(sym.shape);
+    if (sym?.shape !== undefined) this.#shapes.add(sym.shape);
+    const parent = forItem && this.runs[forItem.fromRun]!;
     const rec: RunRecord = {
       id: this.runs.length,
       input: inp,
@@ -1194,6 +1218,7 @@ export class Session {
       t: performance.now() - this.#created,
       sym,
       translators: new Map(),
+      shapeDistance: newShape ? 0 : Math.min(MAX_SHAPE_DISTANCE, (parent?.shapeDistance ?? MAX_SHAPE_DISTANCE) + 1),
       newEdges: 0,
     };
     for (const k of sym?.cov ?? []) {
@@ -3039,21 +3064,26 @@ export class Session {
     exclude?: Set<FrontierItem>,
     status: SideStatus = "open",
     rung?: Rung,
+    stalled = false,
   ): FrontierItem | undefined {
     const uncovered = (it: FrontierItem) => !this.sites.get(it.site)?.covered[it.dir ? 1 : 0];
     const lib = (it: FrontierItem) => (this.#isLibrarySite(it.site) ? 1 : 0);
     const capped = (it: FrontierItem) => ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) >= SIDE_ATTEMPTS ? 1 : 0);
     // uncovered sides first, then the ones guarding more uncovered code
     const value = (it: FrontierItem) => (uncovered(it) ? [0, capped(it), -this.#gain(it.site, it.dir)] : [1, capped(it), 0]);
-    let score: (it: FrontierItem) => number[];
-    if (strategy === "dfs") score = (it) => [-it.depth, -it.id];
-    else if (strategy === "bfs") score = (it) => [it.depth, it.id];
+    // An item ranks by its branch side first, then on its own. A parser has
+    // tens of thousands of items on a few hundred sides, so a side is ranked
+    // once per pick.
+    let rankSide: (it: FrontierItem) => number[] = () => [];
+    let compare: (a: FrontierItem, b: FrontierItem) => number = (a, b) => a.depth - b.depth;
+    if (strategy === "dfs") compare = (a, b) => b.depth - a.depth || b.id - a.id;
+    else if (strategy === "bfs") compare = (a, b) => a.depth - b.depth || a.id - b.id;
     else if (strategy === "directed" && this.focus) {
       // distance in lines to the nearest not-fully-covered focus branch; a
       // cheap stand-in for control-flow distance
       const f = this.focus;
       const targets = this.#focusTargets();
-      score = (it) => {
+      rankSide = (it) => {
         const src = this.sites.get(it.site)?.source;
         // calls away from the focus first, then lines away within the file
         let calls = 1e3;
@@ -3065,19 +3095,34 @@ export class Session {
             if (src.file === f.file) lines = Math.min(...targets.map((t) => Math.abs(t - src.line)));
           }
         }
-        return [calls, lines, lib(it), ...value(it), it.depth];
+        return [calls, lines, lib(it), ...value(it)];
       };
-    } else score = (it) => [lib(it), ...value(it), it.depth];
+    } else {
+      rankSide = (it) => [lib(it), ...value(it)];
+      if (this.opts.shapeGuidance && stalled) {
+        // Coverage has stopped growing, and breadth first alone would now
+        // enumerate a parser's inputs: among sides that are covered already,
+        // extend first the inputs that recently took the target somewhere new
+        // (an uncovered side is a goal of its own)
+        const distance = (it: FrontierItem) => (uncovered(it) ? 0 : this.runs[it.fromRun]!.shapeDistance);
+        compare = (a, b) => distance(a) - distance(b) || a.depth - b.depth;
+      }
+    }
 
+    // indexed by direction, then site
+    const sides = [new Map<string, number[]>(), new Map<string, number[]>()];
     let best: FrontierItem | undefined;
-    let bestScore: number[] = [];
+    let bestSide: number[] = [];
     for (const it of this.items) {
       if (it.status !== status || exclude?.has(it) || (rung !== undefined && (it.rung ?? 1) !== rung)) continue;
       if (skipCovered && !uncovered(it)) continue;
-      const s = score(it);
-      if (!best || lexLess(s, bestScore)) {
+      const known = sides[it.dir ? 1 : 0]!;
+      let side = known.get(it.site);
+      if (!side) known.set(it.site, (side = rankSide(it)));
+      const order = !best ? -1 : side === bestSide ? 0 : lexCompare(side, bestSide);
+      if (order < 0 || (order === 0 && compare(it, best!) < 0)) {
         best = it;
-        bestScore = s;
+        bestSide = side;
       }
     }
     return best;
@@ -3339,7 +3384,7 @@ export class Session {
       const stalled = tried - progressAt >= Math.max(5, Math.floor(plateauRuns / 5));
       const fill = (status: SideStatus, rung?: Rung) => {
         for (let k = batch.size; k < room; k++) {
-          const it = this.#pick(strategy, o.skipCovered, batch, status, rung);
+          const it = this.#pick(strategy, o.skipCovered, batch, status, rung, stalled);
           if (!it) break;
           batch.add(it);
         }
@@ -3725,12 +3770,13 @@ function distinctKeys(vars: readonly VarLike[]): string[] {
   return [...groups.values()].flatMap((g) => g.flatMap((a, i) => g.slice(i + 1).map((b) => `(distinct ${a} ${b})`)));
 }
 
-function lexLess(a: number[], b: number[]): boolean {
+/** orders two ranks of one length, first difference first */
+function lexCompare(a: number[], b: number[]): number {
   for (let i = 0; i < a.length; i++) {
-    if (a[i]! < b[i]!) return true;
-    if (a[i]! > b[i]!) return false;
+    if (a[i]! < b[i]!) return -1;
+    if (a[i]! > b[i]!) return 1;
   }
-  return false;
+  return 0;
 }
 
 /** JS source for an input value (markers become what they stand for) */
@@ -3767,7 +3813,7 @@ function numBV(n: number): string {
 /** what must match between a resumed run and a re-run of the same input */
 function runSignature(r: RunResult): string {
   const trace = (r.sym?.trace ?? []).map((t) => `${t[0]}:${t[1]}:${t[2]}:${t[4]}`).join(" ");
-  return JSON.stringify([r.status, r.value ?? null, r.error?.name ?? null, r.error?.message ?? null, trace]);
+  return JSON.stringify([r.status, r.value ?? null, r.error?.name ?? null, r.error?.message ?? null, trace, r.sym?.shape ?? null]);
 }
 
 /** literal for pinning a variable to its run value, or undefined if inexpressible */

@@ -71,6 +71,7 @@ bool sym_cov_on = false;
 static uint8_t cov_hits[SYM_COV_SIZE];  /* saturating counts by slot */
 static uint16_t cov_used[SYM_COV_SIZE]; /* slots hit, in order of first hit */
 static uint32_t n_cov;
+static uint32_t shape = 0x811c9dc5u; /* FNV-1a over the keys */
 
 static uint32_t push_node(SymOp op, SymKind kind, uint32_t a, uint32_t b, double c)
 {
@@ -214,6 +215,11 @@ void sym_branch(int line, int col, uint32_t pc, uint32_t e, int taken)
     t->pc = pc;
     t->e = e;
     t->taken = taken ? 1 : 0;
+}
+
+void sym_shape_add(uint32_t key)
+{
+    shape = (shape ^ key) * 0x01000193u;
 }
 
 void sym_cover(uint32_t key)
@@ -433,5 +439,6 @@ void sym_dump_json(FILE *f)
         uint32_t slot = cov_used[i];
         fprintf(f, "%s%u", i ? "," : "", slot * 8 + cov_class(cov_hits[slot]));
     }
-    fprintf(f, "],\"truncated\":%s}", truncated ? "true" : "false");
+    fprintf(f, "],\"shape\":%u,\"truncated\":%s}", shape,
+            truncated ? "true" : "false");
 }
