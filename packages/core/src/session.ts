@@ -567,7 +567,7 @@ const LOOP_TRIES = 2;
  * budgets for checking a bit-vector unsat core without size bounds: Z3
  * proves one almost at once or not at all, cvc5 often needs longer
  */
-const LIFT_MS = { z3: 50, cvc5: 100 };
+const LIFT_MS = { z3: 25, cvc5: 100 };
 
 /** the middle budget, or 0 where it would not lie between the other two */
 function mediumBudget(o: SessionOptions): number {
