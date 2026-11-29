@@ -51,6 +51,7 @@ export const metrics = {
   v8Replays: counter("concolic_v8_replays_total", "Findings replayed on Node (V8), by verdict.", ["target", "verdict"]),
   resumes: counter("concolic_resume_total", "Resume attempts from suspended states, by result.", ["target", "result"]),
   unmodeled: counter("concolic_unmodeled_events_total", "Symbolic data lost to unmodeled operations.", ["target", "kind"]),
+  mutants: counter("concolic_mutants_total", "Mutated inputs run, by whether they did something new and were run again traced.", ["target", "result"]),
   optimistic: counter(
     "concolic_optimistic_queries_total",
     "Queries for a flipped branch alone, after the full query was unsat or gave up (result: sat, unsat, scope, unknown, error).",

@@ -229,6 +229,10 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
           .enum(["auto", "on", "off"])
           .optional()
           .describe("resume solved inputs from suspended states instead of re-running (default auto: on while it is faster)"),
+        mutate: z
+          .boolean()
+          .optional()
+          .describe("once solving stalls, also run random changes of earlier inputs (default true); false stops sooner"),
         validators: z
           .boolean()
           .optional()
@@ -248,6 +252,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         typeRefinements: a.type_refinements,
         runTimeoutMs: a.run_timeout_ms,
         resume: a.resume === "on" ? true : a.resume === "off" ? false : "auto",
+        mutate: a.mutate ?? opts.sessionDefaults?.mutate,
         validators: a.validators,
       });
       const s = session;
@@ -270,7 +275,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
     "explore",
     {
       description:
-        "Run concolic exploration until the frontier is exhausted or a budget runs out. Strategy defaults to 'directed' when a focus is set, else 'coverage'. until='plateau' also stops once runs stop adding coverage or findings.",
+        "Run concolic exploration until the frontier is exhausted or a budget runs out. Strategy defaults to 'directed' when a focus is set, else 'coverage'. until='plateau' also stops once runs stop adding coverage or findings (unless the target was opened with mutate: false, mutated inputs get a turn first, and it stops once they find nothing new either).",
       inputSchema: {
         strategy: z.enum(["coverage", "directed", "dfs", "bfs"]).optional(),
         max_runs: z.number().int().positive().optional().describe("default 200"),

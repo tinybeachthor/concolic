@@ -3,7 +3,7 @@
 //
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
-//                                 [--no-medium] [--loop-free] [--tests]
+//                                 [--no-medium] [--loop-free] [--tests] [--no-resume] [--no-mutate] [--seed N]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -35,6 +35,7 @@ const TARGETS: Target[] = [
   ["text.ts", "total"],
   ["text.ts", "strictness"],
   ["node/config.ts", "loadPort"],
+  ["tokens-mini.ts", "evaluate"],
   ["real/cookie/harness.ts", "parseCookieTarget"],
   ["real/cookie/harness.ts", "parseSetCookieTarget"],
   ["real/cookie/harness.ts", "roundTripCookie"],
@@ -48,6 +49,10 @@ export interface TargetResult {
   stopped?: string;
   sidesCovered: number;
   sidesTotal: number;
+  /** branch sides executed, on input data or not (absent in older results) */
+  edges?: number;
+  /** mutated inputs run and kept (absent with --no-mutate) */
+  mutation?: { run: number; kept: number };
   /** elapsed ms when coverage last grew */
   plateauMs: number;
   /** finding key -> elapsed ms when first seen */
@@ -74,6 +79,9 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     refineHints: !process.argv.includes("--no-hints"),
     ...(process.argv.includes("--no-medium") ? { mediumTimeoutMs: 0 } : {}),
     loopFree: process.argv.includes("--loop-free"),
+    ...(process.argv.includes("--no-resume") ? { resume: false } : {}),
+    mutate: !process.argv.includes("--no-mutate"),
+    mutateSeed: Number(arg("--seed") ?? 1),
   });
   try {
     if (capture) await s.seedFromTests({ capture });
@@ -98,6 +106,8 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
       stopped: rep.stopped,
       sidesCovered: rep.coverage.sidesCovered,
       sidesTotal: rep.coverage.sidesTotal,
+      edges: s.mutationStats.edges,
+      ...(rep.mutation ? { mutation: { run: rep.mutation.run, kept: rep.mutation.kept } } : {}),
       plateauMs: curve.at(-1)?.[0] ?? 0,
       findings,
       curve,
@@ -122,6 +132,7 @@ function summary(r: TargetResult): string {
     `plateau ${fmtMs(r.plateauMs)}`.padEnd(14),
     `stop ${fmtMs(r.elapsedMs)} ${r.stopped ?? ""}`.padEnd(18),
     `runs ${r.runs}`.padEnd(10),
+    `edges ${r.edges} findings ${Object.keys(r.findings).length}${r.mutation ? ` mutants ${r.mutation.run} kept ${r.mutation.kept}` : ""}`,
     `solver ${fmtMs(Math.round(r.solver.ms))} (${r.solver.calls}: sat ${o.sat.n}, unsat ${o.unsat.n}, unknown ${o.unknown.n} = ${fmtMs(Math.round(o.unknown.ms))})`,
   ].join(" ");
 }
