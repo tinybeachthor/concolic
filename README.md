@@ -285,7 +285,7 @@ in `packages/frontend/shims`:
 | `path`, `buffer`, `events` | npm polyfills (`path-browserify`, `buffer`, `events`) |
 | `util`, `assert`, `os`, `timers`, `url` | small shims (`format`, `inspect`, `strictEqual`, ...) |
 | `fs`, `fs/promises` | reads of files the run has not written are inputs: each read is an optional string (`fs.readFile()#k`, absent = `ENOENT`), each `existsSync` a boolean; writes go to an in-memory map |
-| `process` | stand-in; each `process.env` key read is an optional string (`process.env.KEY`); `process.exit()` throws `ProcessExit` |
+| `process` | stand-in; each `process.env` key read is an optional string (`process.env.KEY`), and so is whether it is set (`"KEY" in process.env`); `process.exit()` throws `ProcessExit` |
 | anything else (`http`, `crypto`, ...) | loads, but using it throws `concolic: node:<name> is not available` |
 
 Time is virtual and deterministic: `Date.now()` and `performance.now()` advance
