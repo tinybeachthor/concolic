@@ -1,7 +1,7 @@
 // Client for the ccrun host. A Zygote is one ccrun process that has loaded a
 // target bundle; every run() forks it, so runs are isolated and cheap.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { SymTrace } from "./sym.ts";
 
@@ -49,6 +49,26 @@ export interface RunOptions {
 
 export const DEFAULT_CCRUN = fileURLToPath(new URL("../../../build/ccrun", import.meta.url));
 
+/**
+ * Calls `line` with each line of the host's output. Only "\n" ends one:
+ * node:readline also splits at U+2028 and U+2029, which the host writes as
+ * they are inside JSON strings, and a result cut in two never arrives.
+ */
+function eachLine(output: Readable, line: (s: string) => void): void {
+  let parts: string[] = [];
+  output.setEncoding("utf8");
+  output.on("data", (chunk: string) => {
+    let start = 0;
+    for (let end = chunk.indexOf("\n"); end >= 0; end = chunk.indexOf("\n", start)) {
+      parts.push(chunk.slice(start, end));
+      line(parts.join(""));
+      parts = [];
+      start = end + 1;
+    }
+    if (start < chunk.length) parts.push(chunk.slice(start));
+  });
+}
+
 interface Pending {
   resolve: (r: RunResult) => void;
   reject: (e: Error) => void;
@@ -74,7 +94,6 @@ export class Zygote {
     const args = [bundlePath];
     if (opts.memMb) args.push("--mem-mb", String(opts.memMb));
     const proc = spawn(opts.ccrunPath ?? DEFAULT_CCRUN, args, { stdio: "pipe" });
-    const lines = createInterface({ input: proc.stdout });
     let stderr = "";
     proc.stderr.on("data", (d) => (stderr += d));
 
@@ -86,7 +105,7 @@ export class Zygote {
         if (!z) reject(err);
         else z.#fail(err);
       });
-      lines.on("line", (line) => {
+      eachLine(proc.stdout, (line) => {
         let msg: any;
         try {
           msg = JSON.parse(line);
