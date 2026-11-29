@@ -423,13 +423,16 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   fingerprints the branches on concrete values, in order (a run's *shape*),
   so inputs the program treats alike share one. Once coverage stops growing
   (by default 10 items in a row added none, which also brings deferred items
-  forward), the coverage strategy takes, among items of equal worth on covered
-  sides, those of runs with a new shape first, then those of runs solved from
-  them, up to two generations on, shallowest first. Where those branches never
-  differ between runs, nothing changes. A plateau still counts only branch
-  sides and findings, so on a parser `stopWhen: "plateau"` can stop while new
-  shapes keep coming. On `examples/tokens.ts` the planted bug turns up after
-  about 400 runs, and not in 6,000 with `shapeGuidance: false`.
+  forward), the coverage strategy takes, among items of equal worth on
+  covered sides, those of runs with a new shape first, then those of runs
+  solved from them, up to two generations on, shallowest first. Where those
+  branches never differ between runs, nothing changes. A plateau still counts
+  only branch sides and findings, so on a parser `stopWhen: "plateau"` can
+  stop while new shapes keep coming. In one measurement the planted bug in
+  `examples/tokens.ts` turned up at run 101, and at run 4,329 with
+  `shapeGuidance: false`; with `mutate: false` as well it took 434 runs,
+  against none in 6,000. The one in `examples/tokens-mini.ts` turned up only
+  with both on.
 - **Workers**: `workers: n` solves and runs `n` items at once, each with its
   own solver, recording results in pick order. Several workers turn
   resuming off.
