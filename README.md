@@ -529,9 +529,13 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   2. *relate* (`relate.ts`): the compound terms of "?" constraints (an
      `indexOf` position, a character code, a slice's length) are taken as
      unknowns, and what the path says about them is checked as differences
-     of integers, string equalities and truth of whole conditions. A
-     contradiction there is a proof; on the benchmarks this settles about
-     half the unsat queries that would otherwise reach a solver.
+     of integers, string equalities and truth of whole conditions. Facts
+     that hold only under a condition are then applied until nothing new
+     follows: where a found `indexOf` position can be, how long a slice is,
+     the order of two occurrences of a character, and where the parts of a
+     concatenation lie, so that a character cannot be inside a literal or a
+     regex-checked part that does not hold it, and a slice of literal text
+     is known. A contradiction there is a proof, for strings of every length.
   3. *abstract* (`absint.ts`, integer queries): terms are evaluated over
      abstract values (numbers as intervals with a congruence, strings as
      parts with a length range and character sets), so a constraint such as
