@@ -9138,6 +9138,12 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
 
     tag = JS_VALUE_GET_TAG(obj);
     if (unlikely(tag != JS_TAG_OBJECT)) {
+        /* CONCOLIC: a string's characters and length are read concretely
+           here. A caller whose result keeps a shadow passes none in. */
+        if (unlikely(obj.sym) &&
+            (tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE) &&
+            (__JS_AtomIsTaggedInt(prop) || prop == JS_ATOM_length))
+            sym_pin_value(ctx, obj);
         switch(tag) {
         case JS_TAG_NULL:
             return JS_ThrowTypeErrorAtom(ctx, "cannot read property '%s' of null", prop);
@@ -21499,7 +21505,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                      sym_tag_is_string(JS_VALUE_GET_TAG(sp[-1])) ? "string key" : "number index");
                     sym_pin_value(ctx, sp[-1]);
                 }
-                val = JS_GetPropertyValue(ctx, sp[-2], sp[-1]);
+                JSValue base = sp[-2];
+                if (node)
+                    base.sym = 0; /* the result gets one: pin only its side */
+                val = JS_GetPropertyValue(ctx, base, sp[-1]);
                 if (two) {
                     sp[-1] = val;
                 } else {
@@ -21595,6 +21604,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_to_object):
             if (JS_VALUE_GET_TAG(sp[-1]) != JS_TAG_OBJECT) {
                 sf->cur_pc = pc;
+                /* CONCOLIC: destructuring reads a string through a wrapper
+                   object, whose characters and length have no shadow */
+                if (unlikely(sp[-1].sym) &&
+                    sym_tag_is_string(JS_VALUE_GET_TAG(sp[-1])))
+                    sym_pin_value(ctx, sp[-1]);
                 ret_val = JS_ToObject(ctx, sp[-1]);
                 if (JS_IsException(ret_val))
                     goto exception;
