@@ -265,7 +265,8 @@ SWEET-style abstract iteration (`loopBounds` and `needs` on lengths). Two uses:
 
 - Raise the array bound past 6 (or move the string tier past tiny or small)
   only when a side needs `items.length >= 7`, and do it *before* the first
-  query fails, as seeding does today with `#widen`.
+  query fails, the way a seed's values widen the tier bounds today
+  (`#bounds`, `SEED_STR_LEN`).
 - Skip a tier the side rules out. `refineHints` already does this from the
   path. This would do it for sides no path has reached yet.
 
