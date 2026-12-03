@@ -6,6 +6,10 @@
 // str.at out of range is "", and so on. Whatever cannot be reproduced exactly
 // (division by zero, rounding, regexes, bitwise ops) evaluates to undefined:
 // "don't know", never a guess.
+//
+// A loose evaluator (search.ts) also computes those with JavaScript's own
+// semantics: its values are guesses that a run of the program checks.
+import { regexFlagString } from "./regex.ts";
 import { SymKind, SymOp, toNumber, type SymNode, type SymTrace } from "./sym.ts";
 
 export type Value = number | boolean | string;
@@ -69,10 +73,12 @@ export class Evaluator {
   #memo = new Map<number, Value | undefined>();
   #trace: SymTrace;
   #env: (name: string) => Value | undefined;
+  #loose: boolean;
 
-  constructor(trace: SymTrace, env: (name: string) => Value | undefined) {
+  constructor(trace: SymTrace, env: (name: string) => Value | undefined, loose = false) {
     this.#trace = trace;
     this.#env = env;
+    this.#loose = loose;
   }
 
   /** the value of node `id`, or undefined if it cannot be decided */
@@ -120,8 +126,9 @@ export class Evaluator {
   #args(op: number, a: number, b: number): number[] | undefined {
     if (op === SymOp.VAR || op === SymOp.NUM || op === SymOp.BOOL || op === SymOp.STR) return [];
     if (UNARY.has(op)) return [a];
-    if (BINARY.has(op)) return [a, b];
-    if (PAIRED.has(op)) {
+    if (BINARY.has(op) || (this.#loose && LOOSE_BINARY.has(op))) return [a, b];
+    if (this.#loose && op === SymOp.BNOT) return [a];
+    if (PAIRED.has(op) || (this.#loose && op === SymOp.RETEST)) {
       const pair = this.#trace.nodes[b];
       return pair && pair[0] === SymOp.PAIR ? [a, pair[2], pair[3]] : undefined;
     }
@@ -131,6 +138,10 @@ export class Evaluator {
   #apply(id: number, v: Value[]): Value | undefined {
     const [op, , a, , c] = this.#trace.nodes[id] as SymNode;
     const [x, y, z] = v;
+    if (this.#loose) {
+      const r = loose(op, x, y, z);
+      if (r !== undefined) return r;
+    }
     switch (op) {
       case SymOp.VAR: {
         const decl = this.#trace.vars[a];
@@ -288,6 +299,56 @@ export class Evaluator {
       default:
         return undefined;
     }
+  }
+}
+
+const LOOSE_BINARY = new Set<number>([SymOp.SHL, SymOp.SAR, SymOp.SHR, SymOp.BAND, SymOp.BOR, SymOp.BXOR]);
+
+const regexes = new Map<string, RegExp | null>();
+
+/** what JavaScript computes for the ops the exact semantics leave undecided */
+function loose(op: number, x: Value | undefined, y: Value | undefined, z: Value | undefined): Value | undefined {
+  const p = x === undefined ? undefined : toNum(x);
+  const q = y === undefined ? undefined : toNum(y);
+  switch (op) {
+    case SymOp.DIV:
+      return p === undefined || q === undefined || q === 0 ? undefined : num(p / q);
+    case SymOp.MOD:
+      return p === undefined || q === undefined || q === 0 ? undefined : num(p % q);
+    case SymOp.POW: {
+      const r = p === undefined || q === undefined ? undefined : p ** q;
+      return r !== undefined && Number.isFinite(r) ? num(r) : undefined;
+    }
+    case SymOp.BNOT:
+      return p === undefined ? undefined : ~p;
+    case SymOp.SHL:
+      return p === undefined || q === undefined ? undefined : p << q;
+    case SymOp.SAR:
+      return p === undefined || q === undefined ? undefined : p >> q;
+    case SymOp.SHR:
+      return p === undefined || q === undefined ? undefined : p >>> q;
+    case SymOp.BAND:
+      return p === undefined || q === undefined ? undefined : p & q;
+    case SymOp.BOR:
+      return p === undefined || q === undefined ? undefined : p | q;
+    case SymOp.BXOR:
+      return p === undefined || q === undefined ? undefined : p ^ q;
+    case SymOp.RETEST: {
+      if (typeof x !== "string" || typeof y !== "string" || typeof z !== "number") return undefined;
+      const key = `${z}/${y}`;
+      let re = regexes.get(key);
+      if (re === undefined) {
+        try {
+          re = new RegExp(y, regexFlagString(z).replace(/[gy]/g, ""));
+        } catch {
+          re = null;
+        }
+        regexes.set(key, re);
+      }
+      return re ? re.test(x) : undefined;
+    }
+    default:
+      return undefined;
   }
 }
 

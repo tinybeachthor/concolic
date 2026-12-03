@@ -4,7 +4,7 @@
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
 //                                 [--no-medium] [--no-shape] [--loop-free] [--tests] [--no-resume]
-//                                 [--no-mutate] [--seed N]
+//                                 [--no-mutate] [--seed N] [--search on|measure] [--search-ms N]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -85,6 +85,8 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     ...(process.argv.includes("--no-resume") ? { resume: false } : {}),
     mutate: !process.argv.includes("--no-mutate"),
     mutateSeed: Number(arg("--seed") ?? 1),
+    ...(arg("--search") ? { search: arg("--search") as "on" | "measure" } : {}),
+    ...(arg("--search-ms") ? { searchMs: Number(arg("--search-ms")) } : {}),
   });
   try {
     if (capture) await s.seedFromTests({ capture });
@@ -154,6 +156,18 @@ function refinement(r: TargetResult): string {
   ].join("  ");
 }
 
+/** branch-distance searches after the solver gave up (absent in older results) */
+function searched(r: TargetResult): string {
+  const s = r.solver.refine?.search;
+  if (!s?.tried) return "";
+  const by = Object.entries(r.solver.refine.searchBlockedBy).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(", ");
+  return (
+    " ".repeat(4) +
+    `search: ${s.solved}/${s.tried} solved (stalled ${s.stalled}, budget ${s.budget}, blocked ${s.blocked}${by ? `: ${by}` : ""}), ` +
+    `${s.evals} evals in ${fmtMs(Math.round(s.ms))}`
+  );
+}
+
 /** core lifting and the two retry budgets (absent in older results) */
 function retries(r: TargetResult): string {
   const l = r.solver.lifts;
@@ -184,7 +198,7 @@ function totals(results: TargetResult[]): string {
   if (queries) {
     const ops = new Map<string, number>();
     for (const r of results) for (const [k, n] of Object.entries(r.solver.refine.unknownByOp)) ops.set(k, (ops.get(k) ?? 0) + n);
-    const stages = ["refine", "relate", "abstract", "guess", "lazy", "repair", "fallback"] as const;
+    const stages = ["refine", "relate", "abstract", "guess", "lazy", "repair", "fallback", "search"] as const;
     const stage = (k: (typeof stages)[number]) => `${k} ${sum((r) => r.solver.refine.byStage[k] ?? 0)}`;
     lines.push(
       `refinement: ${queries} queries (${stages.map(stage).join(", ")}), ` +
@@ -192,6 +206,16 @@ function totals(results: TargetResult[]): string {
       `"?" atoms entailed: ${sum((r) => r.solver.refine?.atomsEntailed ?? 0)}, ` +
         `guesses ${(["witness", "implied", "cached"] as const).map((k) => `${k} ${sum((r) => r.solver.refine?.candidateHits[k] ?? 0)}`).join(", ")}`,
       `"?" atoms by op: ${[...ops].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(", ")}`,
+    );
+  }
+  const tried = sum((r) => r.solver.refine?.search?.tried ?? 0);
+  if (tried) {
+    const ops = new Map<string, number>();
+    for (const r of results) for (const [k, n] of Object.entries(r.solver.refine.searchBlockedBy ?? {})) ops.set(k, (ops.get(k) ?? 0) + n);
+    const f = (k: "solved" | "stalled" | "budget" | "blocked" | "ms") => sum((r) => r.solver.refine?.search?.[k] ?? 0);
+    lines.push(
+      `search: ${f("solved")}/${tried} solved, stalled ${f("stalled")}, budget ${f("budget")}, blocked ${f("blocked")} ` +
+        `(${[...ops].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(", ")}), ${fmtMs(Math.round(f("ms")))}`,
     );
   }
   const free = results.reduce<SolverStats["loopFree"] | undefined>((sum, r) => {
@@ -244,6 +268,7 @@ for (const t of chosen) {
   console.log(summary(r));
   if (refinement(r)) console.log(refinement(r));
   if (retries(r)) console.log(retries(r));
+  if (searched(r)) console.log(searched(r));
   if (loops(r.solver.loopFree)) console.log(" ".repeat(4) + loops(r.solver.loopFree));
 }
 console.log(totals(results));
