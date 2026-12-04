@@ -241,6 +241,12 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
           .boolean()
           .optional()
           .describe("use the validation schemas of the parameters (default true; loading them imports their modules on Node)"),
+        async_failures: z
+          .boolean()
+          .optional()
+          .describe(
+            "async callbacks the target is given may fail and promise parameters may reject, as inputs (default false)",
+          ),
         interleave: z
           .boolean()
           .optional()
@@ -265,6 +271,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         mutate: a.mutate ?? opts.sessionDefaults?.mutate,
         validators: a.validators,
         interleave: a.interleave,
+        asyncFailures: a.async_failures,
       });
       const s = session;
       const schemas = s.validatorSummary();

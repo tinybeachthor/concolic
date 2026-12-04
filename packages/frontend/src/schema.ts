@@ -108,6 +108,8 @@ export type SchemaNode = (
    * of its elements: inputs are those of the node, the harness wraps the value
    */
   wrap?: "promise" | "asyncIterable";
+  /** promise parameters: the mock whose $fails input says whether it rejects (see nameCallbacks) */
+  pf?: string;
 };
 
 export type ParamType = SchemaNode["kind"];
@@ -827,6 +829,12 @@ export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetS
  * Nodes are changed in place.
  */
 function nameCallbacks(node: SchemaNode, at: string, out: MockSchema[], taken: Set<string>): void {
+  if (node.wrap === "promise") {
+    let pf = `pf_${at.replace(/[^\w$]+/g, "_").replace(/_+$/, "")}`;
+    while (taken.has(pf)) pf += "_";
+    taken.add(pf);
+    node.pf = pf;
+  }
   switch (node.kind) {
     case "callback": {
       let name = `cb_${at.replace(/[^\w$]+/g, "_").replace(/_+$/, "")}`;

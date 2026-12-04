@@ -242,6 +242,13 @@ export interface SessionOptions {
    * False settles each call at once, in call order. Default true.
    */
   interleave?: boolean;
+  /**
+   * Async callbacks the target is given may fail, and promise parameters may
+   * reject: whether they do is an input (mock.<name>$fails#k, see failsMock).
+   * Default false: most targets do not handle those, and exploring them
+   * reports the same unhandled failure at every call.
+   */
+  asyncFailures?: boolean;
   /** seed of the mutator (default 1) */
   mutateSeed?: number;
   /** cache solver answers and unsat cores (default true) */
@@ -981,6 +988,7 @@ export class Session {
       shapeGuidance: o.shapeGuidance ?? true,
       mutate: o.mutate ?? true,
       interleave: o.interleave ?? true,
+      asyncFailures: o.asyncFailures ?? false,
       mutateSeed: o.mutateSeed ?? 1,
       cache: o.cache ?? true,
       validators: o.validators ?? true,
@@ -994,6 +1002,11 @@ export class Session {
     );
     // the Node shims' symbolic sources (fs reads, process.env)
     schema.mocks = [...BUILTIN_MOCKS, ...(schema.mocks ?? [])];
+    if (opts.asyncFailures) {
+      // whether an async callback's calls, or a promise parameter, fail is an input too
+      const names = [...schema.mocks.filter((m) => m.builtin === "callback" && m.async).map((m) => m.exportName), ...promiseNames(schema)];
+      schema.mocks.push(...names.map(failsMock));
+    }
     const validators = opts.validators && schema.validators ? await loadValidators(schema.validators, { outDir: opts.outDir }) : undefined;
     const solver = createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores });
     let s: Session;
@@ -3818,7 +3831,7 @@ export class Session {
       const v = f.input.mocks.env?.[k];
       return typeof v === "string" ? `  process.env[${JSON.stringify(key)}] = ${JSON.stringify(v)};` : `  delete process.env[${JSON.stringify(key)}];`;
     });
-    const call = `${this.opts.exportName}(${callArgs(this.schema, f.input.args).map((a, i) => argLiteral(this.schema, i, a)).join(", ")})`;
+    const call = `${this.opts.exportName}(${callArgs(this.schema, f.input.args).map((a, i) => argLiteral(this.schema, i, a, (pf) => f.input.mocks[failsName(pf)]?.[0] === true)).join(", ")})`;
     const body = scheduled
       ? [
           // the engine's scheduler (host/prelude.js): what waits is the pending calls in
@@ -3883,7 +3896,7 @@ const hasWrap = (n: SchemaNode): boolean =>
   (n.kind === "optional" && hasWrap(n.inner));
 
 /** JS source for a value of `node`: a promise or async iterable parameter is built as one */
-export function jsLiteralFor(node: SchemaNode, v: unknown): string {
+export function jsLiteralFor(node: SchemaNode, v: unknown, rejects: (pf: string) => boolean = () => false): string {
   if (!hasWrap(node)) return jsLiteral(v);
   const { wrap: _, ...bare } = node;
   const plain = (): string => {
@@ -3910,7 +3923,11 @@ export function jsLiteralFor(node: SchemaNode, v: unknown): string {
     }
   };
   const body = plain();
-  if (node.wrap === "promise") return `Promise.resolve(${body})`;
+  if (node.wrap === "promise") {
+    return node.pf && rejects(node.pf)
+      ? `Promise.reject(Object.assign(new Error(${JSON.stringify(`concolic: ${node.pf}() failed`)}), { name: "MockFailure" }))`
+      : `Promise.resolve(${body})`;
+  }
   if (node.wrap === "asyncIterable") return `(async function* () { yield* ${body}; })()`;
   return body;
 }
@@ -3919,11 +3936,27 @@ const isPlainObjectValue = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v) && !isUndefinedMarker(v) && !markerOf(v);
 
 /** the literal of the i-th argument of a call (rest elements take their element's node) */
-function argLiteral(schema: TargetSchema, i: number, v: unknown): string {
+function argLiteral(schema: TargetSchema, i: number, v: unknown, rejects?: (pf: string) => boolean): string {
   const p = schema.params[Math.min(i, schema.params.length - 1)];
   if (!p) return jsLiteral(v);
   const node = p.rest && p.node.kind === "array" ? p.node.element : p.node;
-  return jsLiteralFor(node, v);
+  return jsLiteralFor(node, v, rejects);
+}
+
+/** the names of the promise parameters in a schema */
+function promiseNames(schema: TargetSchema): string[] {
+  const out: string[] = [];
+  const walk = (n: SchemaNode): void => {
+    if (n.pf) out.push(n.pf);
+    if (n.kind === "object") n.fields.forEach((f) => walk(f.node));
+    else if (n.kind === "array" || n.kind === "set") walk(n.element);
+    else if (n.kind === "tuple") n.elements.forEach(walk);
+    else if (n.kind === "optional") walk(n.inner);
+    else if (n.kind === "alts") n.alts.forEach(walk);
+    else if (n.kind === "union") n.variants.forEach((v) => walk(v.node));
+  };
+  schema.params.forEach((p) => walk(p.node));
+  return out;
 }
 
 /** the arguments of the call an input stands for (rest elements one by one) */

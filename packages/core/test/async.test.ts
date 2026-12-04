@@ -226,7 +226,7 @@ describe("completion order", () => {
 describe("exported tests", () => {
   it("replay unhandled rejections, failing mocks and completion orders", async () => {
     const dir = tmp();
-    const cases: [string, ((s: Session) => Promise<void>) | undefined][] = [
+    const cases: [string, ((s: Session) => Promise<void>) | undefined, Partial<SessionOptions>?][] = [
       ["fireAndForget", undefined],
       ["withRetry", (s) => s.mock(ex("async/quota.ts"), "loadQuota", { fails: true })],
       ["lastWriterWins", (s) => s.mock(ex("async/quota.ts"), "loadProfile")],
@@ -237,9 +237,11 @@ describe("exported tests", () => {
       ["withHook", undefined],
       ["keepSome", undefined],
       ["viaStore", undefined],
+      ["notifyAll", undefined, { asyncFailures: true }],
+      ["readInput", undefined, { asyncFailures: true }],
     ];
-    for (const [exp, setup] of cases) {
-      const s = await Session.create({ file: ex("async.ts"), exportName: exp, ledgerDir: tmp(), mutate: false });
+    for (const [exp, setup, options] of cases) {
+      const s = await Session.create({ file: ex("async.ts"), exportName: exp, ledgerDir: tmp(), mutate: false, ...options });
       try {
         await setup?.(s);
         const rep = await s.explore({ maxRuns: 200, timeMs: 30_000 });
@@ -263,10 +265,12 @@ describe("exported tests", () => {
       "planted: hook said yes",
       "planted: kept two",
       "planted: corrupt value",
+      "planted: failed after a partial send",
+      "planted: input promise rejected",
     ]) {
       expect(out).toContain(message);
     }
-    expect(out).toMatch(/Tests\s+10 failed/);
+    expect(out).toMatch(/Tests\s+12 failed/);
   }, 120_000);
 });
 
@@ -373,6 +377,22 @@ describe("async inputs", () => {
       expect(bug.v8?.verdict).toBe("confirmed");
     } finally {
       await s.close();
+    }
+  });
+
+  it("fails callbacks and rejects promise parameters only when asked to", async () => {
+    for (const exp of ["notifyAll", "readInput"]) {
+      const off = await explore(exp);
+      const on = await explore(exp, { asyncFailures: true });
+      try {
+        expect(planted(off.rep.newFindings), `${exp} without`).toBeUndefined();
+        const bug = planted(on.rep.newFindings)!;
+        expect(bug, exp).toBeDefined();
+        expect(bug.v8?.verdict).toBe("confirmed");
+      } finally {
+        await off.s.close();
+        await on.s.close();
+      }
     }
   });
 });

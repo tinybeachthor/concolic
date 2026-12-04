@@ -207,3 +207,25 @@ export async function viaStore(store: Store, id: string): Promise<string> {
   store.log(value);
   return value;
 }
+
+/** An async callback that can fail: a failure after a partial send is mishandled. */
+export async function notifyAll(n: number, notify: (i: number) => Promise<boolean>): Promise<number> {
+  let sent = 0;
+  for (let i = 0; i < n && i < 3; i++) {
+    try {
+      if (await notify(i)) sent++;
+    } catch {
+      if (sent > 0) throw new Error("planted: failed after a partial send");
+    }
+  }
+  return sent;
+}
+
+/** A promise parameter that can reject. */
+export async function readInput(text: Promise<string>): Promise<string> {
+  try {
+    return await text;
+  } catch {
+    throw new Error("planted: input promise rejected");
+  }
+}

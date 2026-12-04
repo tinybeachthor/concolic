@@ -85,7 +85,7 @@ const __c = (name) => __concrete !== null && __concrete.has(name);
 // a Promise or async iterable parameter: the value of the node, wrapped
 // a function parameter: calls return the next values of its mock
 const __callback = (node) => node.returns ? () => globalThis.__ccMock(node.name) : node.async ? () => Promise.resolve() : () => undefined;
-const __wrapped = (node, r) => node.wrap === "promise" ? Promise.resolve(r) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
+const __wrapped = (node, r) => node.wrap === "promise" ? (__failed(node) ? Promise.reject(new __MockFailure(node.pf)) : Promise.resolve(r)) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
 function __sym(node, path, v) {
   const r = __symNode(node, path, v);
   return node.wrap ? __wrapped(node, r) : r;
@@ -200,6 +200,15 @@ __cc.choose = (n) => {
     for (let i = 0; i < n - 1; i++) if (j === i) return i;
     return n - 1;
   });
+};`);
+    // whether a promise parameter rejects is input mock.<pf>$fails#0 (asyncFailures);
+    // read within the harness's quiet part, like a mocked call's
+    lines.push(`const __failed = (node) => {
+  const f = node.pf && __mocks[node.pf + "$fails"];
+  if (!f) return false;
+  const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
+  if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
+  return __sym(f.node, "mock." + node.pf + "$fails#0", (src[node.pf + "$fails"] ?? [])[0]) ? true : false;
 };`);
     lines.push(`globalThis.__ccMock = (name) => {
   const m = __mocks[name];
@@ -412,7 +421,7 @@ const __items = (node, v) => v !== null && typeof v === "object" && Array.isArra
 // a Promise or async iterable parameter: the value of the node, wrapped
 // a function parameter: calls return the next values of its mock
 const __callback = (node) => node.returns ? () => globalThis.__ccMock(node.name) : node.async ? () => Promise.resolve() : () => undefined;
-const __wrapped = (node, r) => node.wrap === "promise" ? Promise.resolve(r) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
+const __wrapped = (node, r) => node.wrap === "promise" ? (__failed(node) ? Promise.reject(new __MockFailure(node.pf)) : Promise.resolve(r)) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
 function __val(node, v) {
   const r = __valNode(node, v);
   return node.wrap ? __wrapped(node, r) : r;
@@ -568,6 +577,7 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
     `let __input = { args: [], mocks: {} };`,
     `const __calls = {};`,
     `globalThis.__ccNote = () => {};`,
+    `const __failed = (node) => !!node.pf && !!__mocks[node.pf + "$fails"] && !!(((__input.mocks ?? {})[node.pf + "$fails"] ?? [])[0]);`,
     `globalThis.__ccMock = (name) => {
   const k = __calls[name] = (__calls[name] ?? 0) + 1;
   const mk = __mocks[name];
