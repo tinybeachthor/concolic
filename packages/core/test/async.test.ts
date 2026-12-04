@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import nodeUtil from "node:util";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { Session, type SessionOptions } from "../src/index.ts";
@@ -160,4 +162,100 @@ describe("mocks that fail", () => {
       await s.close();
     }
   });
+});
+
+describe("completion order", () => {
+  const quota = ex("async/quota.ts");
+  const open = (exportName: string, options: Partial<SessionOptions> = {}) =>
+    Session.create({ file: ex("async.ts"), exportName, ledgerDir: tmp(), mutate: false, verifyResumes: 1, ...options });
+
+  it("finds the order in which the last answer is a stale one", async () => {
+    const s = await open("lastWriterWins");
+    try {
+      await s.mock(quota, "loadProfile");
+      const rep = await s.explore({ maxRuns: 200, timeMs: 30_000 });
+      const bug = planted(rep.newFindings)!;
+      expect(bug).toBeDefined();
+      // the first call answered last, so choice 0 is not the first call
+      expect(bug.input.mocks["$order"]?.[0]).not.toBe(0);
+      expect(bug.v8?.verdict).toBe("confirmed");
+      expect(s.resumeStats.mismatches).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("lets a timer win against a mocked call", async () => {
+    const s = await open("withTimeout");
+    try {
+      await s.mock(quota, "loadProfile");
+      const rep = await s.explore({ maxRuns: 100, timeMs: 20_000 });
+      const bug = planted(rep.newFindings)!;
+      expect(bug).toBeDefined();
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("does not find it when each call settles at once", async () => {
+    const s = await open("withTimeout", { interleave: false });
+    try {
+      await s.mock(quota, "loadProfile");
+      const rep = await s.explore({ maxRuns: 100, timeMs: 20_000 });
+      expect(planted(rep.newFindings)).toBeUndefined();
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("finds one order of three", async () => {
+    const s = await open("threeSteps");
+    try {
+      await s.mock(quota, "loadStep");
+      const rep = await s.explore({ maxRuns: 200, timeMs: 30_000 });
+      const bug = planted(rep.newFindings)!;
+      expect(bug).toBeDefined();
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+describe("exported tests", () => {
+  it("replay unhandled rejections, failing mocks and completion orders", async () => {
+    const dir = tmp();
+    const cases: [string, ((s: Session) => Promise<void>) | undefined][] = [
+      ["fireAndForget", undefined],
+      ["withRetry", (s) => s.mock(ex("async/quota.ts"), "loadQuota", { fails: true })],
+      ["lastWriterWins", (s) => s.mock(ex("async/quota.ts"), "loadProfile")],
+      ["withTimeout", (s) => s.mock(ex("async/quota.ts"), "loadProfile")],
+      ["threeSteps", (s) => s.mock(ex("async/quota.ts"), "loadStep")],
+    ];
+    for (const [exp, setup] of cases) {
+      const s = await Session.create({ file: ex("async.ts"), exportName: exp, ledgerDir: tmp(), mutate: false });
+      try {
+        await setup?.(s);
+        const rep = await s.explore({ maxRuns: 200, timeMs: 30_000 });
+        await s.exportTest(planted(rep.newFindings)!.id, path.join(dir, `${exp}.test.ts`));
+      } finally {
+        await s.close();
+      }
+    }
+    const vitest = path.join(root, "node_modules/vitest/vitest.mjs");
+    const env = { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" };
+    const r = spawnSync(process.execPath, [vitest, "run", "--root", dir], { cwd: root, encoding: "utf8", env });
+    const out = nodeUtil.stripVTControlCharacters(r.stdout + r.stderr);
+    for (const message of [
+      "planted: save failed",
+      "planted: gave up on a long id",
+      "planted: stale admin response shown",
+      "planted: timed out",
+      "planted: step 3 came first, then 1",
+    ]) {
+      expect(out).toContain(message);
+    }
+    expect(out).toMatch(/Tests\s+5 failed/);
+  }, 120_000);
 });

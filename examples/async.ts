@@ -84,3 +84,34 @@ export async function warmUp(id: string): Promise<string> {
   loadQuota(id);
   return `warming ${id}`;
 }
+
+// ---- completion order ------------------------------------------------------
+import { loadProfile, loadStep } from "./async/quota.ts";
+
+/** Whichever response lands last wins: a stale one can overwrite a newer one. */
+export async function lastWriterWins(a: string, b: string): Promise<string> {
+  let shown = "";
+  await Promise.all([
+    loadProfile(a).then((p) => { shown = p.name; }),
+    loadProfile(b).then((p) => { shown = p.name; }),
+  ]);
+  // the first request's answer arrived after the second one's
+  if (shown === "admin") throw new Error("planted: stale admin response shown");
+  return shown;
+}
+
+/** A request against a timeout: the answer must beat 1000 ms. */
+export async function withTimeout(id: string): Promise<number> {
+  const slow = new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000));
+  const p = await Promise.race([loadProfile(id), slow]);
+  if (p === null) throw new Error("planted: timed out");
+  return p.level;
+}
+
+/** Three loads started together; a bug for one order of their answers only. */
+export async function threeSteps(): Promise<number[]> {
+  const seen: number[] = [];
+  await Promise.all([1, 2, 3].map((n) => loadStep(n).then(() => { seen.push(n); })));
+  if (seen[0] === 3 && seen[1] === 1) throw new Error("planted: step 3 came first, then 1");
+  return seen;
+}

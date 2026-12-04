@@ -11,7 +11,7 @@
 // one chosen frontier item, triaging findings, explaining paths and
 // exporting findings as vitest tests.
 import { originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +30,7 @@ import {
   extractMockSchema,
   failsMock,
   failsName,
+  MAX_SCHEDULE_CHOICES,
   extractSchema,
   hasOpenParts,
   hasTestFacts,
@@ -51,7 +52,7 @@ import {
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
 import { declaredFor, leftOut, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
-import { applyModel, isStructuralVar, nodeForVar, parseVarName, valueOfVar, type RunInput } from "./inputs.ts";
+import { applyModel, isScheduleVar, isStructuralVar, nodeForVar, parseVarName, valueOfVar, type RunInput } from "./inputs.ts";
 import { findLoops, loopEntries, loopsAt, type LoopAt } from "./loops.ts";
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
 import { mutate, seededRng, type Dictionary, type MutateContext, type Rng } from "./mutate.ts";
@@ -234,6 +235,13 @@ export interface SessionOptions {
    * then goes on for as long as they keep finding things. Default true.
    */
   mutate?: boolean;
+  /**
+   * Calls of mocked async functions settle when the microtasks run out, and
+   * which goes first - those calls in call order, then the next timer - is an
+   * input (mock.$order#c, see ORDER_MOCK): races between them are explored.
+   * False settles each call at once, in call order. Default true.
+   */
+  interleave?: boolean;
   /** seed of the mutator (default 1) */
   mutateSeed?: number;
   /** cache solver answers and unsat cores (default true) */
@@ -972,6 +980,7 @@ export class Session {
       refineCandidates: o.refineCandidates ?? 8,
       shapeGuidance: o.shapeGuidance ?? true,
       mutate: o.mutate ?? true,
+      interleave: o.interleave ?? true,
       mutateSeed: o.mutateSeed ?? 1,
       cache: o.cache ?? true,
       validators: o.validators ?? true,
@@ -1040,7 +1049,7 @@ export class Session {
   static async #start(schema: TargetSchema, opts: Opts) {
     const { bundlePath, mapPath } = await bundleTarget(
       { file: schema.file, exportName: schema.exportName },
-      { schema, outDir: opts.outDir },
+      { schema, outDir: opts.outDir, interleave: opts.interleave },
     );
     const map = new TraceMap(JSON.parse(await readFile(mapPath, "utf8")));
     const pool = await ZygotePool.start(bundlePath, opts.poolSize);
@@ -1629,7 +1638,8 @@ export class Session {
   concreteInputs(): string[] | undefined {
     if (!this.opts.concretize || !this.focus || !this.#focusReached || this.#relevanceOff) return undefined;
     if (this.#concreteStale) {
-      this.#concrete = [...this.#seenVars].filter((n) => !this.#relevant.has(n)).sort();
+      // what is scheduled or fails acts through the harness's branches, which no relevance reaches
+      this.#concrete = [...this.#seenVars].filter((n) => !this.#relevant.has(n) && !isScheduleVar(n)).sort();
       this.#concreteStale = false;
     }
     return this.#concrete;
@@ -3517,7 +3527,7 @@ export class Session {
   async replayFinding(id: number): Promise<V8Check> {
     const f = this.findings().find((x) => x.id === id);
     if (!f) throw new Error(`no finding ${id}`);
-    this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir });
+    this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir, interleave: this.opts.interleave });
     let o: ReplayOutcome;
     try {
       o = await replayOnNode(await this.#replayBundle, f.input, this.opts.replayTimeoutMs);
@@ -3714,8 +3724,12 @@ export class Session {
     const out = path.resolve(
       outFile ?? path.join(process.cwd(), ".concolic", "tests", `${this.opts.exportName}.finding${f.id}.test.ts`),
     );
+    // from where the file really is: the test runner resolves imports from the real path
+    // (os.tmpdir() is a link on macOS)
+    await mkdir(path.dirname(out), { recursive: true });
+    const here = realpathSync(path.dirname(out));
     const rel = (p: string) => {
-      const r = path.relative(path.dirname(out), p).replace(/\\/g, "/");
+      const r = path.relative(here, p).replace(/\\/g, "/");
       return r.startsWith(".") ? r : `./${r}`;
     };
     const lines = [
@@ -3740,11 +3754,41 @@ export class Session {
         lines.push(`vi.mock(${JSON.stringify(spec)}, async () => { const m = (await import(${JSON.stringify(shim(file!))})).default; return { ...m, default: m }; });`);
       }
     }
+    // A run that chose which waiting call or timer goes first (mock.$order#c)
+    // is replayed by settling the calls by hand, in that order.
+    const order = (f.input.mocks["$order"] ?? []).map(Number);
+    const scheduled = order.length > 0 && (this.schema.mocks ?? []).some((m) => !m.builtin && m.async);
+    if (scheduled) {
+      lines.push(
+        `const deferred = vi.hoisted(() => {`,
+        `  const pending: Array<() => void> = [];`,
+        `  // call k of a mocked async function: answered (or failed) when the test settles it`,
+        `  const stub = (name: string, values: unknown[], fails: unknown[]) => {`,
+        `    let k = 0;`,
+        `    return () => {`,
+        `      const i = k++;`,
+        `      const error = fails[i] === true ? Object.assign(new Error(\`concolic: \${name}() failed\`), { name: "MockFailure" }) : undefined;`,
+        `      return new Promise((resolve, reject) => void pending.push(() => (error ? reject(error) : resolve(values[i]))));`,
+        `    };`,
+        `  };`,
+        `  return { pending, stub };`,
+        `});`,
+      );
+    }
     for (const m of this.schema.mocks ?? []) {
       if (m.builtin) continue;
       const calls = f.input.mocks[m.exportName] ?? [];
       // calls the input made to fail (see failsMock) reject or throw the error the engine's stub makes
       const fails = f.input.mocks[failsName(m.exportName)] ?? [];
+      if (scheduled && m.async) {
+        lines.push(
+          `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
+          `  ...(await importOriginal<object>()),`,
+          `  ${m.exportName}: deferred.stub(${JSON.stringify(m.exportName)}, [${calls.map(jsLiteral).join(", ")}], ${JSON.stringify(fails)}),`,
+          `}));`,
+        );
+        continue;
+      }
       const failure = `Object.assign(new Error(${JSON.stringify(`concolic: ${m.exportName}() failed`)}), { name: "MockFailure" })`;
       const chain = Array.from({ length: Math.max(calls.length, fails.length) }, (_, k) =>
         fails[k] === true
@@ -3763,6 +3807,32 @@ export class Session {
       const v = f.input.mocks.env?.[k];
       return typeof v === "string" ? `  process.env[${JSON.stringify(key)}] = ${JSON.stringify(v)};` : `  delete process.env[${JSON.stringify(key)}];`;
     });
+    const call = `${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")})`;
+    const body = scheduled
+      ? [
+          // the engine's scheduler (host/prelude.js): what waits is the pending calls in
+          // call order, then the next timer; with several, the recorded choice says which
+          `  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });`,
+          `  vi.setSystemTime(new Date(Date.UTC(2026, 0, 1)));`,
+          `  const order: number[] = ${JSON.stringify(order)};`,
+          `  let choice = 0;`,
+          `  const result = Promise.resolve(${call});`,
+          `  result.catch(() => {}); // seen below`,
+          `  for (let step = 0; step < 1000; step++) {`,
+          `    await new Promise((r) => setImmediate(r));`,
+          `    const n = deferred.pending.length + (vi.getTimerCount() > 0 ? 1 : 0);`,
+          `    if (n === 0) break;`,
+          `    let pick = 0;`,
+          `    if (n > 1 && choice < ${MAX_SCHEDULE_CHOICES}) {`,
+          `      const v = order[choice++] ?? 0;`,
+          `      pick = Number.isInteger(v) && v >= 0 && v < n - 1 ? v : n - 1;`,
+          `    }`,
+          `    if (pick < deferred.pending.length) deferred.pending.splice(pick, 1)[0]!();`,
+          `    else await vi.advanceTimersToNextTimerAsync();`,
+          `  }`,
+          `  await result;`,
+        ]
+      : [`  await ${call};`];
     lines.push(
       `import { ${this.opts.exportName} } from ${JSON.stringify(rel(this.opts.file))};`,
       ``,
@@ -3775,14 +3845,14 @@ export class Session {
             `  const onRejection = (e: unknown) => void unhandled.push(e);`,
             `  process.on("unhandledRejection", onRejection);`,
             `  try {`,
-            `    await ${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")});`,
+            ...body.map((l) => `  ${l}`),
             `    for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));`,
             `  } finally {`,
             `    process.off("unhandledRejection", onRejection);`,
             `  }`,
             `  if (unhandled.length) throw unhandled[0];`,
           ]
-        : [`  await ${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")});`]),
+        : body),
       `}${f.kind === "timeout" ? `, ${this.opts.runTimeoutMs * 5}` : ""});`,
       ``,
     );

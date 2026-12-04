@@ -76,6 +76,8 @@ function inputText(input: RunInput, s: Session): Json {
 }
 
 function findingView(f: Finding, s: Session): Json {
+  // the order in which calls of mocked async functions settled (see completion order)
+  const settled = (f.firstRun >= 0 ? s.runs[f.firstRun]?.notes?.order : undefined) ?? [];
   return {
     id: f.id,
     triage: f.triage,
@@ -83,6 +85,7 @@ function findingView(f: Finding, s: Session): Json {
     ...(f.expectedBy ? { expected_by: f.expectedBy } : {}),
     kind: f.kind,
     ...(f.unhandled ? { unhandled_rejection: true } : {}),
+    ...(settled.length > 1 ? { settled_in_order: settled } : {}),
     error: f.name ? `${f.name}: ${f.message ?? ""}` : f.message,
     at: loc(f.location),
     input: inputText(f.input, s),
@@ -238,6 +241,12 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
           .boolean()
           .optional()
           .describe("use the validation schemas of the parameters (default true; loading them imports their modules on Node)"),
+        interleave: z
+          .boolean()
+          .optional()
+          .describe(
+            "calls of mocked async functions settle in an order the inputs choose, against each other and against timers (default true); false settles each at once, in call order",
+          ),
       },
     },
     handle(async (a) => {
@@ -255,6 +264,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         resume: a.resume === "on" ? true : a.resume === "off" ? false : "auto",
         mutate: a.mutate ?? opts.sessionDefaults?.mutate,
         validators: a.validators,
+        interleave: a.interleave,
       });
       const s = session;
       const schemas = s.validatorSummary();
@@ -312,7 +322,7 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         findings: s.findings().map((f) => ({ id: f.id, triage: f.triage, error: `${f.name ?? f.kind}: ${f.message ?? ""}` })),
         assumptions: s.assumptions.map((x) => ({ id: x.id, expr: x.expr })),
         mocks: (s.schema.mocks ?? [])
-          .filter((m) => m.builtin !== "fails")
+          .filter((m) => m.builtin !== "fails" && m.builtin !== "order")
           .map((m) => `${rel(m.module)}#${m.exportName}${s.schema.mocks!.some((f) => f.exportName === failsName(m.exportName)) ? " (can fail)" : ""}`),
         focus: s.focus && { ...s.focus, file: rel(s.focus.file) },
         solver_errors: s.solverErrors.length,

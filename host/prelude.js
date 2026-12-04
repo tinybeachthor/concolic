@@ -100,10 +100,20 @@
   globalThis.clearTimeout = clearTimer;
   globalThis.clearInterval = clearTimer;
   globalThis.clearImmediate = clearTimer;
-  // Called by the host when no microtasks are left: fires the next timer.
-  // Once the target has settled only what it left behind runs: an interval is
-  // not waited for, and a chain of timers that start each other is cut off.
-  // (bundle.ts runs the same rules in the V8 replay.)
+  // Calls of mocked async functions (see bundle.ts) wait here and settle when
+  // the microtasks run out, as I/O does. Whatever waits - those calls in call
+  // order, then the next timer - is a candidate for what happens next; with
+  // more than one, the harness picks (cc.choose), by default the first.
+  const pending = [];
+  cc.pend = (settle) => {
+    pending.push(settle);
+  };
+
+  // Called by the host when no microtasks are left: settles a waiting call or
+  // fires the next timer. Once the target has settled only what it left
+  // behind runs: an interval is not waited for, and a chain of timers that
+  // start each other is cut off. (bundle.ts runs the same rules in the V8
+  // replay.)
   const MAX_LATE_TIMERS = 1000;
   let lateTimers = 0;
   cc.runTimer = function () {
@@ -113,7 +123,17 @@
       if (settled && timers[i].every) continue;
       if (next < 0 || timers[i].at < timers[next].at || (timers[i].at === timers[next].at && timers[i].id < timers[next].id)) next = i;
     }
-    if (next < 0 || (settled && ++lateTimers > MAX_LATE_TIMERS)) return false;
+    if (next >= 0 && settled && lateTimers >= MAX_LATE_TIMERS) next = -1;
+    const n = pending.length + (next >= 0 ? 1 : 0);
+    if (n === 0) return false;
+    let pick = 0;
+    if (n > 1 && typeof cc.choose === "function") pick = Math.min(Math.max(cc.choose(n) | 0, 0), n - 1);
+    if (pick < pending.length) {
+      const settle = pending.splice(pick, 1)[0];
+      settle();
+      return true;
+    }
+    if (settled) lateTimers++;
     const t = timers.splice(next, 1)[0];
     if (t.at > now) now = t.at;
     if (t.every) timers.push({ ...t, at: now + t.every });
@@ -128,6 +148,7 @@
         st.uncaught = true;
       }
       timers.length = 0;
+      pending.length = 0;
     }
     return true;
   };
@@ -143,6 +164,7 @@
       st.unhandled = true;
     }
     timers.length = 0;
+    pending.length = 0;
   };
 
   // ---- globals QuickJS lacks -----------------------------------------------

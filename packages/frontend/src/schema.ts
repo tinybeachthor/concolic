@@ -233,8 +233,17 @@ export interface MockSchema {
    * symbolic sources the stubs read: of the Node shims (fs reads,
    * process.env), or whether a mocked call fails ("fails")
    */
-  builtin?: "fs" | "env" | "fails";
+  builtin?: "fs" | "env" | "fails" | "order";
 }
+
+/**
+ * Which of several things the run waits for goes first (calls of async mocks
+ * in call order, then the next timer): choice c is mock.$order#c, the index
+ * among those waiting, 0 (the first) unless the input says otherwise. A run
+ * reads at most MAX_SCHEDULE_CHOICES of them; after that the first goes first.
+ */
+export const MAX_SCHEDULE_CHOICES = 6;
+export const ORDER_MOCK: MockSchema = { module: "<schedule>", exportName: "$order", returns: { kind: "number" }, async: false, builtin: "order" };
 
 /** the name of the input that says whether call k of the mock `name` fails */
 export const failsName = (name: string): string => `${name}$fails`;
@@ -255,6 +264,7 @@ export const BUILTIN_MOCKS: MockSchema[] = [
   { module: "<node:fs>", exportName: "fs_read", returns: OPTIONAL_STRING, async: false, builtin: "fs" },
   { module: "<node:fs>", exportName: "fs_exists", returns: { kind: "boolean" }, async: false, builtin: "fs" },
   { module: "<process.env>", exportName: "env", returns: OPTIONAL_STRING, async: false, builtin: "env" },
+  ORDER_MOCK,
 ];
 
 export interface TargetSchema {

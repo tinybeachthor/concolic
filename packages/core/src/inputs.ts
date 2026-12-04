@@ -483,6 +483,11 @@ function sameAlt(node: SchemaNode, cur: unknown, value: ModelValue): boolean {
   return u.alts[altIndex(u, cur)]?.kind === typeof value;
 }
 
+/** whether a variable decides if a mocked call fails or which waiting thing goes first */
+export function isScheduleVar(name: string): boolean {
+  return /^mock\.(\$order|[\w$]+\$fails)#\d+$/.test(name);
+}
+
 /** how the Node shims' symbolic sources read in reports */
 const BUILTIN_DISPLAY: Record<string, string> = { fs_read: "fs.readFile", fs_exists: "fs.existsSync", env: "process.env" };
 
@@ -507,6 +512,7 @@ export function displayName(schema: TargetSchema, name: string, envKeys?: unknow
         const key = envKeys?.[Number(k)];
         return typeof key === "string" ? `process.env.${key}` : `process.env[#${k}]`;
       }
+      if (n === "$order") return `completion order, choice #${k}`;
       if (n.endsWith("$fails")) return `${n.slice(0, -"$fails".length)}() fails #${k}`;
       return `${BUILTIN_DISPLAY[n] ?? n}()#${k}`;
     });
