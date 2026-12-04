@@ -33,6 +33,22 @@ export interface BundleOptions {
 const VALUES = fileURLToPath(new URL("./values.ts", import.meta.url));
 const VALUES_IMPORT = `import { altIndex as __altOf, defaultValue as __dflt, isAbsent as __isAbsent, isStepped as __isStepped, isUndefinedMarker as __isU, markerOf as __marker } from ${JSON.stringify(VALUES)};`;
 
+// What a mocked call does when the input says it fails (see failsMock): it
+// rejects (async) or throws, with an error of its own made at the call. Both
+// harnesses define it, with the same name and message.
+const MOCK_FAILURE = `
+class __MockFailure extends Error {
+  constructor(name) {
+    super("concolic: " + name + "() failed");
+    this.name = "MockFailure";
+  }
+}
+const __mockFails = (name, async) => {
+  const e = new __MockFailure(name);
+  if (async) return Promise.reject(e);
+  throw e;
+};`;
+
 // Walks a schema at run time and wraps every leaf as a symbolic input named
 // by its path: arg0, arg0.user.name, arg0.items[1], arg0.items.length,
 // arg0.note$present. Kept in sync with packages/core/src/inputs.ts.
@@ -154,15 +170,23 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     // coverage and the run's shape (and a resumed run takes other ones here
     // than a fresh run)
     lines.push(`const __quiet = (make) => { __cc.symCover(false); const v = make(); __cc.symCover(true); return v; };`);
-    lines.push(`globalThis.__ccMock = (name) => __quiet(() => {
-  const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
+    lines.push(MOCK_FAILURE);
+    lines.push(`globalThis.__ccMock = (name) => {
   const m = __mocks[name];
-  // a resumed run gets the new input here (see sym_resume in the engine)
-  const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
-  if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
-  const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
-  return m.async ? Promise.resolve(v) : v;
-});`);
+  // the branch on whether the call fails is the harness's too: out of coverage
+  const out = __quiet(() => {
+    const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
+    // a resumed run gets the new input here (see sym_resume in the engine)
+    const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
+    if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
+    const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
+    const f = __mocks[name + "$fails"];
+    const fails = f ? __sym(f.node, "mock." + name + "$fails#" + (k - 1), (src[name + "$fails"] ?? [])[k - 1]) : false;
+    return { v, failed: fails ? true : false };
+  });
+  if (out.failed) return __mockFails(name, m.async);
+  return m.async ? Promise.resolve(out.v) : out.v;
+};`);
     // a rest parameter's elements are passed one by one; the function's own
     // rest array then takes the symbolic length (see symRest)
     lines.push(`const __spread = (p, v) => {
@@ -449,6 +473,7 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
     `import * as m from ${JSON.stringify(absFile)};`,
     VALUES_IMPORT,
     REPLAY_RUNTIME,
+    MOCK_FAILURE,
     `const __params = ${JSON.stringify(params)};`,
     `const __mocks = ${JSON.stringify(mocks)};`,
     `const __rest = ${rest};`,
@@ -459,6 +484,8 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
   const k = __calls[name] = (__calls[name] ?? 0) + 1;
   const mk = __mocks[name];
   const v = __val(mk.node, ((__input.mocks ?? {})[name] ?? [])[k - 1]);
+  const f = __mocks[name + "$fails"];
+  if (f && __val(f.node, ((__input.mocks ?? {})[name + "$fails"] ?? [])[k - 1])) return __mockFails(name, mk.async);
   return mk.async ? Promise.resolve(v) : v;
 };`,
     `export async function replay(input) {

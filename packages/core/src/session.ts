@@ -28,6 +28,8 @@ import {
   defaultArgs,
   defaultValue,
   extractMockSchema,
+  failsMock,
+  failsName,
   extractSchema,
   hasOpenParts,
   hasTestFacts,
@@ -1065,7 +1067,7 @@ export class Session {
    * return type. Rebuilds the bundle; the execution tree is kept (sites are
    * keyed by source location).
    */
-  async mock(module: string, exportName: string): Promise<void> {
+  async mock(module: string, exportName: string, o: { fails?: boolean } = {}): Promise<void> {
     const ms = extractMockSchema(
       { file: path.resolve(module), exportName },
       { tsconfig: this.opts.tsconfig, maxArrayLength: this.opts.maxArrayLength },
@@ -1076,14 +1078,18 @@ export class Session {
     }
     const skipped = await Session.#declaredTypes([{ name: `${exportName}()`, node: ms.returns }], this.opts, this.#solver);
     if (!this.opts.typeRefinements) ms.returns = stripRefinements(ms.returns);
-    await this.#rebuild({ ...this.schema, mocks: [...current.filter((m) => m.exportName !== exportName), ms] });
+    // with `fails`, whether call k fails is an input too (mock.<name>$fails#k)
+    const kept = current.filter((m) => m.exportName !== exportName && m.exportName !== failsName(exportName));
+    await this.#rebuild({ ...this.schema, mocks: [...kept, ms, ...(o.fails ? [failsMock(exportName)] : [])] });
     this.#noteSkipped(skipped);
   }
 
   async unmock(exportName: string): Promise<void> {
     await this.#rebuild({
       ...this.schema,
-      mocks: (this.schema.mocks ?? []).filter((m) => m.builtin || m.exportName !== exportName),
+      mocks: (this.schema.mocks ?? []).filter((m) =>
+        m.builtin === "fails" ? m.exportName !== failsName(exportName) : m.builtin || m.exportName !== exportName,
+      ),
     });
   }
 
@@ -1900,6 +1906,7 @@ export class Session {
     const f = this.findingsByKey.get(key);
     if (f) {
       f.count++;
+      this.#expectMockFailure(f, rec);
       if (f.firstRun < 0) {
         // known from the ledger, hit again now
         f.firstRun = rec.id;
@@ -1910,7 +1917,7 @@ export class Session {
       return;
     }
     metrics.findings.inc({ target: this.target, kind: rec.status });
-    this.findingsByKey.set(key, {
+    const created: Finding = {
       id: this.findingsByKey.size,
       key,
       kind: rec.status as Finding["kind"],
@@ -1924,8 +1931,23 @@ export class Session {
       count: 1,
       triage: "new",
       envKeys: envKeysOf(rec),
-    });
+    };
+    this.#expectMockFailure(created, rec);
+    this.findingsByKey.set(key, created);
     void this.#saveLedger();
+  }
+
+  /**
+   * A mocked call that was made to fail and whose error reaches the caller as
+   * it is: the target let a dependency's failure through, which is what a
+   * function without a handler does. Not a finding to review; a failure that
+   * is wrapped, changed or left unhandled still is.
+   */
+  #expectMockFailure(f: Finding, rec: Pick<RunRecord, "error" | "unhandled">): void {
+    if (f.triage !== "new" || rec.unhandled || rec.error?.name !== "MockFailure") return;
+    f.triage = "expected";
+    f.expectedBy = "mock failure";
+    f.note = "a mocked call was made to fail (mock.<name>$fails) and the target does not handle it";
   }
 
   /** the first frame in a source; `skipLibraries`: outside node_modules */
@@ -3721,7 +3743,14 @@ export class Session {
     for (const m of this.schema.mocks ?? []) {
       if (m.builtin) continue;
       const calls = f.input.mocks[m.exportName] ?? [];
-      const chain = calls.map((v) => `.${m.async ? "mockResolvedValueOnce" : "mockReturnValueOnce"}(${jsLiteral(v)})`).join("");
+      // calls the input made to fail (see failsMock) reject or throw the error the engine's stub makes
+      const fails = f.input.mocks[failsName(m.exportName)] ?? [];
+      const failure = `Object.assign(new Error(${JSON.stringify(`concolic: ${m.exportName}() failed`)}), { name: "MockFailure" })`;
+      const chain = Array.from({ length: Math.max(calls.length, fails.length) }, (_, k) =>
+        fails[k] === true
+          ? m.async ? `.mockRejectedValueOnce(${failure})` : `.mockImplementationOnce(() => { throw ${failure}; })`
+          : `.${m.async ? "mockResolvedValueOnce" : "mockReturnValueOnce"}(${jsLiteral(calls[k])})`,
+      ).join("");
       lines.push(
         `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
         `  ...(await importOriginal<object>()),`,

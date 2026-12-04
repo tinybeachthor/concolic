@@ -229,8 +229,19 @@ export interface MockSchema {
   /** schema of one return value (Promise<T> unwrapped to T) */
   returns: SchemaNode;
   async: boolean;
-  /** symbolic sources of the Node shims (fs reads, process.env) */
-  builtin?: "fs" | "env";
+  /**
+   * symbolic sources the stubs read: of the Node shims (fs reads,
+   * process.env), or whether a mocked call fails ("fails")
+   */
+  builtin?: "fs" | "env" | "fails";
+}
+
+/** the name of the input that says whether call k of the mock `name` fails */
+export const failsName = (name: string): string => `${name}$fails`;
+
+/** the companion input of a mock whose calls may fail: call k fails if mock.<name>$fails#k */
+export function failsMock(name: string): MockSchema {
+  return { module: "<fails>", exportName: failsName(name), returns: { kind: "boolean" }, async: false, builtin: "fails" };
 }
 
 const OPTIONAL_STRING: SchemaNode = { kind: "optional", inner: { kind: "string" }, absent: "undefined" };

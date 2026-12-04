@@ -43,3 +43,44 @@ export async function lateThrow(n: number): Promise<number> {
   if (n > 100) setTimeout(() => { throw new Error("planted: late throw"); }, 5);
   return n;
 }
+
+// ---- mocks that fail -------------------------------------------------------
+import { loadQuota, readFlag } from "./async/quota.ts";
+
+/** Gives up only after three failed tries: reachable once each try can fail. */
+export async function withRetry(id: string): Promise<number> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const q = await loadQuota(id);
+      return q.left;
+    } catch {
+      // try again
+    }
+  }
+  if (id.length > 3) throw new Error("planted: gave up on a long id");
+  return -1;
+}
+
+/** No handler: a failure of the dependency just passes through. */
+export async function passThrough(id: string): Promise<number> {
+  const q = await loadQuota(id);
+  return q.tier === "paid" ? q.left * 2 : q.left;
+}
+
+/** The fallback path has a bug that only a failing flag service reaches. */
+export function withFallback(name: string): string {
+  let on: boolean;
+  try {
+    on = readFlag(name);
+  } catch {
+    if (name.startsWith("beta")) throw new Error("planted: fallback broke");
+    on = false;
+  }
+  return on ? "on" : "off";
+}
+
+/** Starts the load and forgets it: if it fails, nobody handles that. */
+export async function warmUp(id: string): Promise<string> {
+  loadQuota(id);
+  return `warming ${id}`;
+}

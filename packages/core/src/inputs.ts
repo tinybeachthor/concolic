@@ -15,6 +15,7 @@
 //   arg0$val[2].qty        a field of the value a Map has under that key
 //   mock.loadUser#1.tier   field of the value returned by the 2nd call of
 //                          the mocked function loadUser
+//   mock.loadUser$fails#1  whether that call fails (mocks made with `fails`)
 // This module resolves those paths against the schema and applies solver
 // models to the concrete input.
 import {
@@ -506,6 +507,7 @@ export function displayName(schema: TargetSchema, name: string, envKeys?: unknow
         const key = envKeys?.[Number(k)];
         return typeof key === "string" ? `process.env.${key}` : `process.env[#${k}]`;
       }
+      if (n.endsWith("$fails")) return `${n.slice(0, -"$fails".length)}() fails #${k}`;
       return `${BUILTIN_DISPLAY[n] ?? n}()#${k}`;
     });
   }

@@ -90,3 +90,74 @@ describe("what a target leaves behind", () => {
     }
   });
 });
+
+describe("mocks that fail", () => {
+  const quota = ex("async/quota.ts");
+
+  it("reaches code that only runs when a dependency fails", async () => {
+    const s = await Session.create({ file: ex("async.ts"), exportName: "withRetry", ledgerDir: tmp(), mutate: false, verifyResumes: 1 });
+    try {
+      await s.mock(quota, "loadQuota", { fails: true });
+      const rep = await s.explore({ maxRuns: 200, timeMs: 30_000 });
+      const bug = planted(rep.newFindings)!;
+      expect(bug).toBeDefined();
+      expect((bug.args[0] as string).length).toBeGreaterThan(3);
+      expect(bug.input.mocks["loadQuota$fails"]).toEqual([true, true, true]);
+      expect(bug.v8?.verdict).toBe("confirmed");
+      expect(s.resumeStats.mismatches).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("does not report a failure the target lets through", async () => {
+    const s = await Session.create({ file: ex("async.ts"), exportName: "passThrough", ledgerDir: tmp(), mutate: false });
+    try {
+      await s.mock(quota, "loadQuota", { fails: true });
+      const rep = await s.explore({ maxRuns: 100, timeMs: 20_000 });
+      expect(rep.newFindings).toEqual([]);
+      const f = s.findings().find((x) => x.name === "MockFailure")!;
+      expect(f).toMatchObject({ triage: "expected", message: "concolic: loadQuota() failed" });
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("makes a synchronous mock throw", async () => {
+    const s = await Session.create({ file: ex("async.ts"), exportName: "withFallback", ledgerDir: tmp(), mutate: false });
+    try {
+      await s.mock(quota, "readFlag", { fails: true });
+      const rep = await s.explore({ maxRuns: 100, timeMs: 20_000 });
+      const bug = planted(rep.newFindings)!;
+      expect((bug.args[0] as string).startsWith("beta")).toBe(true);
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("reports a failure nobody handles", async () => {
+    const s = await Session.create({ file: ex("async.ts"), exportName: "warmUp", ledgerDir: tmp(), mutate: false });
+    try {
+      await s.mock(quota, "loadQuota", { fails: true });
+      const rep = await s.explore({ maxRuns: 100, timeMs: 20_000 });
+      const bug = rep.newFindings.find((f) => f.name === "MockFailure")!;
+      expect(bug).toMatchObject({ unhandled: true, kind: "throw" });
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("goes away with unmock, and the inputs with it", async () => {
+    const s = await Session.create({ file: ex("async.ts"), exportName: "withRetry", ledgerDir: tmp(), mutate: false });
+    try {
+      await s.mock(quota, "loadQuota", { fails: true });
+      expect(s.schema.mocks!.some((m) => m.exportName === "loadQuota$fails")).toBe(true);
+      await s.unmock("loadQuota");
+      expect(s.schema.mocks!.some((m) => m.exportName.startsWith("loadQuota"))).toBe(false);
+    } finally {
+      await s.close();
+    }
+  });
+});
