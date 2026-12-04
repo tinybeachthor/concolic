@@ -271,6 +271,9 @@ const REPLAY_SHIMS: Record<string, string> = {
   fs: "fs.cjs",
   "fs/promises": "fs-promises.cjs",
   process: "process.cjs",
+  // virtual time: these call the replay runtime's setTimeout, not Node's
+  timers: "timers.cjs",
+  "timers/promises": "timers-promises.cjs",
 };
 
 const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
@@ -414,12 +417,17 @@ globalThis.clearTimeout = __clearTimer;
 globalThis.clearInterval = __clearTimer;
 globalThis.clearImmediate = __clearTimer;
 const __describe = (e) => (e instanceof Error ? { name: e.name, message: e.message, stack: String(e.stack || "") } : { name: typeof e, message: String(e) });
-function __runTimer() {
-  if (!__timers.length) return false;
-  let next = 0;
-  for (let i = 1; i < __timers.length; i++) {
-    if (__timers[i].at < __timers[next].at || (__timers[i].at === __timers[next].at && __timers[i].id < __timers[next].id)) next = i;
+// same rules as the engine's cc.runTimer (host/prelude.js): once the target
+// has settled, intervals are not waited for and the number of timers is capped
+const __MAX_LATE_TIMERS = 1000;
+let __lateTimers = 0;
+function __runTimer(settled) {
+  let next = -1;
+  for (let i = 0; i < __timers.length; i++) {
+    if (settled && __timers[i].every) continue;
+    if (next < 0 || __timers[i].at < __timers[next].at || (__timers[i].at === __timers[next].at && __timers[i].id < __timers[next].id)) next = i;
   }
+  if (next < 0 || (settled && ++__lateTimers > __MAX_LATE_TIMERS)) return false;
   const t = __timers.splice(next, 1)[0];
   if (t.at > __now) __now = t.at;
   if (t.every) __timers.push({ ...t, at: __now + t.every });
@@ -468,13 +476,25 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
       (v) => { settled = true; if (!__outcome) __outcome = { status: "return", value: v === undefined ? { $undefined: true } : v }; },
       (e) => { settled = true; if (!__outcome) __outcome = { status: "throw", error: __describe(e) }; },
     );
+  const tick = () => new Promise((r) => __realSetImmediate(r));
+  const failed = () => !!__outcome && !!__outcome.uncaught;
+  // until the target settles: whatever it waits for
   for (;;) {
-    await new Promise((r) => __realSetImmediate(r));
-    if (__outcome && (settled || __outcome.uncaught)) break;
-    if (!__runTimer()) {
-      await new Promise((r) => __realSetImmediate(r));
-      if (__outcome) break;
-      if (!__runTimer()) break;
+    await tick();
+    if (failed() || settled) break;
+    if (!__runTimer(false)) {
+      await tick();
+      if (failed() || settled) break;
+      if (!__runTimer(false)) break;
+    }
+  }
+  // then what it left behind, as the engine does
+  while (settled && !failed()) {
+    await tick();
+    if (failed()) break;
+    if (!__runTimer(true)) {
+      await tick();
+      if (failed() || !__runTimer(true)) break;
     }
   }
   return __outcome ?? { status: "hang" };

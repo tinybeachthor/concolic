@@ -457,6 +457,8 @@ export interface RunRecord {
   status: RunStatus;
   value?: unknown;
   error?: RunResult["error"];
+  /** a promise rejected and nothing handled it */
+  unhandled?: boolean;
   /** branch decisions; sites are keyed by TypeScript location */
   decisions: [site: string, taken: boolean][];
   /** frontier item this run was solved for */
@@ -491,6 +493,8 @@ export interface Finding {
   name?: string;
   message?: string;
   location?: SourceLoc;
+  /** the failure is a promise rejected and nothing handled it */
+  unhandled?: boolean;
   input: RunInput;
   /** shorthand for input.args */
   args: unknown[];
@@ -712,6 +716,7 @@ interface LedgerEntry {
   name?: string;
   message?: string;
   location?: SourceLoc;
+  unhandled?: boolean;
   input: RunInput;
   v8?: V8Check;
   envKeys?: string[];
@@ -1209,6 +1214,7 @@ export class Session {
       status: r.status,
       value: r.value,
       error: r.error,
+      ...(r.unhandled ? { unhandled: true } : {}),
       decisions: (sym?.trace ?? []).map(([line, col, pc, , taken]) => [this.#siteKey(line, col, pc), taken === 1]),
       forItem: forItem?.id,
       ...(seed ? { seed: { kind: seed.kind, source: seed.source, file: seed.file } } : {}),
@@ -1876,15 +1882,16 @@ export class Session {
   }
 
   /** what tells findings apart, and where the failure was */
-  #findingKey(run: Pick<RunRecord, "status" | "error">): { key: string; loc?: SourceLoc } {
+  #findingKey(run: Pick<RunRecord, "status" | "error" | "unhandled">): { key: string; loc?: SourceLoc } {
     const loc = this.#errorLocation(run.error?.stack, VALIDATION_ERRORS.has(run.error?.name ?? ""));
     const msg = run.error?.message?.replace(/-?\d+(\.\d+)?/g, "N");
     const where = loc ? `${path.relative(process.cwd(), loc.file)}:${loc.line}:${loc.column}` : "";
     // same error type thrown at the same place is one finding, whatever the
     // message says (messages often embed input values); without a location
     // the normalized message tells findings apart
-    const key = where ? `${run.status}|${run.error?.name ?? ""}|${where}` : `${run.status}|${run.error?.name ?? ""}|${msg ?? ""}`;
-    return { key, loc };
+    const base = where ? `${run.status}|${run.error?.name ?? ""}|${where}` : `${run.status}|${run.error?.name ?? ""}|${msg ?? ""}`;
+    // a rejection nobody handled is told apart from the same error thrown
+    return { key: run.unhandled ? `${base}|unhandled` : base, loc };
   }
 
   #noteFinding(rec: RunRecord): void {
@@ -1910,6 +1917,7 @@ export class Session {
       name: rec.error?.name,
       message: rec.error?.message,
       location: loc,
+      ...(rec.unhandled ? { unhandled: true } : {}),
       input: rec.input,
       args: rec.args,
       firstRun: rec.id,
@@ -3537,6 +3545,7 @@ export class Session {
           name: e.name,
           message: e.message,
           location: e.location,
+          ...(e.unhandled ? { unhandled: true } : {}),
           input: e.input,
           args: e.input.args,
           firstRun: -1,
@@ -3561,6 +3570,7 @@ export class Session {
       name: f.name,
       message: f.message,
       location: f.location,
+      ...(f.unhandled ? { unhandled: true } : {}),
       input: f.input,
       v8: f.v8,
       envKeys: f.envKeys,
@@ -3729,7 +3739,21 @@ export class Session {
       ``,
       `it(${JSON.stringify(`finding #${f.id} ${title}`)}, async () => {`,
       ...env,
-      `  await ${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")});`,
+      ...(f.unhandled
+        ? [
+            // the call returns normally: the failure is a rejection nobody handles
+            `  const unhandled: unknown[] = [];`,
+            `  const onRejection = (e: unknown) => void unhandled.push(e);`,
+            `  process.on("unhandledRejection", onRejection);`,
+            `  try {`,
+            `    await ${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")});`,
+            `    for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));`,
+            `  } finally {`,
+            `    process.off("unhandledRejection", onRejection);`,
+            `  }`,
+            `  if (unhandled.length) throw unhandled[0];`,
+          ]
+        : [`  await ${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")});`]),
       `}${f.kind === "timeout" ? `, ${this.opts.runTimeoutMs * 5}` : ""});`,
       ``,
     );
@@ -3844,6 +3868,7 @@ function verdictFor(f: Finding, o: ReplayOutcome): V8Verdict {
   if (o.status === "error") return "error";
   if (o.status !== f.kind) return "divergent";
   if (f.kind !== "throw") return "confirmed";
+  if (!!o.unhandled !== !!f.unhandled) return "divergent";
   if (o.error?.name !== f.name) return "divergent";
   return o.error?.message === f.message ? "confirmed" : "message-differs";
 }

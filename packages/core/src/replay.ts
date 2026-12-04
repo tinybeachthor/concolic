@@ -12,6 +12,8 @@ export interface ReplayOutcome {
   status: RunStatus | "error";
   value?: unknown;
   error?: RunError;
+  /** a promise rejected and nothing handled it */
+  unhandled?: boolean;
   detail?: string;
   ms: number;
 }
@@ -37,7 +39,7 @@ export function replayOnNode(bundle: string, input: RunInput, timeoutMs: number)
       const line = out.trim().split("\n").pop();
       try {
         const r = JSON.parse(line ?? "");
-        return resolve({ status: r.status, value: r.value, error: r.error, ms });
+        return resolve({ status: r.status, value: r.value, error: r.error, ...(r.unhandled ? { unhandled: true } : {}), ms });
       } catch {
         return resolve({ status: "error", detail: `exit code ${code}: ${(err || out).slice(0, 500)}`, ms });
       }

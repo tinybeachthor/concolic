@@ -101,12 +101,19 @@
   globalThis.clearInterval = clearTimer;
   globalThis.clearImmediate = clearTimer;
   // Called by the host when no microtasks are left: fires the next timer.
+  // Once the target has settled only what it left behind runs: an interval is
+  // not waited for, and a chain of timers that start each other is cut off.
+  // (bundle.ts runs the same rules in the V8 replay.)
+  const MAX_LATE_TIMERS = 1000;
+  let lateTimers = 0;
   cc.runTimer = function () {
-    if (!timers.length) return false;
-    let next = 0;
-    for (let i = 1; i < timers.length; i++) {
-      if (timers[i].at < timers[next].at || (timers[i].at === timers[next].at && timers[i].id < timers[next].id)) next = i;
+    const settled = !!cc.current && cc.current.status !== "pending";
+    let next = -1;
+    for (let i = 0; i < timers.length; i++) {
+      if (settled && timers[i].every) continue;
+      if (next < 0 || timers[i].at < timers[next].at || (timers[i].at === timers[next].at && timers[i].id < timers[next].id)) next = i;
     }
+    if (next < 0 || (settled && ++lateTimers > MAX_LATE_TIMERS)) return false;
     const t = timers.splice(next, 1)[0];
     if (t.at > now) now = t.at;
     if (t.every) timers.push({ ...t, at: now + t.every });
@@ -123,6 +130,19 @@
       timers.length = 0;
     }
     return true;
+  };
+
+  // Called by the host when a promise is still rejected and unhandled after
+  // the microtasks ran: in Node that is an uncaught exception.
+  cc.unhandled = function (reason) {
+    const st = cc.current;
+    if (st && st.status !== "throw") {
+      st.status = "throw";
+      st.error = describeError(reason);
+      st.uncaught = true;
+      st.unhandled = true;
+    }
+    timers.length = 0;
   };
 
   // ---- globals QuickJS lacks -----------------------------------------------
