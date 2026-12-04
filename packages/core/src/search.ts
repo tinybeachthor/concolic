@@ -19,6 +19,7 @@
 // under that evaluation, and the run of the program is the check. A
 // condition it cannot evaluate stops the search at once.
 import { Evaluator, type Value } from "./evaluate.ts";
+import { regexOutsider, regexSamples } from "./regex.ts";
 import type { ModelValue } from "./solver.ts";
 import { SymKind, SymOp, toNumber, type SymNode, type SymTrace } from "./sym.ts";
 
@@ -52,7 +53,7 @@ export interface SearchResult {
   /** the op that could not be evaluated ("blocked") */
   blocked?: number;
   /** which move found the model */
-  move?: "start" | "i2s" | "linear" | "edit" | "avm";
+  move?: "start" | "write" | "i2s" | "linear" | "edit" | "avm";
 }
 
 /** strings are not grown past this */
@@ -75,16 +76,18 @@ class Budget extends Error {}
 const num = (v: Value | undefined): number | undefined =>
   typeof v === "number" ? v : typeof v === "boolean" ? Number(v) : undefined;
 
-/** mismatch of b against a, character by character, plus the length difference */
+/**
+ * Equality of strings as a staircase: the characters past the common prefix
+ * (a byte-at-a-time search climbs it one step per matched character), and a
+ * fraction for how far the first mismatch is.
+ */
 function strDistance(a: string, b: string): number {
-  let d = 2 * Math.abs(a.length - b.length);
   const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    const x = a.charCodeAt(i);
-    const y = b.charCodeAt(i);
-    if (x !== y) d += 1 + Math.abs(x - y) / 65536;
-  }
-  return d;
+  let i = 0;
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  if (i === a.length && i === b.length) return 0;
+  const gap = i < n ? Math.abs(a.charCodeAt(i) - b.charCodeAt(i)) / 65536 : 0;
+  return Math.max(a.length, b.length) - i + gap;
 }
 
 /** how far `s` is from starting with `p` */
@@ -222,6 +225,191 @@ function rootOperands(nodes: SymTrace["nodes"], id: number): [number, number] | 
   return op >= SymOp.LT && op <= SymOp.SNE ? [node[2], node[3]] : op === SymOp.STARTS || op === SymOp.ENDS || op === SymOp.INCLUDES ? [node[2], node[3]] : undefined;
 }
 
+// ---- where a derived string comes from ---------------------------------------
+
+/**
+ * a piece of a string value: a range of an input variable's value, a number
+ * variable's digits (`text`), or a constant
+ */
+type Seg = { v: string; from: number; to: number } | { n: string; text: string } | { c: string };
+
+const isVarSeg = (x: Seg): x is { v: string; from: number; to: number } => "v" in x;
+const isNumSeg = (x: Seg): x is { n: string; text: string } => "n" in x;
+const segLen = (x: Seg) => (isVarSeg(x) ? x.to - x.from : isNumSeg(x) ? x.text.length : x.c.length);
+
+/** the pieces of `segs` between positions s and e (a variable piece stays, empty, where nothing is left) */
+function cut(segs: Seg[], s: number, e: number): Seg[] {
+  const out: Seg[] = [];
+  let pos = 0;
+  for (const x of segs) {
+    const len = segLen(x);
+    const lo = Math.max(s, pos);
+    const hi = Math.min(e, pos + len);
+    if (lo < hi) {
+      if (isVarSeg(x)) out.push({ v: x.v, from: x.from + (lo - pos), to: x.from + (hi - pos) });
+      else if (isNumSeg(x)) out.push(hi - lo === len ? x : { c: x.text.slice(lo - pos, hi - pos) });
+      else out.push({ c: x.c.slice(lo - pos, hi - pos) });
+    } else if (s === e && isVarSeg(x) && pos <= s && s <= pos + len && !out.length) {
+      out.push({ v: x.v, from: x.from + (s - pos), to: x.from + (s - pos) });
+    }
+    pos += len;
+  }
+  return out;
+}
+
+/**
+ * Which characters of which input variables make up the value of string node
+ * `id` (its value comes from `ev`): through slices, concatenation, single
+ * characters and case changes. undefined if it is computed some other way.
+ */
+export function sourceOf(ev: Evaluator, trace: SymTrace, id: number): Seg[] | undefined {
+  const node = trace.nodes[id];
+  if (!node) return undefined;
+  const [op, kind, a, b, c] = node;
+  switch (op) {
+    case SymOp.VAR: {
+      const v = trace.vars[a];
+      const val = ev.value(id);
+      if (!v) return undefined;
+      if (v.kind === SymKind.NUM) return typeof val === "number" ? [{ n: v.name, text: String(val) }] : undefined;
+      return v.kind === SymKind.STR && typeof val === "string" ? [{ v: v.name, from: 0, to: val.length }] : undefined;
+    }
+    case SymOp.STR: {
+      const str = trace.strs[toNumber(c)];
+      return str === undefined ? undefined : [{ c: str }];
+    }
+    case SymOp.ADD: {
+      if (kind !== SymKind.STR) return undefined;
+      const l = sourceOf(ev, trace, a);
+      const r = l && sourceOf(ev, trace, b);
+      return l && r ? [...l, ...r] : undefined;
+    }
+    case SymOp.NUM:
+    case SymOp.TOSTR: {
+      // a number in a concatenation: its digits
+      const inner = op === SymOp.TOSTR ? a : id;
+      const n = trace.nodes[inner];
+      const val = ev.value(inner);
+      if (!n || typeof val !== "number") return undefined;
+      if (n[0] === SymOp.VAR) return [{ n: trace.vars[n[2]]!.name, text: String(val) }];
+      return n[0] === SymOp.NUM ? [{ c: String(val) }] : undefined;
+    }
+    case SymOp.STR: {
+      const str = trace.strs[toNumber(c)];
+      return str === undefined ? undefined : [{ c: str }];
+    }
+    case SymOp.ADD: {
+      if (kind !== SymKind.STR) return undefined;
+      const l = sourceOf(ev, trace, a);
+      const r = l && sourceOf(ev, trace, b);
+      return l && r ? [...l, ...r] : undefined;
+    }
+    case SymOp.NUM:
+    case SymOp.TOSTR: {
+      // a number in a concatenation: its digits
+      const inner = op === SymOp.TOSTR ? a : id;
+      const n = trace.nodes[inner];
+      const val = ev.value(inner);
+      if (!n || typeof val !== "number") return undefined;
+      if (n[0] === SymOp.VAR) return [{ n: trace.vars[n[2]]!.name, text: String(val) }];
+      return n[0] === SymOp.NUM ? [{ c: String(val) }] : undefined;
+    }
+    case SymOp.VAR:
+    case SymOp.BOOL:
+      if (kind === SymKind.NUM) {
+        const val = ev.value(id);
+        return typeof val === "number" ? [{ n: trace.vars[a]!.name, text: String(val) }] : undefined;
+      }
+      return undefined;
+    case SymOp.LOWER:
+    case SymOp.UPPER:
+      return sourceOf(ev, trace, a);
+    case SymOp.SLICE:
+    case SymOp.SUBSTRING: {
+      const pair = trace.nodes[b];
+      const whole = ev.value(a);
+      const from = pair && ev.value(pair[2]);
+      const to = pair && ev.value(pair[3]);
+      if (typeof whole !== "string" || typeof from !== "number" || typeof to !== "number") return undefined;
+      const inner = sourceOf(ev, trace, a);
+      if (!inner) return undefined;
+      const n = whole.length;
+      let s: number;
+      let e: number;
+      if (op === SymOp.SLICE) {
+        const norm = (i: number) => Math.min(i < 0 ? Math.max(n + i, 0) : i, n);
+        s = norm(from);
+        e = Math.max(norm(to), s);
+      } else {
+        const clamp = (i: number) => Math.min(Math.max(i, 0), n);
+        [s, e] = [clamp(from), clamp(to)];
+        if (s > e) [s, e] = [e, s];
+      }
+      return cut(inner, s, e);
+    }
+    case SymOp.STRAT:
+    case SymOp.STRIDX:
+    case SymOp.AT: {
+      const whole = ev.value(a);
+      let i = ev.value(b);
+      if (typeof whole !== "string" || typeof i !== "number") return undefined;
+      if (op === SymOp.AT && i < 0) i += whole.length;
+      const inner = i >= 0 && i < whole.length ? sourceOf(ev, trace, a) : undefined;
+      return inner && cut(inner, i, i + 1);
+    }
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * The input variables and their new values that make the string behind
+ * `segs` equal `w`: for each piece of a searched variable, with every other
+ * piece (constants, other variables) read as it is now, what that variable
+ * would be with the piece rewritten. Candidates, one per piece.
+ */
+export function writeInto(
+  segs: Seg[],
+  w: string,
+  state: ReadonlyMap<string, ModelValue>,
+  env: (name: string) => Value | undefined = () => undefined,
+): [string, ModelValue][] {
+  const text = (x: Seg): string | undefined => {
+    if (isNumSeg(x)) return x.text;
+    if (!isVarSeg(x)) return x.c;
+    const cur = state.get(x.v) ?? env(x.v);
+    return typeof cur === "string" ? cur.slice(x.from, x.to) : undefined;
+  };
+  const out: [string, ModelValue][] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const x = segs[i]!;
+    if (isNumSeg(x)) {
+      if (typeof state.get(x.n) !== "number") continue;
+      const before = segs.slice(0, i).map(text);
+      const after = segs.slice(i + 1).map(text);
+      if (before.includes(undefined) || after.includes(undefined)) continue;
+      const head = before.join("");
+      const tail = after.join("");
+      if (w.length < head.length + tail.length || !w.startsWith(head) || !w.endsWith(tail)) continue;
+      const mid = w.slice(head.length, w.length - tail.length);
+      if (/^-?[0-9]{1,15}$/.test(mid)) out.push([x.n, Number(mid)]);
+      continue;
+    }
+    if (!isVarSeg(x) || typeof state.get(x.v) !== "string") continue;
+    const before = segs.slice(0, i).map(text);
+    const after = segs.slice(i + 1).map(text);
+    if (before.includes(undefined) || after.includes(undefined)) continue;
+    const head = before.join("");
+    const tail = after.join("");
+    if (w.length < head.length + tail.length || !w.startsWith(head) || !w.endsWith(tail)) continue;
+    const cur = state.get(x.v) as string;
+    out.push([x.v, cur.slice(0, x.from) + w.slice(head.length, w.length - tail.length) + cur.slice(x.to)]);
+  }
+  return out;
+}
+
+const withoutAll = (s: string, w: string) => (w ? s.split(w).join("") : s);
+
 export function search(p: SearchProblem): SearchResult {
   const t0 = performance.now();
   let evals = 0;
@@ -281,6 +469,160 @@ export function search(p: SearchProblem): SearchResult {
     state = next;
     cur = s;
     return true;
+  };
+
+  /**
+   * Exact writes for string conditions: from the shape of the first violated
+   * condition, the values its derived string should take, each written into
+   * the input characters that string is made of.
+   */
+  const stringWrites = (): boolean => {
+    const ev = cur!.ev;
+    const nodes = p.trace.nodes;
+    const atom = p.atoms[cur!.first]!;
+    let id = atom.node;
+    let want = atom.taken;
+    for (let n = nodes[id]; n && n[0] === SymOp.LNOT; n = nodes[id]) {
+      want = !want;
+      id = n[2];
+    }
+    const root = nodes[id];
+    if (!root) return false;
+    const [op, , a, b] = root;
+    const str = (x: number) => {
+      const v = ev.value(x);
+      return typeof v === "string" ? v : undefined;
+    };
+    /** tries each value as the string of node `t` */
+    const write = (t: number, ws: (string | undefined)[]): boolean => {
+      const segs = sourceOf(ev, p.trace, t);
+      if (!segs) return false;
+      for (const w of ws) {
+        if (w === undefined || w.length > MAX_LEN) continue;
+        for (const r of writeInto(segs, w, state, p.env)) if (tryValue(r[0], r[1])) return true;
+      }
+      return false;
+    };
+    const pad = (t: string, n: number) => (n < 0 || n > MAX_LEN ? undefined : t.length >= n ? t.slice(0, n) : t + "a".repeat(n - t.length));
+
+    /** string conditions on a node, with the value wanted from it */
+    const stringTargets = (o: number, tv: number): boolean => {
+      const node = nodes[o];
+      if (!node) return false;
+      const [oop, , x, y] = node;
+      switch (oop) {
+        case SymOp.ADD:
+        case SymOp.SUB: {
+          const l = ev.value(x);
+          const r = ev.value(y);
+          if (typeof l !== "number" || typeof r !== "number") return false;
+          if (oop === SymOp.ADD) return stringTargets(x, tv - r) || stringTargets(y, tv - l);
+          return stringTargets(x, tv + r) || stringTargets(y, l - tv);
+        }
+        case SymOp.TONUM:
+          return stringTargets(x, tv);
+        case SymOp.STRLEN: {
+          const t = str(x);
+          return t !== undefined && write(x, [pad(t, tv)]);
+        }
+        case SymOp.STRTOINT:
+        case SymOp.PARSEINT:
+          if (!Number.isInteger(tv)) return false;
+          return write(x, tv >= 0 ? [String(tv), tv.toString(16)] : ["", "a"]);
+        case SymOp.CHARCODE: {
+          const t = str(x);
+          const i = ev.value(y);
+          const segs = sourceOf(ev, p.trace, x);
+          if (t === undefined || typeof i !== "number" || !segs || i < 0 || i >= t.length || tv < 0 || tv > 0xffff) return false;
+          for (const one of writeInto(cut(segs, i, i + 1), String.fromCharCode(tv), state, p.env)) if (tryValue(one[0], one[1])) return true;
+          return false;
+        }
+        case SymOp.INDEXOF: {
+          const t = str(x);
+          const pair = nodes[y];
+          const pat = pair ? str(pair[2]) : undefined;
+          const fromV = pair ? ev.value(pair[3]) : 0;
+          if (t === undefined || pat === undefined || !Number.isInteger(tv) || typeof fromV !== "number") return false;
+          // only what lies at or past the starting position is searched
+          const f = Math.min(Math.max(fromV, 0), t.length);
+          const head = t.slice(0, f);
+          const body = withoutAll(t.slice(f), pat);
+          if (tv < 0) return write(x, [head + body]);
+          if (tv < f) return false;
+          const lead = body.length >= tv - f ? body.slice(0, tv - f) : body + "a".repeat(tv - f - body.length);
+          return write(x, [head + lead + pat + body.slice(tv - f), head + lead + pat]);
+        }
+        default:
+          return false;
+      }
+    };
+
+    switch (op) {
+      case SymOp.EQ:
+      case SymOp.NE:
+      case SymOp.SEQ:
+      case SymOp.SNE: {
+        const equal = (op === SymOp.EQ || op === SymOp.SEQ) === want;
+        const l = ev.value(a);
+        const r = ev.value(b);
+        if (typeof l === "string" && typeof r === "string") {
+          if (equal) return write(a, [r]) || write(b, [l]);
+          return write(a, [r === "" ? "a" : "", l + "a"]) || write(b, [l === "" ? "a" : "", r + "a"]);
+        }
+        if (typeof l === "number" && typeof r === "number") {
+          for (const d of equal ? [0] : [1, -1]) if (stringTargets(a, r + d) || stringTargets(b, l + d)) return true;
+        }
+        return false;
+      }
+      case SymOp.LT:
+      case SymOp.LE:
+      case SymOp.GT:
+      case SymOp.GE: {
+        const l = ev.value(a);
+        const r = ev.value(b);
+        if (typeof l !== "number" || typeof r !== "number") return false;
+        for (const d of [0, 1, -1]) if (stringTargets(a, r + d) || stringTargets(b, l + d)) return true;
+        return false;
+      }
+      case SymOp.STARTS:
+      case SymOp.ENDS:
+      case SymOp.INCLUDES: {
+        const t = str(a);
+        const c = str(b);
+        if (t === undefined || c === undefined) return false;
+        if (want) {
+          return write(a, op === SymOp.STARTS ? [c + t.slice(c.length), c + t, c] : op === SymOp.ENDS ? [t.slice(0, Math.max(0, t.length - c.length)) + c, t + c, c] : [t + c, c + t, c]);
+        }
+        return write(a, [withoutAll(t, c), op === SymOp.STARTS ? t.slice(1) : op === SymOp.ENDS ? t.slice(0, -1) : "", "", "\u0001"]);
+      }
+      case SymOp.RETEST: {
+        const t = str(a);
+        const pair = nodes[b];
+        const pat = pair && nodes[pair[2]];
+        const flags = pair && nodes[pair[3]];
+        if (t === undefined || !pat || pat[0] !== SymOp.STR || !flags) return false;
+        const source = p.trace.strs[toNumber(pat[4])];
+        const fl = toNumber(flags[4]);
+        if (source === undefined) return false;
+        if (want) {
+          const samples = regexSamples(source, fl) ?? [];
+          return write(a, [...samples, ...samples.map((x) => t + x), ...samples.map((x) => x + t)]);
+        }
+        const out = regexOutsider(source, fl);
+        return write(a, ["", ...(out ? [out, out + t, t + out] : [])]);
+      }
+      case SymOp.ISDIGITS: {
+        const t = str(a);
+        if (t === undefined) return false;
+        return write(a, want ? [t.replace(/[^0-9]/g, "") || "0", "0"] : ["", "a"]);
+      }
+      default: {
+        // a string as a condition: non-empty or not
+        const t = str(id);
+        if (t === undefined) return false;
+        return write(id, want ? [t === "" ? "a" : t] : [""]);
+      }
+    }
   };
 
   /** input-to-state: constants and operand values of the first violated condition */
@@ -414,7 +756,8 @@ export function search(p: SearchProblem): SearchResult {
   try {
     for (;;) {
       let move: SearchResult["move"];
-      if (inputToState()) move = "i2s";
+      if (stringWrites()) move = "write";
+      else if (inputToState()) move = "i2s";
       else if (linearFit()) move = "linear";
       else if (edits()) move = "edit";
       else if (avmPass()) move = "avm";
@@ -425,4 +768,55 @@ export function search(p: SearchProblem): SearchResult {
     if (e instanceof Budget) return done("budget");
     throw e;
   }
+}
+
+/** a search problem with what it takes to rerun it offline and to ask a solver the same */
+export interface ProblemDump {
+  /** the nodes the conditions use, by id */
+  nodes: Record<number, SymNode>;
+  strs: string[];
+  vars: SymTrace["vars"];
+  atoms: { node: number; taken: boolean }[];
+  /** the residual variables */
+  search: SearchVar[];
+  /** values of the other variables */
+  env: Record<string, ModelValue>;
+  bounds: Record<string, number>;
+  /** declarations and assertions of the query the solver gave up on */
+  decls: string[];
+  asserts: string[];
+}
+
+/** the part of `trace` that `atoms` read, for a dump */
+export function reachable(trace: SymTrace, roots: readonly number[]): Record<number, SymNode> {
+  const out: Record<number, SymNode> = {};
+  const stack = [...roots];
+  while (stack.length) {
+    const id = stack.pop()!;
+    const node = trace.nodes[id];
+    if (!node || out[id]) continue;
+    out[id] = node;
+    const [op, , a, b] = node;
+    if (op === SymOp.VAR || op === SymOp.NUM || op === SymOp.BOOL || op === SymOp.STR) continue;
+    if (a) stack.push(a);
+    if (b) stack.push(b);
+  }
+  return out;
+}
+
+/** a dumped problem as a SearchProblem (identity projection, the dumped bounds) */
+export function loadProblem(d: ProblemDump, maxEvals = 20_000, maxMs = 200): SearchProblem {
+  const nodes: SymTrace["nodes"] = [0];
+  for (const [id, n] of Object.entries(d.nodes)) nodes[Number(id)] = n;
+  for (let i = 0; i < nodes.length; i++) nodes[i] ??= 0;
+  const trace: SymTrace = { vars: d.vars, nodes, strs: d.strs, trace: [], events: [], truncated: false };
+  return {
+    trace,
+    atoms: d.atoms,
+    vars: d.search,
+    env: (name) => d.env[name],
+    project: (name, value) => (typeof value === "number" && Math.abs(value) > (d.bounds[name] ?? Infinity) ? undefined : value),
+    maxEvals,
+    maxMs,
+  };
 }

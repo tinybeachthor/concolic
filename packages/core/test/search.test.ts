@@ -149,3 +149,101 @@ describe("search", () => {
     expect(r.end).not.toBe("solved");
   });
 });
+
+describe("string conditions are written where the string comes from", () => {
+  /** the text after the first ";" of s */
+  function field(tb: TraceBuilder, s: number, from = 0) {
+    const at = tb.op3(SymOp.INDEXOF, NUM, s, tb.str(";"), tb.num(from));
+    return tb.op3(SymOp.SLICE, SymKind.STR, s, tb.op(SymOp.ADD, NUM, at, tb.num(1)), tb.op(SymOp.STRLEN, NUM, s));
+  }
+
+  it("makes a cut-out field equal a constant", () => {
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "ab;cd");
+    const c = tb.op(SymOp.SEQ, BOOL, field(tb, s), tb.str("xyz"));
+    const r = search(problem(tb, [[c, true]]));
+    expect(r.end).toBe("solved");
+    expect(r.values!.get("s")).toBe("ab;xyz");
+    expect(r.move).toBe("write");
+    expect(r.evals).toBeLessThan(10);
+  });
+
+  it("keeps the earlier conditions", () => {
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "k=v");
+    const atoms: [number, boolean][] = [
+      [tb.op(SymOp.STARTS, BOOL, s, tb.str("k=")), true],
+      [tb.op(SymOp.SEQ, BOOL, tb.op3(SymOp.SLICE, SymKind.STR, s, tb.num(2), tb.op(SymOp.STRLEN, NUM, s)), tb.str("w")), true],
+    ];
+    const r = search(problem(tb, atoms));
+    expect(r.end).toBe("solved");
+    expect(r.values!.get("s")).toBe("k=w");
+  });
+
+  it("removes a character from the field without touching the rest", () => {
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "a;b%c;d");
+    const f = field(tb, s);
+    const first = tb.op(SymOp.SEQ, BOOL, tb.op3(SymOp.INDEXOF, NUM, f, tb.str("%"), tb.num(0)), tb.num(-1));
+    const r = search(problem(tb, [[first, true]]));
+    expect(r.end).toBe("solved");
+    expect((r.values!.get("s") as string).startsWith("a;")).toBe(true);
+    expect(r.values!.get("s")).not.toContain("%");
+  });
+
+  it("makes a field match a pattern, and not match it", () => {
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "a;bcd");
+    const m = tb.op3(SymOp.RETEST, BOOL, field(tb, s), tb.str("^-?[0-9]+$"), tb.num(0));
+    const yes = search(problem(tb, [[m, true]]));
+    expect(yes.end).toBe("solved");
+    expect(yes.values!.get("s")).toMatch(/^a;-?[0-9]+$/);
+
+    const t2 = new TraceBuilder();
+    const s2 = t2.var("s", STR, "a;123");
+    const m2 = t2.op3(SymOp.RETEST, BOOL, field(t2, s2), t2.str("^-?[0-9]+$"), t2.num(0));
+    const no = search(problem(t2, [[m2, false]]));
+    expect(no.end).toBe("solved");
+    expect(no.values!.get("s")).not.toMatch(/^a;-?[0-9]+$/);
+  });
+
+  it("writes the digits a parsed field is compared with", () => {
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "a;bcd");
+    const c = tb.op(SymOp.SEQ, BOOL, tb.op(SymOp.PARSEINT, NUM, field(tb, s)), tb.num(4242));
+    const r = search(problem(tb, [[c, true]]));
+    expect(r.end).toBe("solved");
+    expect(r.values!.get("s")).toBe("a;4242");
+  });
+
+  it("empties a field that is a condition", () => {
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "a;bcd");
+    const r = search(problem(tb, [[field(tb, s), false]]));
+    expect(r.end).toBe("solved");
+    expect(r.values!.get("s")).toBe("a;");
+  });
+
+  it("writes a number that is part of a string", () => {
+    const tb = new TraceBuilder();
+    const n = tb.var("n", NUM, 3);
+    const joined = tb.op(SymOp.ADD, SymKind.STR, tb.str("max-age="), n);
+    const c = tb.op(SymOp.SEQ, BOOL, joined, tb.str("max-age=17"));
+    const r = search(problem(tb, [[c, true]]));
+    expect(r.end).toBe("solved");
+    expect(r.values!.get("n")).toBe(17);
+  });
+
+  it("changes a variable that is one piece of a concatenation", () => {
+    const tb = new TraceBuilder();
+    const a = tb.var("a", STR, "xx");
+    const b = tb.var("b", STR, "yy");
+    const joined = tb.op(SymOp.ADD, SymKind.STR, tb.op(SymOp.ADD, SymKind.STR, a, tb.str("=")), b);
+    const c = tb.op(SymOp.SEQ, BOOL, joined, tb.str("xx=zzz"));
+    const r = search(problem(tb, [[c, true]]));
+    expect(r.end).toBe("solved");
+    expect(r.values!.get("a")).toBe("xx");
+    expect(r.values!.get("b")).toBe("zzz");
+  });
+});
+

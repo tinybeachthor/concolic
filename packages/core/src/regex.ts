@@ -404,6 +404,76 @@ class Emitter {
   }
 }
 
+// ---- samples -------------------------------------------------------------------
+
+/** a printable member of the ranges if there is one, else the lowest */
+function someMember(r: Ranges): string {
+  for (const [lo, hi] of r) {
+    const a = Math.max(lo, 0x30);
+    if (a <= Math.min(hi, 0x7e)) return String.fromCharCode(a);
+  }
+  for (const [lo, hi] of r) {
+    const a = Math.max(lo, 0x20);
+    if (a <= Math.min(hi, 0x7e)) return String.fromCharCode(a);
+  }
+  return r.length ? String.fromCharCode(r[0]![0]) : "";
+}
+
+/**
+ * A few strings the pattern matches (as a whole, ignoring anchors): one per
+ * top-level alternative, built from the first printable member of each set
+ * and the fewest repetitions. undefined if the pattern is outside the model.
+ */
+export function regexSamples(source: string, flags: number): string[] | undefined {
+  let root: RNode;
+  try {
+    root = new Parser(source, flags).parse();
+  } catch (e) {
+    if (e instanceof RegexUnsupported) return undefined;
+    throw e;
+  }
+  const em = new Emitter(flags);
+  const one = (n: RNode): string => {
+    switch (n.t) {
+      case "set":
+        return someMember(em.ranges(n));
+      case "cat":
+        return n.items.map(one).join("");
+      case "alt":
+        return n.alts.length ? one(n.alts[0]!) : "";
+      case "rep":
+        return one(n.node).repeat(Math.min(n.min, 64));
+      default:
+        return "";
+    }
+  };
+  const alts = root.t === "alt" ? root.alts : [root];
+  return [...new Set(alts.map(one))];
+}
+
+/** a character no set of the pattern holds, if there is one: it matches nothing */
+export function regexOutsider(source: string, flags: number): string | undefined {
+  let root: RNode;
+  try {
+    root = new Parser(source, flags).parse();
+  } catch (e) {
+    if (e instanceof RegexUnsupported) return undefined;
+    throw e;
+  }
+  const em = new Emitter(flags);
+  const all: Ranges = [];
+  const walk = (n: RNode): void => {
+    if (n.t === "set") all.push(...em.ranges(n));
+    else if (n.t === "cat") n.items.forEach(walk);
+    else if (n.t === "alt") n.alts.forEach(walk);
+    else if (n.t === "rep") walk(n.node);
+  };
+  walk(root);
+  const used = norm(all);
+  for (let c = 0x21; c < 0x7f; c++) if (!used.some(([a, b]) => a <= c && c <= b)) return String.fromCharCode(c);
+  return undefined;
+}
+
 // ---- shapes --------------------------------------------------------------------
 
 /**
