@@ -259,3 +259,52 @@ describe("exported tests", () => {
     expect(out).toMatch(/Tests\s+5 failed/);
   }, 120_000);
 });
+
+describe("generators and cancellation", () => {
+  it("runs the body of a generator target", async () => {
+    const { s, rep } = await explore("countUp");
+    try {
+      const bug = planted(rep.newFindings)!;
+      expect(bug.args).toEqual([4]);
+      expect(bug.v8?.verdict).toBe("confirmed");
+      const ok = s.runs.find((r) => r.status === "return" && (r.args[0] as number) === 3);
+      expect(ok?.value).toEqual([0, 1, 2]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("draws from an async generator too", async () => {
+    const { s, rep } = await explore("greet");
+    try {
+      const bug = planted(rep.newFindings)!;
+      expect((bug.args[0] as string).startsWith("boom")).toBe(true);
+      expect(bug.v8?.verdict).toBe("confirmed");
+      expect(s.runs.some((r) => r.status === "return" && Array.isArray(r.value) && r.value.length === 2)).toBe(true);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("has AbortController, and the V8 replay agrees", async () => {
+    const { s, rep } = await explore("cancellable");
+    try {
+      const bug = planted(rep.newFindings)!;
+      expect(bug.args[0] as number).toBeGreaterThan(9);
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("times a signal out on virtual time", async () => {
+    const { s, rep } = await explore("raceDeadline");
+    try {
+      const bug = planted(rep.newFindings)!;
+      expect(bug.args[0] as number).toBeGreaterThan(50);
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+});

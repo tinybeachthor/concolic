@@ -470,6 +470,29 @@ globalThis.setImmediate = (fn, ...a) => __addTimer(fn, 0, a, false);
 globalThis.clearTimeout = __clearTimer;
 globalThis.clearInterval = __clearTimer;
 globalThis.clearImmediate = __clearTimer;
+// the engine's AbortSignal.timeout runs on virtual time: so does this one
+AbortSignal.timeout = (ms) => {
+  const c = new AbortController();
+  globalThis.setTimeout(() => c.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), ms);
+  return c.signal;
+};
+// a generator the target returns is drawn from, as in the engine (host/prelude.js)
+const __MAX_DRAINED = 100;
+const __isGenerator = (r) => {
+  if (r === null || typeof r !== "object") return false;
+  const tag = Object.prototype.toString.call(r);
+  return tag === "[object Generator]" || tag === "[object AsyncGenerator]";
+};
+const __drain = async (g) => {
+  const out = [];
+  while (out.length < __MAX_DRAINED) {
+    const x = await g.next();
+    if (x.done) return out;
+    out.push(x.value);
+  }
+  await g.return();
+  return out;
+};
 const __describe = (e) => (e instanceof Error ? { name: e.name, message: e.message, stack: String(e.stack || "") } : { name: typeof e, message: String(e) });
 // same rules as the engine's cc.runTimer (host/prelude.js): what waits is the
 // pending mock calls in call order, then the next timer; once the target has
@@ -551,6 +574,7 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
       const spread = args.pop();
       return f(...args, ...(Array.isArray(spread) ? spread : []));
     })
+    .then((r) => (__isGenerator(r) ? __drain(r) : r))
     .then(
       (v) => { settled = true; if (!__outcome) __outcome = { status: "return", value: v === undefined ? { $undefined: true } : v }; },
       (e) => { settled = true; if (!__outcome) __outcome = { status: "throw", error: __describe(e) }; },

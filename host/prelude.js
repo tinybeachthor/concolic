@@ -210,6 +210,104 @@
     };
   }
 
+  // AbortController and AbortSignal, as much as Node has of them: abort() with
+  // a reason, events, throwIfAborted, abort(), timeout() on virtual time and
+  // any(). (The V8 replay has the real ones, with timeout() patched to match.)
+  if (typeof globalThis.AbortController !== "function") {
+    const SECRET = {};
+    const handlers = new WeakMap();
+    const fire = (signal, reason) => {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      signal.reason = reason === undefined ? new DOMException("This operation was aborted", "AbortError") : reason;
+      const event = { type: "abort", target: signal, currentTarget: signal };
+      if (typeof signal.onabort === "function") signal.onabort(event);
+      for (const h of handlers.get(signal).slice()) {
+        if (h.once) signal.removeEventListener("abort", h.fn);
+        h.fn.call(signal, event);
+      }
+    };
+    class AbortSignal {
+      constructor(key) {
+        if (key !== SECRET) throw new TypeError("Illegal constructor");
+        this.aborted = false;
+        this.reason = undefined;
+        this.onabort = null;
+        handlers.set(this, []);
+      }
+      addEventListener(type, fn, options) {
+        if (type !== "abort" || typeof fn !== "function") return;
+        const list = handlers.get(this);
+        if (!list.some((h) => h.fn === fn)) list.push({ fn, once: !!(options && typeof options === "object" && options.once) });
+      }
+      removeEventListener(type, fn) {
+        const list = handlers.get(this);
+        const i = list.findIndex((h) => h.fn === fn);
+        if (type === "abort" && i >= 0) list.splice(i, 1);
+      }
+      throwIfAborted() {
+        if (this.aborted) throw this.reason;
+      }
+      get [Symbol.toStringTag]() {
+        return "AbortSignal";
+      }
+      static abort(reason) {
+        const signal = new AbortSignal(SECRET);
+        fire(signal, reason);
+        return signal;
+      }
+      static timeout(ms) {
+        const signal = new AbortSignal(SECRET);
+        globalThis.setTimeout(() => fire(signal, new DOMException("The operation was aborted due to timeout", "TimeoutError")), ms);
+        return signal;
+      }
+      static any(signals) {
+        const signal = new AbortSignal(SECRET);
+        for (const s of signals) {
+          if (s.aborted) {
+            fire(signal, s.reason);
+            break;
+          }
+          s.addEventListener("abort", () => fire(signal, s.reason), { once: true });
+        }
+        return signal;
+      }
+    }
+    class AbortController {
+      constructor() {
+        this.signal = new AbortSignal(SECRET);
+      }
+      abort(reason) {
+        fire(this.signal, reason);
+      }
+      get [Symbol.toStringTag]() {
+        return "AbortController";
+      }
+    }
+    globalThis.AbortSignal = AbortSignal;
+    globalThis.AbortController = AbortController;
+  }
+
+  // A generator a target returns has not run: its values are what it makes, so
+  // they are drawn (up to MAX_DRAINED, then return() runs its finally blocks)
+  // and the run's value is the list. bundle.ts does the same in the V8 replay.
+  const MAX_DRAINED = 100;
+  const isGenerator = (r) => {
+    if (r === null || typeof r !== "object") return false;
+    const tag = Object.prototype.toString.call(r);
+    return tag === "[object Generator]" || tag === "[object AsyncGenerator]";
+  };
+  const drain = async (g) => {
+    const out = [];
+    while (out.length < MAX_DRAINED) {
+      const x = await g.next();
+      if (x.done) return out;
+      out.push(x.value);
+    }
+    await g.return();
+    return out;
+  };
+
   // Called by ccrun in the forked child. Returns a state object; if the
   // target returned a promise, ccrun drains the job queue until it settles.
   cc.start = function (inputJson) {
@@ -229,6 +327,7 @@
       st.error = describeError(e);
       return st;
     }
+    if (isGenerator(r)) r = drain(r);
     if (r !== null && (typeof r === "object" || typeof r === "function") &&
         typeof r.then === "function") {
       r.then(

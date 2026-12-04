@@ -880,7 +880,14 @@ int main(int argc, char **argv)
     SymHostHooks hooks = { .checkpoint = host_checkpoint, .resume_failed = host_resume_failed };
     JS_SymSetHostHooks(&hooks);
 
-    eval_or_die(ctx, (const char *)prelude_js, prelude_js_len, "<prelude>");
+    /* JS_Eval wants the byte after the source to be NUL; the embedded array
+       has none, so what followed it in memory decided whether this loaded */
+    char *prelude = malloc(prelude_js_len + 1);
+    if (!prelude) fatal("out of memory");
+    memcpy(prelude, prelude_js, prelude_js_len);
+    prelude[prelude_js_len] = '\0';
+    eval_or_die(ctx, prelude, prelude_js_len, "<prelude>");
+    free(prelude);
     install_natives(ctx);
     JS_SymSetSkipFilename(ctx, "<prelude>");
 

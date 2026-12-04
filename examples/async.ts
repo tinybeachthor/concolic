@@ -115,3 +115,44 @@ export async function threeSteps(): Promise<number[]> {
   if (seen[0] === 3 && seen[1] === 1) throw new Error("planted: step 3 came first, then 1");
   return seen;
 }
+
+// ---- generators and cancellation -------------------------------------------
+
+/** Nothing here runs until something draws from the generator. */
+export function* countUp(n: number): Generator<number> {
+  for (let i = 0; i < n && i < 5; i++) {
+    if (i === 3 && n === 4) throw new Error("planted: fourth value");
+    yield i;
+  }
+}
+
+export async function* greet(name: string): AsyncGenerator<string> {
+  if (name.startsWith("boom")) throw new Error("planted: boom");
+  yield `hello ${name}`;
+  if (name.length > 5) yield "long name";
+}
+
+/** The abort listener rejects a promise the target waits for. */
+export async function cancellable(n: number): Promise<string> {
+  const ctl = new AbortController();
+  const p = new Promise<string>((resolve, reject) => {
+    ctl.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    setTimeout(() => resolve("done"), 10);
+  });
+  if (n > 5) ctl.abort();
+  try {
+    return await p;
+  } catch {
+    if (n > 9) throw new Error("planted: abort of a big job");
+    return "cancelled";
+  }
+}
+
+/** A deadline on virtual time: a slow job loses to AbortSignal.timeout. */
+export async function raceDeadline(n: number): Promise<string> {
+  const signal = AbortSignal.timeout(100);
+  const timedOut = new Promise<boolean>((resolve) => signal.addEventListener("abort", () => resolve(true)));
+  const work = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), n > 50 ? 200 : 20));
+  if (await Promise.race([timedOut, work])) throw new Error("planted: deadline");
+  return "ok";
+}
