@@ -11,6 +11,7 @@
 // one chosen frontier item, triaging findings, explaining paths and
 // exporting findings as vitest tests.
 import { originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -589,6 +590,20 @@ const MAX_HUNG_MUTANTS = 3;
 /** constants this many lines from an untaken branch side count as near it */
 const NEAR_LINES = 3;
 
+/** solver time spent on one branch side (see Session#sideCosts) */
+export interface SideCost {
+  site: string;
+  dir: boolean;
+  source?: SourceLoc;
+  /** has any run taken this side */
+  covered: boolean;
+  /** frontier items for the side, by the status each ended in */
+  items: number;
+  statuses: Partial<Record<SideStatus, number>>;
+  ms: number;
+  calls: number;
+}
+
 export interface FocusReport {
   focus: Focus;
   branches: number;
@@ -794,6 +809,16 @@ export class Session {
   readonly opts: Opts;
   readonly runs: RunRecord[] = [];
   readonly items: FrontierItem[] = [];
+  /**
+   * Solver time spent for each frontier item (by id): every check made while
+   * planning it, lifts and proofs included. Checks outside a plan (the seed
+   * query, relaxing a focus) are not charged. Used to find how much solver
+   * time goes to sides that stay uncovered (plans/abstract-execution.md,
+   * phase 0).
+   */
+  readonly itemCosts = new Map<number, { ms: number; calls: number }>();
+  /** the item being planned, for whichever async chain asks */
+  readonly #charge = new AsyncLocalStorage<FrontierItem>();
   readonly sites = new Map<string, SiteInfo>();
   readonly findingsByKey = new Map<string, Finding>();
   readonly events = new Map<string, UnmodeledEvent>();
@@ -923,6 +948,7 @@ export class Session {
       sidesTotal: cov.sidesTotal,
       frontier: this.frontierSummary(),
       liveStates: this.#states.length,
+      solverMsByFate: this.solverMsByFate(),
       concretizedVars: this.concreteInputs()?.length ?? 0,
     };
   }
@@ -2305,6 +2331,13 @@ export class Session {
     st.ms += ms;
     st.byOutcome[outcome].n++;
     st.byOutcome[outcome].ms += ms;
+    const item = this.#charge.getStore();
+    if (item) {
+      const c = this.itemCosts.get(item.id) ?? { ms: 0, calls: 0 };
+      c.ms += ms;
+      c.calls++;
+      this.itemCosts.set(item.id, c);
+    }
     metrics.queries.inc({ target: this.target, solver: solver ?? "none", outcome, tier });
   }
 
@@ -2398,7 +2431,11 @@ export class Session {
     return this.#solvers[worker]!;
   }
 
-  async #plan(item: FrontierItem, solver: SmtSolver = this.#solver, mode: SolveMode = "full"): Promise<Plan | null> {
+  #plan(item: FrontierItem, solver: SmtSolver = this.#solver, mode: SolveMode = "full"): Promise<Plan | null> {
+    return this.#charge.run(item, () => this.#planItem(item, solver, mode));
+  }
+
+  async #planItem(item: FrontierItem, solver: SmtSolver, mode: SolveMode): Promise<Plan | null> {
     if (this.opts.quickTimeoutMs <= 0) mode = "full";
     const base = this.runs[item.fromRun]!;
     const sym = base.sym;
@@ -3615,6 +3652,38 @@ export class Session {
       reached: bs.filter((b) => b.reached).length,
       fullyCovered: bs.filter((b) => b.sides[0] && b.sides[1]).length,
     };
+  }
+
+  /**
+   * Solver time charged to each branch side (site and direction) over its
+   * frontier items, with whether any run has taken the side. Sides with no
+   * solver time are left out.
+   */
+  sideCosts(): SideCost[] {
+    const by = new Map<string, SideCost>();
+    for (const it of this.items) {
+      const c = this.itemCosts.get(it.id);
+      if (!c) continue;
+      const key = `${it.site}|${it.dir}`;
+      let e = by.get(key);
+      if (!e) {
+        const s = this.sites.get(it.site);
+        e = { site: it.site, dir: it.dir, source: s?.source, covered: !!s?.covered[it.dir ? 1 : 0], items: 0, ms: 0, calls: 0, statuses: {} };
+        by.set(key, e);
+      }
+      e.items++;
+      e.ms += c.ms;
+      e.calls += c.calls;
+      e.statuses[it.status] = (e.statuses[it.status] ?? 0) + 1;
+    }
+    return [...by.values()].sort((a, b) => b.ms - a.ms);
+  }
+
+  /** solver ms charged to sides some run has taken, and to sides none has */
+  solverMsByFate(): { covered: number; uncovered: number } {
+    const out = { covered: 0, uncovered: 0 };
+    for (const c of this.sideCosts()) out[c.covered ? "covered" : "uncovered"] += c.ms;
+    return out;
   }
 
   frontierSummary(): Record<SideStatus, number> {

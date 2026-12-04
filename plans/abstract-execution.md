@@ -412,6 +412,76 @@ Run `scripts/bench-explore.ts` to the plateau and for 60 s on `examples/*`,
 - **Go/no-go:** go if either ceiling is at least 15% of the time to plateau.
   Otherwise stop, keep this document, and revisit when targets change.
 
+#### Phase 0 results (2026-12-04)
+
+Built: `Session#sideCosts()` charges each solver check (lifts and proofs
+included) to the frontier item being planned, and sums per side with whether
+any run took it by the end; `concolic_side_solver_seconds{fate}` exports the
+split; `bench-explore` prints it per target and in the totals, with `--jsonc`
+(the nine jsonc-parser targets) and `--focus file:start-end`. The existing
+`concolic_frontier_items{status}` gauge already gives the final status counts,
+so no separate `items_final_status` series was added. The refinement pass's
+own time is not counted, only solver calls.
+
+25 targets (the 16 `bench-explore` ones plus 9 from jsonc-parser), Z3,
+seed 1, one run each, on one machine:
+
+| Run | Solver charged | On never-covered sides | Elapsed | Sum of time to plateau |
+| --- | --- | --- | --- | --- |
+| to plateau | 293 s | 236 s | 428 s | 225 s |
+| to plateau, `--tests` | 314 s | 294 s | 438 s | 111 s |
+| 60 s | 280 s | 171 s | 966 s | 198 s |
+| 60 s, `--tests` | 291 s | 231 s | 966 s | 210 s |
+
+Read literally, the gate is met (the §4.1 ceiling is above 15% of time to
+plateau in every run). **The ceiling is much looser than the gate suggests**:
+
+- **It is not a count of unreachable sides.** It is the time on sides no run
+  took, which includes feasible sides nobody found. By final item status in
+  the plateau run: `deferred` 210 s, `infeasible` 59 s, `seen` 24 s. The
+  solver already proved the `infeasible` part unsat, and that part is the
+  most §4.1 could save, and only for the sides the executor can also prove.
+  The `deferred` part is time on queries the solver gave up on; whether those
+  sides are reachable is exactly what is not known.
+- **It sits in three targets**: `node/config.ts#loadPort` (54 s),
+  `cookie parseSetCookieTarget` (77 s) and `roundTripSetCookie` (106 s)
+  hold nearly all of it. The other 22 targets spend under 1 s each on
+  uncovered sides, except `commentValueTarget` (0.06 s).
+- **What those sides are.** The costliest ones are
+  `new Date(val)` followed by `Number.isFinite(date.valueOf())`
+  (`cookie/index.ts:440`), case-insensitive enum matches after
+  `toLowerCase()` (`:448`, `:459`) and loop-carried string state in
+  `path-browserify` `normalizeStringArray` (`:54`, `:82`). The first two are
+  reachable in V8 and blocked here by unmodeled natives; a primitive-domain
+  executor would treat `Date` and `toLowerCase` as top and prove nothing
+  about them. The third needs relational facts about `res` across loop
+  iterations that intervals do not hold.
+- **Against time to plateau the ratio is not meaningful.** The solver time
+  after the plateau (the stop rule waits for 50 more items) counts in the
+  numerator and not in the denominator. In the 60 s runs the ceiling is 18%
+  and 24% of elapsed time.
+
+§4.2 (directed): `--focus` on `parseSetCookieTarget` (`index.ts:455-475`)
+found 371 of 375 charged items "never advanced the focus", 38 s of 38 s, and
+on `orderTotal` 14 of 20 items, 25 ms of 42 ms. This is an **upper bound that
+cannot gate**: it counts an item as wasted if its own run added no focus
+side at that moment, so stepping stones and queries that failed for solver
+reasons count as waste too. A real ceiling needs the necessary-condition
+facts themselves, which is Phase 2's work.
+
+**Verdict.** The measurement does not say that unreachable sides are where
+the time goes. It says the time goes to a handful of sides behind unmodeled
+natives and loop-carried strings. Two cheaper things to try before the
+executor, both already named above, would test that:
+
+1. the `jsshaker` oracle (§4.6) on the cookie and path-browserify bundles,
+   to see whether any of the 14 sides above are removable at all;
+2. a contract for `Date` parsing, `toLowerCase` and `localeCompare`-style
+   natives (§4.5), which would turn the costliest deferred sides into
+   queries the solver can answer.
+
+Phase 1 stays unbuilt until one of those shows the sides are dead.
+
 ### Phase 1: executor plus unreachable sides (§3, §4.1)
 
 - **Files:**
