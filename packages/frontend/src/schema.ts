@@ -95,6 +95,11 @@ export type SchemaNode = (
   | { kind: "optional"; inner: SchemaNode; absent: "undefined" | "null" }
   /** opaque: any, unknown or object, whose shape other sources may supply */
   | { kind: "unsupported"; tsType: string; opaque?: boolean }
+  /**
+   * a function the target is given: each call returns the next value of the
+   * mock `name` (see nameCallbacks), or undefined without `returns`
+   */
+  | { kind: "callback"; name: string; returns?: SchemaNode; async: boolean }
 ) & {
   /** members of the declared type that no input is generated for */
   dropped?: string[];
@@ -182,7 +187,7 @@ export function altsOf(candidates: SchemaNode[], names: string[] = [], droppedBe
     dropped.push(...(candidate.dropped ?? []));
     for (const node of candidate.kind === "alts" ? candidate.alts : [candidate]) {
       if (node.kind === "unsupported") dropped.push(node.tsType);
-      else if (node.wrap) dropped.push(name);
+      else if (node.wrap || node.kind === "callback") dropped.push(name);
       else if (node.kind === "optional") dropped.push(name);
       else if (!isStructured(node)) {
         const same = kept.findIndex((k) => k.kind === node.kind);
@@ -239,7 +244,7 @@ export interface MockSchema {
    * symbolic sources the stubs read: of the Node shims (fs reads,
    * process.env), or whether a mocked call fails ("fails")
    */
-  builtin?: "fs" | "env" | "fails" | "order";
+  builtin?: "fs" | "env" | "fails" | "order" | "callback";
 }
 
 /**
@@ -408,6 +413,8 @@ export class SchemaBuilder {
       return { kind: "array", element: this.build(el, depth + 1), maxLength: this.maxArrayLength };
     }
     if (c.isTupleType(t)) return this.buildTuple(t as ts.TupleTypeReference, depth);
+    const callback = this.callbackOf(t);
+    if (callback) return this.buildCallback(callback, t, depth);
     const wrap = this.wrapOf(t);
     if (wrap) return this.buildWrapped(wrap, t as ts.TypeReference, depth);
     const builtin = this.builtinName(t);
@@ -423,6 +430,27 @@ export class SchemaBuilder {
     if (name !== "Date" && name !== "Map" && name !== "Set") return undefined;
     const standard = symbol!.declarations?.every((d) => /[\\/]lib\.[^\\/]*\.d\.ts$/.test(d.getSourceFile().fileName));
     return standard ? name : undefined;
+  }
+
+  /** the one signature of a plain function type (no properties, no overloads) */
+  callbackOf(t: ts.Type): ts.Signature | undefined {
+    if (!(t.flags & ts.TypeFlags.Object)) return undefined;
+    const sigs = t.getCallSignatures();
+    if (sigs.length !== 1 || t.getConstructSignatures().length || this.checker.getPropertiesOfType(t).length) return undefined;
+    return sigs[0];
+  }
+
+  /** a function whose calls return the (awaited) values of its return type */
+  buildCallback(sig: ts.Signature, t: ts.Type, depth: number): SchemaNode {
+    const ret = sig.getReturnType();
+    const awaited = this.checker.getAwaitedType(ret) ?? ret;
+    const async = awaited !== ret;
+    const returns = awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never) ? undefined : this.build(awaited, depth + 1);
+    if (!returns || returns.kind === "unsupported") {
+      const dropped = returns ? [this.checker.typeToString(t)] : [];
+      return { kind: "callback", name: "", async, ...(dropped.length ? { dropped } : {}) };
+    }
+    return { kind: "callback", name: "", returns, async };
   }
 
   /** Promise<T> or an async iterable of the default library: what the harness wraps */
@@ -524,14 +552,18 @@ export class SchemaBuilder {
    */
   isPlainData(t: ts.Type, brands = false): boolean {
     if (t.getCallSignatures().length || t.getConstructSignatures().length) return false;
+    const instance = !!((t.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class);
     for (const prop of this.checker.getPropertiesOfType(t)) {
-      if (prop.flags & ts.SymbolFlags.Method) return false;
       if (prop.name.startsWith("__@")) {
         if (brands) continue;
         return false;
       }
       const decl = prop.valueDeclaration ?? prop.declarations?.[0] ?? this.at;
-      if (this.checker.getTypeOfSymbolAtLocation(prop, decl).getCallSignatures().length) return false;
+      const pt = this.checker.getTypeOfSymbolAtLocation(prop, decl);
+      // a function member is a callback the target is given, unless a class instance has it
+      if (pt.getCallSignatures().length || prop.flags & ts.SymbolFlags.Method) {
+        if (instance || !this.callbackOf(pt)) return false;
+      }
     }
     return true;
   }
@@ -782,8 +814,50 @@ export function extractSchema(target: Target, opts: SchemaOptions = {}): TargetS
     };
   });
   const line = decl.getSourceFile().getLineAndCharacterOfPosition(decl.getStart()).line + 1;
+  const mocks: MockSchema[] = [];
+  const taken = new Set<string>();
+  for (const p of params) nameCallbacks(p.node, p.varName, mocks, taken);
   const validators = sig.declaration && !ts.isJSDocSignature(sig.declaration) ? findValidators(checker, sig.declaration) : [];
-  return { file, exportName: target.exportName, params, line, ...(validators.length ? { validators } : {}) };
+  return { file, exportName: target.exportName, params, line, ...(mocks.length ? { mocks } : {}), ...(validators.length ? { validators } : {}) };
+}
+
+/**
+ * Names the callbacks in a parameter after where they are (cb_arg0_onSave) and
+ * collects the mock each calls into: call k returns input mock.<name>#k.
+ * Nodes are changed in place.
+ */
+function nameCallbacks(node: SchemaNode, at: string, out: MockSchema[], taken: Set<string>): void {
+  switch (node.kind) {
+    case "callback": {
+      let name = `cb_${at.replace(/[^\w$]+/g, "_").replace(/_+$/, "")}`;
+      while (taken.has(name)) name += "_";
+      taken.add(name);
+      node.name = name;
+      if (node.returns) {
+        out.push({ module: "<callback>", exportName: name, returns: node.returns, async: node.async, builtin: "callback" });
+        nameCallbacks(node.returns, `${name}.ret`, out, taken);
+      }
+      return;
+    }
+    case "object":
+      for (const f of node.fields) nameCallbacks(f.node, `${at}.${f.name}`, out, taken);
+      if (node.index) nameCallbacks(node.index, `${at}[]`, out, taken);
+      return;
+    case "array":
+    case "set":
+      return nameCallbacks(node.element, `${at}[]`, out, taken);
+    case "tuple":
+      return node.elements.forEach((e, i) => nameCallbacks(e, `${at}[${i}]`, out, taken));
+    case "map":
+      nameCallbacks(node.key, `${at}$key`, out, taken);
+      return nameCallbacks(node.value, `${at}$val`, out, taken);
+    case "union":
+      return node.variants.forEach((v, i) => nameCallbacks(v.node, `${at}$${i}`, out, taken));
+    case "alts":
+      return node.alts.forEach((a, i) => nameCallbacks(a, `${at}$${i}`, out, taken));
+    case "optional":
+      return nameCallbacks(node.inner, at, out, taken);
+  }
 }
 
 /** the schema without declared refinements: base types only */

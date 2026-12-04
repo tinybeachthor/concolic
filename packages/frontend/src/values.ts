@@ -149,6 +149,7 @@ export function defaultValue(node: SchemaNode): unknown {
     case "optional":
       return node.absent === "null" ? null : UNDEFINED;
     case "unsupported":
+    case "callback":
       return UNDEFINED;
   }
 }

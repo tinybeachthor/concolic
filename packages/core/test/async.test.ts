@@ -234,6 +234,9 @@ describe("exported tests", () => {
       ["threeSteps", (s) => s.mock(ex("async/quota.ts"), "loadStep")],
       ["sumLater", undefined],
       ["drainStream", undefined],
+      ["withHook", undefined],
+      ["keepSome", undefined],
+      ["viaStore", undefined],
     ];
     for (const [exp, setup] of cases) {
       const s = await Session.create({ file: ex("async.ts"), exportName: exp, ledgerDir: tmp(), mutate: false });
@@ -257,10 +260,13 @@ describe("exported tests", () => {
       "planted: step 3 came first, then 1",
       "planted: seven first",
       "planted: stop after data",
+      "planted: hook said yes",
+      "planted: kept two",
+      "planted: corrupt value",
     ]) {
       expect(out).toContain(message);
     }
-    expect(out).toMatch(/Tests\s+7 failed/);
+    expect(out).toMatch(/Tests\s+10 failed/);
   }, 120_000);
 });
 
@@ -339,6 +345,29 @@ describe("async inputs", () => {
 
   it("takes a Promise property", async () => {
     const { s, rep } = await explore("useConfig");
+    try {
+      const bug = planted(rep.newFindings)!;
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("takes async and sync callbacks", async () => {
+    for (const exp of ["withHook", "keepSome"]) {
+      const { s, rep } = await explore(exp);
+      try {
+        const bug = planted(rep.newFindings)!;
+        expect(bug, exp).toBeDefined();
+        expect(bug.v8?.verdict).toBe("confirmed");
+      } finally {
+        await s.close();
+      }
+    }
+  });
+
+  it("takes the methods of a parameter object", async () => {
+    const { s, rep } = await explore("viaStore");
     try {
       const bug = planted(rep.newFindings)!;
       expect(bug.v8?.verdict).toBe("confirmed");

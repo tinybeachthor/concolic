@@ -83,6 +83,8 @@ const __ALL = { has: () => true };
 const __concreteOf = (c) => c === true ? __ALL : c ? new Set(c) : null;
 const __c = (name) => __concrete !== null && __concrete.has(name);
 // a Promise or async iterable parameter: the value of the node, wrapped
+// a function parameter: calls return the next values of its mock
+const __callback = (node) => node.returns ? () => globalThis.__ccMock(node.name) : node.async ? () => Promise.resolve() : () => undefined;
 const __wrapped = (node, r) => node.wrap === "promise" ? Promise.resolve(r) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
 function __sym(node, path, v) {
   const r = __symNode(node, path, v);
@@ -150,6 +152,7 @@ function __symNode(node, path, v) {
       }
       return alt(0);
     }
+    case "callback": return __callback(node);
     case "optional":
       if (__isAbsent(node, v)) {
         return __c(path + "$present") ? (node.absent === "null" ? null : undefined) : __cc.symAbsent(path + "$present", node.absent === "null");
@@ -407,6 +410,8 @@ const __raw = (v) => {
 };
 const __items = (node, v) => v !== null && typeof v === "object" && Array.isArray(v["$" + node.kind]) ? v["$" + node.kind] : [];
 // a Promise or async iterable parameter: the value of the node, wrapped
+// a function parameter: calls return the next values of its mock
+const __callback = (node) => node.returns ? () => globalThis.__ccMock(node.name) : node.async ? () => Promise.resolve() : () => undefined;
 const __wrapped = (node, r) => node.wrap === "promise" ? Promise.resolve(r) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
 function __val(node, v) {
   const r = __valNode(node, v);
@@ -446,6 +451,7 @@ function __valNode(node, v) {
       const k = __altOf(node, v);
       return k < 0 ? __val(node.alts[0], __dflt(node.alts[0])) : __val(node.alts[k], v);
     }
+    case "callback": return __callback(node);
     case "optional":
       if (__isAbsent(node, v)) return node.absent === "null" ? null : undefined;
       return __val(node.inner, v);

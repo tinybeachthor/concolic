@@ -993,7 +993,7 @@ export class Session {
       { tsconfig: opts.tsconfig, maxArrayLength: opts.maxArrayLength },
     );
     // the Node shims' symbolic sources (fs reads, process.env)
-    schema.mocks = [...BUILTIN_MOCKS];
+    schema.mocks = [...BUILTIN_MOCKS, ...(schema.mocks ?? [])];
     const validators = opts.validators && schema.validators ? await loadValidators(schema.validators, { outDir: opts.outDir }) : undefined;
     const solver = createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores });
     let s: Session;
@@ -3757,7 +3757,7 @@ export class Session {
     // A run that chose which waiting call or timer goes first (mock.$order#c)
     // is replayed by settling the calls by hand, in that order.
     const order = (f.input.mocks["$order"] ?? []).map(Number);
-    const scheduled = order.length > 0 && (this.schema.mocks ?? []).some((m) => !m.builtin && m.async);
+    const scheduled = order.length > 0 && (this.schema.mocks ?? []).some((m) => (!m.builtin || m.builtin === "callback") && m.async);
     if (scheduled) {
       lines.push(
         `const deferred = vi.hoisted(() => {`,
@@ -3776,16 +3776,23 @@ export class Session {
       );
     }
     for (const m of this.schema.mocks ?? []) {
-      if (m.builtin) continue;
+      if (m.builtin && m.builtin !== "callback") continue;
+      // a callback is an argument of the call, not an import: a const the call takes
+      const callback = m.builtin === "callback";
       const calls = f.input.mocks[m.exportName] ?? [];
       // calls the input made to fail (see failsMock) reject or throw the error the engine's stub makes
       const fails = f.input.mocks[failsName(m.exportName)] ?? [];
       if (scheduled && m.async) {
+        const stub = `deferred.stub(${JSON.stringify(m.exportName)}, [${calls.map(jsLiteral).join(", ")}], ${JSON.stringify(fails)})`;
         lines.push(
-          `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
-          `  ...(await importOriginal<object>()),`,
-          `  ${m.exportName}: deferred.stub(${JSON.stringify(m.exportName)}, [${calls.map(jsLiteral).join(", ")}], ${JSON.stringify(fails)}),`,
-          `}));`,
+          ...(callback
+            ? [`const ${m.exportName} = ${stub};`]
+            : [
+                `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
+                `  ...(await importOriginal<object>()),`,
+                `  ${m.exportName}: ${stub},`,
+                `}));`,
+              ]),
         );
         continue;
       }
@@ -3796,10 +3803,14 @@ export class Session {
           : `.${m.async ? "mockResolvedValueOnce" : "mockReturnValueOnce"}(${jsLiteral(calls[k])})`,
       ).join("");
       lines.push(
-        `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
-        `  ...(await importOriginal<object>()),`,
-        `  ${m.exportName}: vi.fn()${chain},`,
-        `}));`,
+        ...(callback
+          ? [`const ${m.exportName} = vi.fn()${chain};`]
+          : [
+              `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
+              `  ...(await importOriginal<object>()),`,
+              `  ${m.exportName}: vi.fn()${chain},`,
+              `}));`,
+            ]),
       );
     }
     const title = `${f.name ?? f.kind}: ${f.message ?? ""}`.trim();
@@ -3865,6 +3876,7 @@ export class Session {
 
 const hasWrap = (n: SchemaNode): boolean =>
   !!n.wrap ||
+  n.kind === "callback" ||
   (n.kind === "object" && n.fields.some((f) => hasWrap(f.node))) ||
   (n.kind === "array" && hasWrap(n.element)) ||
   (n.kind === "tuple" && n.elements.some(hasWrap)) ||
@@ -3890,6 +3902,9 @@ export function jsLiteralFor(node: SchemaNode, v: unknown): string {
         return Array.isArray(v) ? `[${v.map((e, i) => (bare.elements[i] ? jsLiteralFor(bare.elements[i]!, e) : jsLiteral(e))).join(", ")}]` : jsLiteral(v);
       case "optional":
         return v === undefined || isUndefinedMarker(v) || v === null ? jsLiteral(v) : jsLiteralFor(bare.inner, v);
+      case "callback":
+        // calls answer from the mock of that name, declared above the test
+        return bare.returns ? bare.name : bare.async ? "async () => undefined" : "() => undefined";
       default:
         return jsLiteral(v);
     }

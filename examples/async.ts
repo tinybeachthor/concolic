@@ -180,3 +180,30 @@ export async function useConfig(cfg: { level: Promise<number>; name: string }): 
   if (level === 42 && cfg.name === "root") throw new Error("planted: root at 42");
   return `${cfg.name}:${level}`;
 }
+
+/** An async callback: what it resolves to is an input. */
+export async function withHook(n: number, onDone: (n: number) => Promise<boolean>): Promise<string> {
+  if (n > 3 && (await onDone(n))) throw new Error("planted: hook said yes");
+  return "ok";
+}
+
+/** A synchronous callback, called once per item. */
+export function keepSome(items: number[], keep: (x: number) => boolean): number {
+  let kept = 0;
+  for (const x of items) if (keep(x)) kept++;
+  if (kept >= 2) throw new Error("planted: kept two");
+  return kept;
+}
+
+interface Store {
+  load(id: string): Promise<string>;
+  log: (message: string) => void;
+}
+
+/** Methods of a parameter object are callbacks too. */
+export async function viaStore(store: Store, id: string): Promise<string> {
+  const value = await store.load(id);
+  if (value === "corrupt") throw new Error("planted: corrupt value");
+  store.log(value);
+  return value;
+}
