@@ -3807,7 +3807,7 @@ export class Session {
       const v = f.input.mocks.env?.[k];
       return typeof v === "string" ? `  process.env[${JSON.stringify(key)}] = ${JSON.stringify(v)};` : `  delete process.env[${JSON.stringify(key)}];`;
     });
-    const call = `${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")})`;
+    const call = `${this.opts.exportName}(${callArgs(this.schema, f.input.args).map((a, i) => argLiteral(this.schema, i, a)).join(", ")})`;
     const body = scheduled
       ? [
           // the engine's scheduler (host/prelude.js): what waits is the pending calls in
@@ -3861,6 +3861,54 @@ export class Session {
     await writeFile(out, code);
     return { path: out, code };
   }
+}
+
+const hasWrap = (n: SchemaNode): boolean =>
+  !!n.wrap ||
+  (n.kind === "object" && n.fields.some((f) => hasWrap(f.node))) ||
+  (n.kind === "array" && hasWrap(n.element)) ||
+  (n.kind === "tuple" && n.elements.some(hasWrap)) ||
+  (n.kind === "optional" && hasWrap(n.inner));
+
+/** JS source for a value of `node`: a promise or async iterable parameter is built as one */
+export function jsLiteralFor(node: SchemaNode, v: unknown): string {
+  if (!hasWrap(node)) return jsLiteral(v);
+  const { wrap: _, ...bare } = node;
+  const plain = (): string => {
+    switch (bare.kind) {
+      case "object":
+        if (!isPlainObjectValue(v)) return jsLiteral(v);
+        return `{ ${Object.entries(v)
+          .map(([k, x]) => {
+            const f = bare.fields.find((g) => g.name === k);
+            return `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}: ${f ? jsLiteralFor(f.node, x) : jsLiteral(x)}`;
+          })
+          .join(", ")} }`;
+      case "array":
+        return Array.isArray(v) ? `[${v.map((e) => jsLiteralFor(bare.element, e)).join(", ")}]` : jsLiteral(v);
+      case "tuple":
+        return Array.isArray(v) ? `[${v.map((e, i) => (bare.elements[i] ? jsLiteralFor(bare.elements[i]!, e) : jsLiteral(e))).join(", ")}]` : jsLiteral(v);
+      case "optional":
+        return v === undefined || isUndefinedMarker(v) || v === null ? jsLiteral(v) : jsLiteralFor(bare.inner, v);
+      default:
+        return jsLiteral(v);
+    }
+  };
+  const body = plain();
+  if (node.wrap === "promise") return `Promise.resolve(${body})`;
+  if (node.wrap === "asyncIterable") return `(async function* () { yield* ${body}; })()`;
+  return body;
+}
+
+const isPlainObjectValue = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v) && !isUndefinedMarker(v) && !markerOf(v);
+
+/** the literal of the i-th argument of a call (rest elements take their element's node) */
+function argLiteral(schema: TargetSchema, i: number, v: unknown): string {
+  const p = schema.params[Math.min(i, schema.params.length - 1)];
+  if (!p) return jsLiteral(v);
+  const node = p.rest && p.node.kind === "array" ? p.node.element : p.node;
+  return jsLiteralFor(node, v);
 }
 
 /** the arguments of the call an input stands for (rest elements one by one) */

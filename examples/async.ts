@@ -156,3 +156,27 @@ export async function raceDeadline(n: number): Promise<string> {
   if (await Promise.race([timedOut, work])) throw new Error("planted: deadline");
   return "ok";
 }
+
+/** A promise parameter: its value is the input. */
+export async function sumLater(xs: Promise<number[]>): Promise<number> {
+  const list = await xs;
+  if (list.length > 2 && list[0] === 7) throw new Error("planted: seven first");
+  return list.reduce((a, b) => a + b, 0);
+}
+
+/** An async iterable parameter: the elements are the input. */
+export async function drainStream(source: AsyncIterable<string>): Promise<number> {
+  let n = 0;
+  for await (const chunk of source) {
+    if (chunk === "stop" && n > 0) throw new Error("planted: stop after data");
+    n++;
+  }
+  return n;
+}
+
+/** A promise inside an object. */
+export async function useConfig(cfg: { level: Promise<number>; name: string }): Promise<string> {
+  const level = await cfg.level;
+  if (level === 42 && cfg.name === "root") throw new Error("planted: root at 42");
+  return `${cfg.name}:${level}`;
+}

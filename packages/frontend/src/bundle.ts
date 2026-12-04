@@ -82,7 +82,13 @@ let __concrete = null;
 const __ALL = { has: () => true };
 const __concreteOf = (c) => c === true ? __ALL : c ? new Set(c) : null;
 const __c = (name) => __concrete !== null && __concrete.has(name);
+// a Promise or async iterable parameter: the value of the node, wrapped
+const __wrapped = (node, r) => node.wrap === "promise" ? Promise.resolve(r) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
 function __sym(node, path, v) {
+  const r = __symNode(node, path, v);
+  return node.wrap ? __wrapped(node, r) : r;
+}
+function __symNode(node, path, v) {
   switch (node.kind) {
     case "number": { const x = typeof v === "number" ? v : node.example ?? 0; return __c(path) ? x : __cc.symNumber(path, x); }
     case "boolean": return __c(path) ? !!v : __cc.symBool(path, !!v);
@@ -400,7 +406,13 @@ const __raw = (v) => {
   return o;
 };
 const __items = (node, v) => v !== null && typeof v === "object" && Array.isArray(v["$" + node.kind]) ? v["$" + node.kind] : [];
+// a Promise or async iterable parameter: the value of the node, wrapped
+const __wrapped = (node, r) => node.wrap === "promise" ? Promise.resolve(r) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
 function __val(node, v) {
+  const r = __valNode(node, v);
+  return node.wrap ? __wrapped(node, r) : r;
+}
+function __valNode(node, v) {
   switch (node.kind) {
     case "number": return typeof v === "number" ? v : node.example ?? 0;
     case "boolean": return !!v;

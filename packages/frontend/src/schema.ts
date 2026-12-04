@@ -98,6 +98,11 @@ export type SchemaNode = (
 ) & {
   /** members of the declared type that no input is generated for */
   dropped?: string[];
+  /**
+   * the declared type is a Promise of this node's value, or an async iterable
+   * of its elements: inputs are those of the node, the harness wraps the value
+   */
+  wrap?: "promise" | "asyncIterable";
 };
 
 export type ParamType = SchemaNode["kind"];
@@ -177,6 +182,7 @@ export function altsOf(candidates: SchemaNode[], names: string[] = [], droppedBe
     dropped.push(...(candidate.dropped ?? []));
     for (const node of candidate.kind === "alts" ? candidate.alts : [candidate]) {
       if (node.kind === "unsupported") dropped.push(node.tsType);
+      else if (node.wrap) dropped.push(name);
       else if (node.kind === "optional") dropped.push(name);
       else if (!isStructured(node)) {
         const same = kept.findIndex((k) => k.kind === node.kind);
@@ -402,6 +408,8 @@ export class SchemaBuilder {
       return { kind: "array", element: this.build(el, depth + 1), maxLength: this.maxArrayLength };
     }
     if (c.isTupleType(t)) return this.buildTuple(t as ts.TupleTypeReference, depth);
+    const wrap = this.wrapOf(t);
+    if (wrap) return this.buildWrapped(wrap, t as ts.TypeReference, depth);
     const builtin = this.builtinName(t);
     if (builtin) return this.buildBuiltin(builtin, t as ts.TypeReference, depth);
     if (t.flags & ts.TypeFlags.Object && this.isPlainData(t)) return this.buildObject(t, depth);
@@ -415,6 +423,30 @@ export class SchemaBuilder {
     if (name !== "Date" && name !== "Map" && name !== "Set") return undefined;
     const standard = symbol!.declarations?.every((d) => /[\\/]lib\.[^\\/]*\.d\.ts$/.test(d.getSourceFile().fileName));
     return standard ? name : undefined;
+  }
+
+  /** Promise<T> or an async iterable of the default library: what the harness wraps */
+  wrapOf(t: ts.Type): "promise" | "asyncIterable" | undefined {
+    const symbol = t.getSymbol();
+    const name = symbol?.name;
+    const kind =
+      name === "Promise" || name === "PromiseLike"
+        ? "promise"
+        : name === "AsyncIterable" || name === "AsyncIterableIterator" || name === "AsyncGenerator"
+          ? "asyncIterable"
+          : undefined;
+    if (!kind || !(t.flags & ts.TypeFlags.Object)) return undefined;
+    const standard = symbol!.declarations?.every((d) => /[\\/]lib\.[^\\/]*\.d\.ts$/.test(d.getSourceFile().fileName));
+    return standard && this.checker.getTypeArguments(t as ts.TypeReference).length ? kind : undefined;
+  }
+
+  /** the node of the value a promise resolves to (or of the elements an async iterable yields) */
+  buildWrapped(wrap: "promise" | "asyncIterable", t: ts.TypeReference, depth: number): SchemaNode {
+    const arg = this.checker.getTypeArguments(t)[0]!;
+    const inner = this.build(arg, depth + 1);
+    if (inner.kind === "unsupported") return this.unsupported(t);
+    if (wrap === "promise") return { ...inner, wrap };
+    return { kind: "array", element: inner, maxLength: this.maxArrayLength, wrap };
   }
 
   buildBuiltin(name: "Date" | "Map" | "Set", t: ts.TypeReference, depth: number): SchemaNode {
@@ -628,7 +660,10 @@ export class SchemaBuilder {
       return { kind: "number", literals: types.map((u) => (u as ts.NumberLiteralType).value) };
     }
     // discriminated object union: a field with a distinct literal in every member
-    if (types.every((u) => u.flags & ts.TypeFlags.Object || (u.isIntersection() && this.isPlainData(u, true)))) {
+    if (
+      !types.some((u) => this.wrapOf(u)) &&
+      types.every((u) => u.flags & ts.TypeFlags.Object || (u.isIntersection() && this.isPlainData(u, true)))
+    ) {
       const first = this.checker.getPropertiesOfType(types[0]!);
       for (const cand of first) {
         const tags = types.map((u) => {

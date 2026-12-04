@@ -232,6 +232,8 @@ describe("exported tests", () => {
       ["lastWriterWins", (s) => s.mock(ex("async/quota.ts"), "loadProfile")],
       ["withTimeout", (s) => s.mock(ex("async/quota.ts"), "loadProfile")],
       ["threeSteps", (s) => s.mock(ex("async/quota.ts"), "loadStep")],
+      ["sumLater", undefined],
+      ["drainStream", undefined],
     ];
     for (const [exp, setup] of cases) {
       const s = await Session.create({ file: ex("async.ts"), exportName: exp, ledgerDir: tmp(), mutate: false });
@@ -253,10 +255,12 @@ describe("exported tests", () => {
       "planted: stale admin response shown",
       "planted: timed out",
       "planted: step 3 came first, then 1",
+      "planted: seven first",
+      "planted: stop after data",
     ]) {
       expect(out).toContain(message);
     }
-    expect(out).toMatch(/Tests\s+5 failed/);
+    expect(out).toMatch(/Tests\s+7 failed/);
   }, 120_000);
 });
 
@@ -302,6 +306,41 @@ describe("generators and cancellation", () => {
     try {
       const bug = planted(rep.newFindings)!;
       expect(bug.args[0] as number).toBeGreaterThan(50);
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+describe("async inputs", () => {
+  it("takes a Promise parameter", async () => {
+    const { s, rep } = await explore("sumLater");
+    try {
+      const bug = planted(rep.newFindings)!;
+      expect((bug.args[0] as number[])[0]).toBe(7);
+      expect(bug.v8?.verdict).toBe("confirmed");
+      expect(s.schema.params[0]!.node.wrap).toBe("promise");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("takes an async iterable parameter", async () => {
+    const { s, rep } = await explore("drainStream");
+    try {
+      const bug = planted(rep.newFindings)!;
+      expect((bug.args[0] as string[]).includes("stop")).toBe(true);
+      expect(bug.v8?.verdict).toBe("confirmed");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("takes a Promise property", async () => {
+    const { s, rep } = await explore("useConfig");
+    try {
+      const bug = planted(rep.newFindings)!;
       expect(bug.v8?.verdict).toBe("confirmed");
     } finally {
       await s.close();
