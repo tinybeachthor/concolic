@@ -445,7 +445,7 @@ plateau in every run). **The ceiling is much looser than the gate suggests**:
   sides are reachable is exactly what is not known.
 - **It sits in three targets**: `node/config.ts#loadPort` (54 s),
   `cookie parseSetCookieTarget` (77 s) and `roundTripSetCookie` (106 s)
-  hold nearly all of it (about 237 s of the 236 s, which rounds).
+  hold nearly all of it (54 + 77 + 106 s, each rounded, against 236 s).
   The other 22 targets spend 0.1 s or less each on uncovered sides.
 - **What those sides are.** The costliest ones are
   `new Date(val)` followed by `Number.isFinite(date.valueOf())`
