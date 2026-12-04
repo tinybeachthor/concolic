@@ -445,8 +445,8 @@ plateau in every run). **The ceiling is much looser than the gate suggests**:
   sides are reachable is exactly what is not known.
 - **It sits in three targets**: `node/config.ts#loadPort` (54 s),
   `cookie parseSetCookieTarget` (77 s) and `roundTripSetCookie` (106 s)
-  hold nearly all of it. The other 22 targets spend under 1 s each on
-  uncovered sides, except `commentValueTarget` (0.06 s).
+  hold nearly all of it (about 237 s of the 236 s, which rounds).
+  The other 22 targets spend 0.1 s or less each on uncovered sides.
 - **What those sides are.** The costliest ones are
   `new Date(val)` followed by `Number.isFinite(date.valueOf())`
   (`cookie/index.ts:440`), case-insensitive enum matches after
