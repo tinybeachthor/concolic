@@ -5,6 +5,7 @@
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
 //                                 [--no-medium] [--no-shape] [--loop-free] [--tests] [--no-resume]
 //                                 [--no-mutate] [--seed N] [--search on|measure] [--search-ms N]
+//                                 [--jsonc] [--workers N]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -43,6 +44,14 @@ const TARGETS: Target[] = [
   ["real/cookie/harness.ts", "roundTripCookie"],
   ["real/cookie/harness.ts", "roundTripSetCookie"],
 ].map(([f, e]) => ({ file: `examples/${f}`, exportName: e! }));
+
+// the jsonc-parser targets, behind --jsonc (slow: they run to the time limit)
+if (process.argv.includes("--jsonc")) {
+  for (const e of [
+    "scanTarget", "commentValueTarget", "stripCommentsTarget", "differentialTarget", "treeTarget",
+    "locationTarget", "formatTarget", "modifyPropertyTarget", "modifyItemTarget",
+  ]) TARGETS.push({ file: "examples/real/jsonc-parser/harness.ts", exportName: e });
+}
 
 export interface TargetResult {
   target: string;
@@ -85,6 +94,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     ...(process.argv.includes("--no-resume") ? { resume: false } : {}),
     mutate: !process.argv.includes("--no-mutate"),
     mutateSeed: Number(arg("--seed") ?? 1),
+    ...(arg("--workers") ? { workers: Number(arg("--workers")) } : {}),
     ...(arg("--search") ? { search: arg("--search") as "on" | "measure" } : {}),
     ...(arg("--search-ms") ? { searchMs: Number(arg("--search-ms")) } : {}),
   });
