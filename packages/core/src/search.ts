@@ -58,6 +58,8 @@ export interface SearchResult {
 
 /** strings are not grown past this */
 const MAX_LEN = 256;
+/** most pieces a derived string may have for a write to be tried */
+const MAX_SEGS = 64;
 /** characters per string AVM tries per pass */
 const MAX_CHARS = 64;
 
@@ -381,12 +383,15 @@ export function writeInto(
     return typeof cur === "string" ? cur.slice(x.from, x.to) : undefined;
   };
   const out: [string, ModelValue][] = [];
+  // a string built from very many pieces (a padding, a repeat) is no input field
+  if (segs.length > MAX_SEGS) return out;
+  const texts = segs.map(text);
   for (let i = 0; i < segs.length; i++) {
     const x = segs[i]!;
     if (isNumSeg(x)) {
       if (typeof state.get(x.n) !== "number") continue;
-      const before = segs.slice(0, i).map(text);
-      const after = segs.slice(i + 1).map(text);
+      const before = texts.slice(0, i);
+      const after = texts.slice(i + 1);
       if (before.includes(undefined) || after.includes(undefined)) continue;
       const head = before.join("");
       const tail = after.join("");
@@ -396,8 +401,8 @@ export function writeInto(
       continue;
     }
     if (!isVarSeg(x) || typeof state.get(x.v) !== "string") continue;
-    const before = segs.slice(0, i).map(text);
-    const after = segs.slice(i + 1).map(text);
+    const before = texts.slice(0, i);
+    const after = texts.slice(i + 1);
     if (before.includes(undefined) || after.includes(undefined)) continue;
     const head = before.join("");
     const tail = after.join("");
@@ -548,7 +553,7 @@ export function search(p: SearchProblem): SearchResult {
           const head = t.slice(0, f);
           const body = withoutAll(t.slice(f), pat);
           if (tv < 0) return write(x, [head + body]);
-          if (tv < f) return false;
+          if (tv < f || tv - f > MAX_LEN) return false;
           const lead = body.length >= tv - f ? body.slice(0, tv - f) : body + "a".repeat(tv - f - body.length);
           return write(x, [head + lead + pat + body.slice(tv - f), head + lead + pat]);
         }
