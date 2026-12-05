@@ -4,7 +4,7 @@
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
 //                                 [--no-medium] [--no-shape] [--loop-free] [--tests] [--no-resume]
-//                                 [--no-mutate] [--seed N] [--search on|measure] [--search-ms N]
+//                                 [--no-mutate] [--seed N] [--search on|off|measure] [--search-ms N]
 //                                 [--jsonc] [--workers N]
 //
 // Each target is explored once (up to --time seconds, or until coverage
@@ -95,7 +95,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     mutate: !process.argv.includes("--no-mutate"),
     mutateSeed: Number(arg("--seed") ?? 1),
     ...(arg("--workers") ? { workers: Number(arg("--workers")) } : {}),
-    ...(arg("--search") ? { search: arg("--search") as "on" | "measure" } : {}),
+    ...(arg("--search") ? { search: arg("--search") as "on" | "off" | "measure" } : {}),
     ...(arg("--search-ms") ? { searchMs: Number(arg("--search-ms")) } : {}),
   });
   try {

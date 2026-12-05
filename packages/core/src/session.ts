@@ -220,8 +220,8 @@ export interface SessionOptions {
   /**
    * when a query gives up, search for a model by branch distance over the
    * path's conditions (search.ts): "on" runs what it finds, "measure" only
-   * counts it (solverStats.refine.search). Default "off"; CONCOLIC_SEARCH
-   * sets it.
+   * counts it (solverStats.refine.search), "off" skips it. Default "on";
+   * CONCOLIC_SEARCH sets it.
    */
   search?: "off" | "measure" | "on";
   /** time limit of one such search (default 20 ms) */
@@ -972,7 +972,7 @@ export class Session {
       refineRounds: o.refineRounds ?? 0,
       refineHints: o.refineHints ?? true,
       refineCandidates: o.refineCandidates ?? 8,
-      search: o.search ?? (process.env.CONCOLIC_SEARCH as "off" | "measure" | "on" | undefined) ?? "off",
+      search: o.search ?? (process.env.CONCOLIC_SEARCH as "off" | "measure" | "on" | undefined) ?? "on",
       searchMs: o.searchMs ?? 20,
       shapeGuidance: o.shapeGuidance ?? true,
       mutate: o.mutate ?? true,
