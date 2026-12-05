@@ -73,6 +73,11 @@ extern bool sym_active;
 extern bool sym_keep_ret;
 
 uint32_t sym_var(const char *name, SymKind kind, double concrete);
+/* While on, a variable named like an existing one is that variable (its node
+   is returned, nothing is added): a harness building one input twice, for two
+   versions of the target, gets one set of variables. Off at the start of
+   every run. */
+void sym_reuse(bool on);
 /* vars carry the trace length at creation ("at") for resume pins */
 uint32_t sym_var_str(const char *name, const char *s, size_t len);
 uint32_t sym_num(double v);

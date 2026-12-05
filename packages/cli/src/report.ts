@@ -4,6 +4,21 @@ import type { CiReport, TargetReport } from "./ci.ts";
 
 const where = (f: Finding) => (f.location ? `${f.location.file.split("/").slice(-2).join("/")}:${f.location.line}` : "");
 const describe = (f: Finding) => `${f.name ?? f.kind}: ${f.message ?? ""}`;
+const MAX_SHOWN = 5;
+
+/** a difference from the base revision: where, and what each version returned */
+const change = (f: Finding) =>
+  `\`${f.v8?.message ?? f.message}\` for input \`${JSON.stringify(f.args)}\`: ${f.v8?.change ? `base ${f.v8.change.base}, now ${f.v8.change.head}` : "see the finding"}`;
+
+/** what the comparison with the base left out, if anything */
+function left(c: NonNullable<TargetReport["changes"]>): string {
+  const parts = [
+    c.unconfirmed && `${c.unconfirmed} not reproduced on Node`,
+    c.notCompared && `${c.notCompared} runs timed out or failed`,
+    c.reads && `${c.reads} runs read files or the environment`,
+  ].filter(Boolean);
+  return parts.length ? ` (${parts.join(", ")})` : "";
+}
 
 export function markdown(r: CiReport): string {
   const lines = [
@@ -23,6 +38,25 @@ export function markdown(r: CiReport): string {
   const refined = r.targets.filter((t) => t.refinement);
   if (refined.length) lines.push("", ...refined.map((t) => `- \`${t.target}\`: ${t.refinement}`));
   for (const t of r.targets) {
+    const c = t.changes;
+    if (!c) continue;
+    if (c.skipped) lines.push("", `- \`${t.target}\`: not compared with the base: ${c.skipped}`);
+    else if (!c.differences.length) lines.push("", `- \`${t.target}\`: same results as ${c.base.slice(0, 10)} on ${c.inputs.run + c.searchRuns} inputs${left(c)}`);
+  }
+  for (const t of r.targets) {
+    const c = t.changes;
+    if (!c?.differences.length) continue;
+    lines.push(
+      "",
+      `### \`${t.target}\`: ${c.differences.length} difference${c.differences.length === 1 ? "" : "s"} from ${c.base.slice(0, 10)}${left(c)}`,
+      "",
+      r.failOnChange ? "Results differ from the base's on these inputs." : "Results differ from the base's on these inputs. Intended changes show up here too: check each is what the change is for.",
+      "",
+      ...c.differences.slice(0, MAX_SHOWN).map((f) => `- ${change(f)}`),
+      ...(c.differences.length > MAX_SHOWN ? [`- and ${c.differences.length - MAX_SHOWN} more`] : []),
+    );
+  }
+  for (const t of r.targets) {
     if (t.error) lines.push("", `### \`${t.target}\`: error`, "", "```", t.error, "```");
     if (!t.failing.length) continue;
     lines.push("", `### \`${t.target}\``, "");
@@ -40,11 +74,15 @@ export function junit(r: CiReport): string {
   const cases = r.targets.map((t: TargetReport) => {
     const time = (t.elapsedMs / 1000).toFixed(3);
     if (t.error) return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"><error message="${xml(t.error)}"/></testcase>`;
-    if (!t.failing.length) return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"/>`;
-    const body = t.failing.map((f) => `${describe(f)} at ${where(f)}\ninput: ${JSON.stringify(f.args)}`).join("\n\n");
-    return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"><failure message="${xml(`${t.failing.length} finding(s)`)}">${xml(body)}</failure></testcase>`;
+    const changes = r.failOnChange ? (t.changes?.differences ?? []) : [];
+    if (!t.failing.length && !changes.length) return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"/>`;
+    const body = [
+      ...t.failing.map((f) => `${describe(f)} at ${where(f)}\ninput: ${JSON.stringify(f.args)}`),
+      ...changes.map((f) => `differs from the base: ${change(f)}`),
+    ].join("\n\n");
+    return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"><failure message="${xml(`${t.failing.length + changes.length} finding(s)`)}">${xml(body)}</failure></testcase>`;
   });
-  const failures = r.targets.filter((t) => t.failing.length).length;
+  const failures = r.targets.filter((t) => t.failing.length || (r.failOnChange && t.changes?.differences.length)).length;
   const errors = r.targets.filter((t) => t.error).length;
   return [
     `<?xml version="1.0" encoding="UTF-8"?>`,

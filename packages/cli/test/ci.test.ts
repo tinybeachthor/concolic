@@ -71,6 +71,18 @@ describe("diff parsing", () => {
   });
 });
 
+// the change under review silently doubles what it tripled before: nothing throws
+const SCALE_V1 = `export function scale(n: number): number {
+  if (n > 10) return n * 2;
+  return n;
+}
+`;
+const SCALE_V2 = `export function scale(n: number): number {
+  if (n > 10) return n * 3;
+  return n;
+}
+`;
+
 describe("concolic ci", () => {
   it("explores new targets, then only changed code, and fails on a new bug", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "concolic-ci-"));
@@ -103,6 +115,41 @@ describe("concolic ci", () => {
 
     expect(markdown(second)).toContain("planted: boom");
     expect(junit(second)).toMatch(/<testsuite name="concolic" tests="2" failures="1"/);
+  });
+
+  it("reports where results differ from the base's, and fails on that only when asked", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "concolic-ci-"));
+    git(root, "init", "-q", "-b", "main");
+    writeFileSync(path.join(root, "scale.ts"), SCALE_V1);
+    git(root, "add", ".");
+    git(root, "commit", "-q", "-m", "base");
+    const config: CiConfig = { targets: ["scale.ts#scale"], budgetSeconds: 40, base: "main", workers: 2 };
+    const first = await runCi({ config, root });
+    // a target with no corpus yet is explored in full: nothing to compare
+    expect(first.targets[0]!.mode).toBe("new");
+    expect(first.targets[0]!.changes).toBeUndefined();
+
+    git(root, "checkout", "-q", "-b", "feature");
+    writeFileSync(path.join(root, "scale.ts"), SCALE_V2);
+    git(root, "commit", "-q", "-am", "change");
+    const second = await runCi({ config, root });
+    const changes = second.targets[0]!.changes!;
+    expect(second.targets[0]!.mode).toBe("changed");
+    expect(changes.differences.length).toBe(1);
+    expect(changes.differences[0]!.args[0]).toBeGreaterThan(10);
+    // what the change is for is not a failure
+    expect(second.failed).toBe(false);
+    expect(markdown(second)).toMatch(/1 difference from/);
+    expect(markdown(second)).toMatch(/base \d+, now \d+/);
+    expect(junit(second)).not.toContain("<failure");
+
+    const strict = await runCi({ config: { ...config, compare: { fail: true } }, root });
+    expect(strict.failed).toBe(true);
+    expect(junit(strict)).toMatch(/<failure message="1 finding\(s\)">[^]*differs from the base/);
+
+    const off = await runCi({ config: { ...config, compare: false }, root });
+    expect(off.targets[0]!.changes).toBeUndefined();
+    expect(markdown(off)).not.toContain("difference");
   });
 
   const split: CiConfig = { targets: ["split.ts#run"], budgetSeconds: 20 };

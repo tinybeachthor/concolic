@@ -5,8 +5,10 @@ import path from "node:path";
 import { z } from "zod";
 import {
   AssumptionError,
+  compareVersions,
   jsLiteral,
   Session,
+  type CompareReport,
   type ExploreReport,
   type Finding,
   type RunInput,
@@ -37,6 +39,11 @@ Steering tools:
 - frontier + explore_branch: list unexplored branch sides and try a specific one.
 - coverage: branch points in a file and which sides runs have reached.
 - explain: the conditions a run took; export_test: write a vitest repro.
+- compare: run the target and its version at another git revision (default
+  origin/main, as this branch left it; uncommitted edits count as the new
+  version) on the same inputs, and list the inputs where their results
+  differ, each with what both returned. A difference is a question, not a
+  bug: it may be what the change is for. The open session is left as it was.
 - seed_from_tests: run the project's passing tests and start from the inputs
   they call the target with, so exploration goes on where they stop; throws the
   tests assert are marked expected. Mismatches usually mean a test mocks a
@@ -126,6 +133,29 @@ function seedView(r: SeedReport, s: Session): Json {
           ...(mocks.length ? { hint: `these tests mock ${mocks.join(", ")}: mock the ones the target needs, then seed again` } : {}),
         }
       : {}),
+  };
+}
+
+function compareView(rep: CompareReport, s: Session): Json {
+  return {
+    base: rep.base.slice(0, 10),
+    ...(rep.skipped ? { skipped: rep.skipped } : {}),
+    differences: rep.differences.map((f) => ({
+      at: f.v8?.message ?? f.message,
+      input: inputText(f.input, s),
+      base_returned: f.v8?.change?.base,
+      now_returned: f.v8?.change?.head,
+    })),
+    ...(rep.differences.length
+      ? { note: "results differ from the base's on these inputs; an intended change shows up here too, so check each is what the change is for" }
+      : {}),
+    ...(rep.unconfirmed ? { not_reproduced_on_node: rep.unconfirmed } : {}),
+    ...(rep.notCompared ? { timed_out_or_failed: rep.notCompared } : {}),
+    ...(rep.reads ? { not_compared_because_of_reads: rep.reads } : {}),
+    inputs_run: rep.inputs.run,
+    search_runs: rep.searchRuns,
+    ...(rep.focus.length ? { changed_code: rep.focus } : {}),
+    elapsed_ms: Math.round(rep.elapsedMs),
   };
 }
 
@@ -294,6 +324,24 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         skipCovered: a.skip_covered,
       });
       return reportView(rep, s);
+    }),
+  );
+
+  server.registerTool(
+    "compare",
+    {
+      description:
+        "Compare the open target with the same function at another git revision: both run on the same inputs (the ones found so far, then ones the solver looks for where the code changed), and the inputs where the results differ are listed with what each version returned. Assumptions and mocks carry over; the open session is not changed. Nothing is compared if the revision has no such function, its parameters differ, or nothing it is built from changed.",
+      inputSchema: {
+        base: z.string().optional().describe("git revision, default origin/main; compared from the commit this branch left it at"),
+        time_ms: z.number().int().positive().optional().describe("default 20000"),
+        max_runs: z.number().int().positive().optional().describe("runs of the search, default: until the time is up or it stalls"),
+        search: z.boolean().optional().describe("false: only run the inputs found so far on both versions (default true)"),
+      },
+    },
+    handle(async (a) => {
+      const s = need();
+      return compareView(await compareVersions(s, { base: a.base, timeMs: a.time_ms ?? 20_000, maxRuns: a.max_runs, search: a.search ?? true }), s);
     }),
   );
 

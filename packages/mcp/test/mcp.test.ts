@@ -2,7 +2,8 @@
 // the report, steer (triage, mock, assume, focus), explore again.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,7 +41,7 @@ describe("MCP server", () => {
   it("lists its tools and instructions", async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name);
-    for (const n of ["open_target", "explore", "triage", "mock", "assume", "focus", "frontier", "explain", "export_test"]) {
+    for (const n of ["open_target", "explore", "triage", "mock", "assume", "focus", "frontier", "explain", "export_test", "compare"]) {
       expect(names).toContain(n);
     }
     expect(client.getInstructions()).toMatch(/open_target -> explore/);
@@ -139,5 +140,42 @@ describe("MCP server", () => {
     expect(opened.validation_schemas).toEqual([{ name: "Account", param: "raw", how: "call" }]);
     const explored = await call("explore", { max_runs: 60 });
     expect(explored.new_findings.map((f: { error: string }) => f.error)).toEqual(["Error: planted: seats"]);
+  });
+
+  it("compares the open target with its version at another revision", async () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "concolic-mcp-compare-")));
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" },
+      });
+    git("init", "-q", "-b", "main");
+    writeFileSync(
+      path.join(dir, "price.ts"),
+      `export function price(code: string, n: number): number {\n  if (code === "magic") return 100;\n  if (n > 10) return n * 2;\n  return n;\n}\n`,
+    );
+    git("add", ".");
+    git("commit", "-q", "-m", "base");
+    git("checkout", "-q", "-b", "feature");
+    // the change drops the special case: nothing throws
+    writeFileSync(path.join(dir, "price.ts"), `export function price(code: string, n: number): number {\n  if (n > 10) return n * 2;\n  return n;\n}\n`);
+    git("commit", "-q", "-am", "change");
+
+    await call("open_target", { file: path.join(dir, "price.ts"), export: "price" });
+    await call("explore", { max_runs: 30, time_ms: 10_000, until: "plateau" });
+    const before = await call("status");
+    const r = await call("compare", { base: "main", time_ms: 15_000 });
+    expect(r.skipped).toBeUndefined();
+    expect(r.differences).toHaveLength(1);
+    expect(r.differences[0].input.code).toBe('"magic"');
+    expect(r.differences[0].base_returned).toBe("100");
+    expect(r.note).toMatch(/intended change/);
+    // the open session is as it was
+    const after = await call("status");
+    expect(after.runs).toBe(before.runs);
+    expect(after.findings).toEqual(before.findings);
+
+    // a revision that is not there says so
+    await expect(call("compare", { base: "no-such-branch" })).rejects.toThrow();
   });
 });

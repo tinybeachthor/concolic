@@ -5,6 +5,7 @@
 import { build, type Plugin } from "esbuild";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { builtinModules } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,16 +23,42 @@ export interface BundleResult {
   mapPath: string;
 }
 
+/**
+ * A second version of the target, to run beside it: the same function in a
+ * copy of the project at another revision (see packages/core/src/base.ts).
+ */
+export interface BundleAgainst {
+  /** the target's file in the copy */
+  baseFile: string;
+  /** the project the target's file belongs to, and its copy */
+  headRoot: string;
+  baseRoot: string;
+}
+
 export interface BundleOptions {
   /** directory for build output; defaults to <cwd>/.concolic/build */
   outDir?: string;
   /** when given, arguments of supported types become symbolic inputs */
   schema?: TargetSchema;
+  /**
+   * Call the other version of the target on the same inputs and fail with
+   * BehaviorChange where the results differ. Needs a schema.
+   */
+  against?: BundleAgainst;
+}
+
+/** the copy's counterpart of a file of the project */
+export function baseOf(a: Pick<BundleAgainst, "headRoot" | "baseRoot">, file: string): string {
+  return path.join(a.baseRoot, path.relative(a.headRoot, file));
 }
 
 // both harnesses take what a value is from the controller's own definitions
 const VALUES = fileURLToPath(new URL("./values.ts", import.meta.url));
 const VALUES_IMPORT = `import { altIndex as __altOf, defaultValue as __dflt, isAbsent as __isAbsent, isStepped as __isStepped, isUndefinedMarker as __isU, markerOf as __marker } from ${JSON.stringify(VALUES)};`;
+
+// the comparison of two versions' results is code of the controller's too
+const COMPARE = fileURLToPath(new URL("./compare.ts", import.meta.url));
+const COMPARE_IMPORT = `import { difference as __difference, sameError as __sameError } from ${JSON.stringify(COMPARE)};`;
 
 // Walks a schema at run time and wraps every leaf as a symbolic input named
 // by its path: arg0, arg0.user.name, arg0.items[1], arg0.items.length,
@@ -132,7 +159,55 @@ function __sym(node, path, v) {
 }
 `;
 
-function harnessSource(absFile: string, exportName: string, schema?: TargetSchema): string {
+// The entry of a harness running two versions: both are called with the same
+// inputs, built twice because either may change what it is given, and the
+// results are compared with ordinary code, so that where they differ is a
+// branch the solver can take. A difference fails the run with BehaviorChange;
+// it is thrown from here, not from compare.ts, so that findings are told apart
+// by what differs and not lumped together by where the comparison is written.
+const COMPARISON = `
+const __errName = (e) => (e instanceof Error ? e.name : typeof e);
+const __change = (what) => { throw Object.assign(new Error(what), { name: "BehaviorChange" }); };
+const __thenable = (x) => x !== null && typeof x === "object" && typeof x.then === "function";
+const __settle = (fn) => {
+  try {
+    const r = fn();
+    return __thenable(r) || (typeof r === "function" && typeof r.then === "function") ? r.then((ok) => ({ ok }), (err) => ({ err })) : { ok: r };
+  } catch (err) {
+    return { err };
+  }
+};
+// reading files or the environment gives each version other inputs than the
+// other (they are numbered in the order of the reads): nothing to compare
+const __compare = (h, b) => {
+  if (__read) return __ccNote("compare", "read");
+  if ("err" in h || "err" in b) {
+    if ("err" in h && "err" in b) {
+      if (!__sameError(h.err, b.err)) __change("throws " + __errName(h.err) + " where the base throws " + __errName(b.err));
+      return;
+    }
+    if ("err" in h) __change("throws " + __errName(h.err) + " where the base returns");
+    __change("returns where the base throws " + __errName(b.err));
+  }
+  const d = __difference(h.ok, b.ok);
+  if (d !== undefined) __change(d);
+};
+__cc.entry = (input) => {
+  // one set of variables for both versions' arguments and mocked calls
+  __cc.symReuse(true);
+  const hargs = __argsFor(f, input);
+  const bargs = __argsFor(fb, input);
+  const head = __settle(() => f(...hargs));
+  const rest = (h) => {
+    __cc.resetEnv();
+    for (const k of Object.keys(__mockCalls)) delete __mockCalls[k];
+    const base = __settle(() => fb(...bargs));
+    return __thenable(base) ? base.then((b) => __compare(h, b)) : __compare(h, base);
+  };
+  return __thenable(head) ? head.then(rest) : rest(head);
+};`;
+
+function harnessSource(absFile: string, exportName: string, schema?: TargetSchema, against?: BundleAgainst): string {
   const lines = [
     `import * as m from ${JSON.stringify(absFile)};`,
     `const f = m[${JSON.stringify(exportName)}];`,
@@ -140,16 +215,28 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
       `export ${exportName} of ${absFile} is not a function`,
     )});`,
   ];
+  if (against && schema) {
+    lines.push(
+      `import * as mb from ${JSON.stringify(against.baseFile)};`,
+      `const fb = mb[${JSON.stringify(exportName)}];`,
+      `if (typeof fb !== "function") throw new Error(${JSON.stringify(`export ${exportName} of ${against.baseFile} is not a function`)});`,
+      COMPARE_IMPORT,
+    );
+  }
   if (schema) {
     lines.unshift(VALUES_IMPORT);
     const params = schema.params.map((p) => ({ varName: p.varName, node: p.node, rest: p.rest }));
-    const mocks = Object.fromEntries((schema.mocks ?? []).map((m) => [m.exportName, { node: m.returns, async: m.async }]));
+    const mocks = Object.fromEntries(
+      (schema.mocks ?? []).map((m) => [m.exportName, { node: m.returns, async: m.async, ...(m.builtin ? { builtin: true } : {}) }]),
+    );
     lines.push(SYMBOLIZER);
     lines.push(`const __params = ${JSON.stringify(params)};`);
     // each call k of a mocked function returns symbolic input mock.<name>#k
     lines.push(`const __mocks = ${JSON.stringify(mocks)};`);
     lines.push(`let __mockInput = {};`);
     lines.push(`const __mockCalls = {};`);
+    // a version of the target read a file or an environment variable
+    lines.push(`let __read = false;`);
     // building inputs is not the target's doing: its branches stay out of
     // coverage and the run's shape (and a resumed run takes other ones here
     // than a fresh run)
@@ -157,6 +244,7 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     lines.push(`globalThis.__ccMock = (name) => __quiet(() => {
   const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
   const m = __mocks[name];
+  if (m.builtin) __read = true;
   // a resumed run gets the new input here (see sym_resume in the engine)
   const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
   if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
@@ -165,31 +253,30 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
 });`);
     // a rest parameter's elements are passed one by one; the function's own
     // rest array then takes the symbolic length (see symRest)
-    lines.push(`const __spread = (p, v) => {
+    lines.push(`const __spread = (fn, p, v) => {
   if (p.node.kind !== "array") {
     const x = __sym(p.node, p.varName, v);
     return Array.isArray(x) ? x : [];
   }
   const xs = __elements(p.node, v).map((e, i) => __sym(p.node.element, p.varName + "[" + i + "]", e));
   const length = p.varName + ".length";
-  if (!__c(length)) __cc.symRest(f, __cc.symArray(length, xs.slice()));
+  if (!__c(length)) __cc.symRest(fn, __cc.symArray(length, xs.slice()));
   return xs;
 };`);
-    lines.push(`__cc.entry = (input) => {
-  // what the target is called with: its arguments, a rest parameter's one by one
-  const args = __quiet(() => {
-    __mockInput = input.mocks ?? {};
-    __concrete = __concreteOf(input.concrete);
-    const args = [];
-    for (let i = 0; i < __params.length; i++) {
-      const p = __params[i];
-      if (p.rest) return [...args, ...__spread(p, input.args[i])];
-      args[i] = __sym(p.node, p.varName, input.args[i]);
-    }
-    return args;
-  });
-  return f(...args);
-};`);
+    // what the target is called with: its arguments, a rest parameter's one by one
+    lines.push(`const __argsFor = (fn, input) => __quiet(() => {
+  __mockInput = input.mocks ?? {};
+  __concrete = __concreteOf(input.concrete);
+  const args = [];
+  for (let i = 0; i < __params.length; i++) {
+    const p = __params[i];
+    if (p.rest) return [...args, ...__spread(fn, p, input.args[i])];
+    args[i] = __sym(p.node, p.varName, input.args[i]);
+  }
+  return args;
+});`);
+    if (against) lines.push(COMPARISON);
+    else lines.push(`__cc.entry = (input) => f(...__argsFor(f, input));`);
   } else {
     lines.push(`__cc.entry = (input) => f(...input.args.map((v) => (v !== null && typeof v === "object" && v.$undefined === true ? undefined : v)));`);
   }
@@ -200,12 +287,13 @@ export async function bundleTarget(target: Target, opts: BundleOptions = {}): Pr
   const absFile = path.resolve(target.file);
   const outDir = path.resolve(opts.outDir ?? path.join(process.cwd(), ".concolic", "build"));
   await mkdir(outDir, { recursive: true });
-  const harness = harnessSource(absFile, target.exportName, opts.schema);
+  const against = opts.schema ? opts.against : undefined;
+  const harness = harnessSource(absFile, target.exportName, opts.schema, against);
   const key = createHash("sha256").update(absFile + "#" + target.exportName + "#" + harness).digest("hex").slice(0, 12);
   const bundlePath = path.join(outDir, `${path.basename(absFile).replace(/\.[^.]+$/, "")}.${key}.js`);
 
   const result = await build({
-    plugins: [nodeBuiltinsPlugin("engine"), mockPlugin(userMocks(opts.schema))],
+    plugins: [nodeBuiltinsPlugin("engine"), ...(against ? [basePlugin(against)] : []), mockPlugin(userMocks(opts.schema), against)],
     inject: [path.join(SHIMS_DIR, "globals.mjs")],
     stdin: {
       contents: harness,
@@ -482,8 +570,15 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
   ].join("\n");
 }
 
-/** Bundles the target for a replay of inputs on Node (V8). */
-export async function bundleReplay(schema: TargetSchema, opts: { outDir?: string } = {}): Promise<string> {
+/**
+ * Bundles the target for a replay of inputs on Node (V8). With `base`, the
+ * schema's file is the target's file in the copy of the project, and what it
+ * imports from the project comes from the copy too.
+ */
+export async function bundleReplay(
+  schema: TargetSchema,
+  opts: { outDir?: string; base?: Pick<BundleAgainst, "headRoot" | "baseRoot"> } = {},
+): Promise<string> {
   const absFile = path.resolve(schema.file);
   const outDir = path.resolve(opts.outDir ?? path.join(process.cwd(), ".concolic", "build"));
   await mkdir(outDir, { recursive: true });
@@ -491,7 +586,7 @@ export async function bundleReplay(schema: TargetSchema, opts: { outDir?: string
   const key = createHash("sha256").update(absFile + "#" + schema.exportName + "#replay#" + harness).digest("hex").slice(0, 12);
   const out = path.join(outDir, `${path.basename(absFile).replace(/\.[^.]+$/, "")}.${key}.replay.mjs`);
   const result = await build({
-    plugins: [nodeBuiltinsPlugin("replay"), mockPlugin(userMocks(schema))],
+    plugins: [nodeBuiltinsPlugin("replay"), ...(opts.base ? [basePlugin(opts.base)] : []), mockPlugin(userMocks(schema), opts.base)],
     inject: [path.join(SHIMS_DIR, "replay-globals.mjs")],
     stdin: { contents: harness, resolveDir: path.dirname(absFile), sourcefile: "<replay-harness>", loader: "js" },
     bundle: true,
@@ -561,9 +656,10 @@ export async function bundleSchemas(refs: { module: string; expr: string }[], op
  * re-exports the real module and shadows each mocked name with a stub.
  * Calls from inside the mocked module itself still reach the real function.
  */
-function mockPlugin(mocks: MockSchema[]): Plugin {
+function mockPlugin(mocks: MockSchema[], base?: Pick<BundleAgainst, "headRoot" | "baseRoot">): Plugin {
   const byModule = new Map<string, MockSchema[]>();
-  for (const m of mocks) byModule.set(m.module, [...(byModule.get(m.module) ?? []), m]);
+  // the copy's module of the same name is stubbed too
+  for (const m of mocks) for (const at of base ? [m.module, baseOf(base, m.module)] : [m.module]) byModule.set(at, [...(byModule.get(at) ?? []), m]);
   return {
     name: "concolic-mocks",
     setup(b) {
@@ -580,6 +676,37 @@ function mockPlugin(mocks: MockSchema[]): Plugin {
         loader: args.path.endsWith(".ts") || args.path.endsWith(".mts") ? "ts" : "js",
         resolveDir: path.dirname(args.path),
       }));
+    },
+  };
+}
+
+// ---- the other version ------------------------------------------------------
+
+/**
+ * What the copy of a project imports resolves as it would in the project
+ * itself, except that the project's own files (workspace packages behind
+ * node_modules links included) are taken from the copy. A copy has no
+ * node_modules of its own: it lives inside the project, so those are found by
+ * walking up, and are shared. Relative imports already stay in the copy.
+ */
+function basePlugin(a: Pick<BundleAgainst, "headRoot" | "baseRoot">): Plugin {
+  const inCopy = (file: string) => file === a.baseRoot || file.startsWith(a.baseRoot + path.sep);
+  return {
+    name: "concolic-base",
+    setup(b) {
+      b.onResolve({ filter: /^[^./]/ }, async (args) => {
+        if (args.pluginData?.concolicBase || !inCopy(args.importer)) return undefined;
+        const ask = (resolveDir: string) =>
+          b.resolve(args.path, { importer: args.importer, kind: args.kind, resolveDir, pluginData: { concolicBase: true } });
+        let r = await ask(args.resolveDir);
+        // something the revision brought that the project has no copy of
+        if (r.errors.length) r = await ask(path.join(a.headRoot, path.relative(a.baseRoot, args.resolveDir)));
+        if (r.errors.length || r.external || !path.isAbsolute(r.path)) return r.errors.length ? undefined : r;
+        const rel = path.relative(a.headRoot, r.path);
+        const shared = rel.startsWith("..") || path.isAbsolute(rel) || rel.split(path.sep).some((x) => x === "node_modules" || x === ".concolic");
+        const mapped = path.join(a.baseRoot, rel);
+        return shared || !existsSync(mapped) ? r : { ...r, path: mapped };
+      });
     },
   };
 }

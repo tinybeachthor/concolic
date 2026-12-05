@@ -18,6 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   BUILTIN_MOCKS,
+  type BundleAgainst,
   bundleReplay,
   bundleTarget,
   callDistances,
@@ -32,6 +33,7 @@ import {
   hasOpenParts,
   hasTestFacts,
   inferNode,
+  outcomeDifference,
   readTestCalls,
   isUndefinedMarker,
   markerOf,
@@ -117,6 +119,14 @@ export interface SessionOptions {
   outDir?: string;
   /** where triage decisions are kept (default <cwd>/.concolic/ledger) */
   ledgerDir?: string;
+  /**
+   * Call another version of the target beside it, on the same inputs, and
+   * report the inputs where their results differ as findings named
+   * BehaviorChange (see versions.ts). Such a session keeps no ledger, so that
+   * a difference triaged as expected cannot hide a later one, and does not
+   * resume runs.
+   */
+  against?: BundleAgainst;
   /** how numbers are modeled; Int is exact for integer-valued code */
   numberSort?: NumberSort;
   /** numeric inputs are kept within [-bound, bound] */
@@ -358,6 +368,8 @@ export interface V8Check {
   name?: string;
   message?: string;
   detail?: string;
+  /** a session `against` another version: what each version came to on Node */
+  change?: { head: string; base: string };
   ms: number;
 }
 
@@ -781,8 +793,9 @@ type Rung = 1 | 2;
 type Tier = "tiny" | "small" | "large";
 type Plan = { input: RunInput; resume?: ResumePlan; optimistic?: boolean; loopFree?: boolean };
 type ResumePlan = { state: StateRef; vars: Record<string, unknown> };
-type Opts = Required<Omit<SessionOptions, "tsconfig" | "outDir" | "ledgerDir" | "metricsFile" | "workers">> & {
+type Opts = Required<Omit<SessionOptions, "tsconfig" | "outDir" | "ledgerDir" | "metricsFile" | "workers" | "against">> & {
   workers: number;
+  against?: BundleAgainst;
   metricsFile?: string;
   tsconfig?: string;
   outDir?: string;
@@ -828,6 +841,7 @@ export class Session {
 
   #root: TreeNode = { children: [undefined, undefined], status: [undefined, undefined], depth: 0 };
   #replayBundle: Promise<string> | undefined;
+  #replayBaseBundle: Promise<string> | undefined;
   #states: StateRef[] = [];
   #clock = 0;
   #pool: ZygotePool;
@@ -934,6 +948,7 @@ export class Session {
       tsconfig: o.tsconfig,
       outDir: o.outDir,
       ledgerDir: path.resolve(o.ledgerDir ?? path.join(process.cwd(), ".concolic", "ledger")),
+      against: o.against,
       numberSort: o.numberSort ?? "Int",
       numberBound: o.numberBound ?? 2 ** 31,
       maxArrayLength: o.maxArrayLength ?? 6,
@@ -945,7 +960,8 @@ export class Session {
       maxDepth: o.maxDepth ?? 2000,
       workers: o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : Math.max(1, o.workers ?? 1),
       poolSize: Math.max(o.poolSize ?? 1, o.workers === "auto" ? Math.min(8, Math.max(1, os.availableParallelism() - 1)) : (o.workers ?? 1)),
-      resume: o.resume ?? "auto",
+      // resumed runs would have to patch both versions' arguments
+      resume: o.against ? false : (o.resume ?? "auto"),
       checkpointInterval: o.checkpointInterval ?? 8,
       checkpointsPerRun: o.checkpointsPerRun ?? 4,
       maxStates: o.maxStates ?? 64,
@@ -1033,7 +1049,7 @@ export class Session {
   static async #start(schema: TargetSchema, opts: Opts) {
     const { bundlePath, mapPath } = await bundleTarget(
       { file: schema.file, exportName: schema.exportName },
-      { schema, outDir: opts.outDir },
+      { schema, outDir: opts.outDir, against: opts.against },
     );
     const map = new TraceMap(JSON.parse(await readFile(mapPath, "utf8")));
     const pool = await ZygotePool.start(bundlePath, opts.poolSize);
@@ -1100,6 +1116,7 @@ export class Session {
     this.schema = schema;
     this.#noteLeftOut();
     this.#replayBundle = undefined;
+    this.#replayBaseBundle = undefined;
     // items that failed under the old bundle may be reachable now
     for (const it of this.items) if (it.status === "diverged" || it.status === "unsupported") it.status = "open";
     // paths cut short by a throw may continue past the (un)mocked call now
@@ -3487,6 +3504,7 @@ export class Session {
   async replayFinding(id: number): Promise<V8Check> {
     const f = this.findings().find((x) => x.id === id);
     if (!f) throw new Error(`no finding ${id}`);
+    if (this.opts.against) return this.#replayVersions(f);
     this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir });
     let o: ReplayOutcome;
     try {
@@ -3498,6 +3516,47 @@ export class Session {
     f.v8 = { verdict: verdictFor(f, o), status: o.status, name: o.error?.name, message: o.error?.message, detail: o.detail, ms: o.ms };
     metrics.v8Replays.inc({ target: this.target, verdict: f.v8.verdict });
     await this.#saveLedger();
+    return f.v8;
+  }
+
+  /**
+   * A difference between versions is confirmed when the two replay differently
+   * on Node, each version in a process of its own: not sharing a dependency's
+   * state, as in the engine, and without the engine's own quirks.
+   */
+  async #replayVersions(f: Finding): Promise<V8Check> {
+    const a = this.opts.against!;
+    this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir });
+    this.#replayBaseBundle ??= bundleReplay({ ...this.schema, file: a.baseFile }, { outDir: this.opts.outDir, base: a });
+    const t0 = performance.now();
+    let verdict: V8Verdict;
+    let detail: string | undefined;
+    let change: V8Check["change"];
+    let status: V8Check["status"] = "error";
+    let message: string | undefined;
+    try {
+      const [h, b] = await Promise.all([
+        replayOnNode(await this.#replayBundle, f.input, this.opts.replayTimeoutMs),
+        replayOnNode(await this.#replayBaseBundle, f.input, this.opts.replayTimeoutMs),
+      ]);
+      status = h.status;
+      change = { head: briefOutcome(h), base: briefOutcome(b) };
+      const failed = [h, b].find((x) => x.status === "error");
+      // a timeout or a crash is not the change's doing alone
+      const unplaced = [h, b].some((x) => x.status === "timeout" || x.status === "hang" || x.status === "crash");
+      if (failed) [verdict, detail] = ["error", failed.detail];
+      else if (unplaced) verdict = "divergent";
+      else {
+        message = outcomeDifference(h, b);
+        verdict = message === undefined ? "divergent" : "confirmed";
+      }
+    } catch (e) {
+      this.#replayBundle = undefined;
+      this.#replayBaseBundle = undefined;
+      [verdict, detail] = ["error", (e as Error).message];
+    }
+    f.v8 = { verdict, status, name: "BehaviorChange", message, detail, change, ms: performance.now() - t0 };
+    metrics.v8Replays.inc({ target: this.target, verdict });
     return f.v8;
   }
 
@@ -3525,6 +3584,7 @@ export class Session {
   }
 
   #loadLedger(): void {
+    if (this.opts.against) return;
     const p = this.ledgerPath();
     if (!existsSync(p)) return;
     try {
@@ -3553,6 +3613,7 @@ export class Session {
   }
 
   async #saveLedger(): Promise<void> {
+    if (this.opts.against) return;
     const findings: LedgerEntry[] = this.findings().map((f) => ({
       key: f.key,
       triage: f.expectedBy ? "new" : f.triage,
@@ -3838,6 +3899,12 @@ function literalFor(kind: number, concrete: unknown, sort: NumberSort): string {
 function envKeysOf(r: { notes?: Record<string, unknown[]> }): string[] | undefined {
   const keys = r.notes?.env;
   return keys?.every((k) => typeof k === "string") ? (keys as string[]) : undefined;
+}
+
+/** a replayed outcome in a few words */
+function briefOutcome(o: ReplayOutcome): string {
+  const text = o.status === "return" ? JSON.stringify(o.value) ?? "undefined" : o.error ? `${o.status} ${o.error.name}: ${o.error.message ?? ""}` : o.status;
+  return text.length > 300 ? `${text.slice(0, 300)}...` : text;
 }
 
 function verdictFor(f: Finding, o: ReplayOutcome): V8Verdict {

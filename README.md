@@ -33,7 +33,7 @@ the inputs of passing tests and from validation schemas (zod and similar); see
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
 | `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
-| `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, for CI |
+| `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, and comparison with the base revision, for CI |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles, `examples/real/jsonc-parser` microsoft/node-jsonc-parser (MIT) likewise |
 
 ## How it works
@@ -391,7 +391,7 @@ The repo's `.mcp.json` registers it as `concolic` for Claude Code. Tools:
 `open_target`, `explore`, `status`, `findings`, `triage`, `replay`,
 `frontier`, `explore_branch`, `run_input`, `assume`, `retract`, `mock`,
 `unmock`, `focus`, `coverage`, `explain`, `export_test`, `seed_from_tests`,
-`suggestions`, `unmodeled`. File paths are relative to
+`suggestions`, `unmodeled`, `compare` ([below](#comparing-versions)). File paths are relative to
 the server's working directory. `open_target` with `mutate: false` leaves out
 [mutation](#mutation). Exported tests run with:
 
@@ -693,6 +693,65 @@ microsoft/node-jsonc-parser with oracle wrappers, not yet in this repository.
   between strings gives no partial credit). Not measured: focused exploration,
   `concolic ci` itself, and several workers.
 
+## Comparing versions
+
+CI fails on throws, crashes, timeouts and oracles. A change that silently
+returns another value fails nothing. So for a changed target the job also runs
+the base revision's version (the merge base with `base`, extracted with
+`git archive` into `.concolic/base/<sha>`, the newest four kept) and the
+changed version on the same inputs, and reports where their results differ.
+A difference is a question for a person or an agent, since every intended
+change is one: it fails the job only with `compare: { fail: true }`.
+
+- **How.** The harness imports both versions and calls each with the same
+  arguments, then compares the results with ordinary code
+  (`packages/frontend/src/compare.ts`: arrays in order, objects by keys, Map
+  and Set in insertion order, Date by time, NaN with NaN, 0 with -0,
+  functions never different). A difference throws `BehaviorChange`, so it
+  is a finding like any other, with a solver-flippable branch behind it.
+  `symReuse` makes the two argument builds share one set of symbolic
+  variables; the clock, `Math.random` and timers are reset between the
+  versions, and a mocked dependency returns the same values to both.
+- **Inputs.** The runs of the exploration that added coverage or findings,
+  run on both versions. With `search: true` the solver also looks for inputs
+  where results differ, directed at the changed lines first.
+- **Confirmation.** A difference is reported only when both versions, replayed
+  in separate Node processes, still differ (the same kind of error on both
+  sides counts as agreement). Engine-only differences are counted as
+  `unconfirmed`.
+- **Not compared**, and counted in the report: no such function, file or
+  required parameter at the base; changed parameter types; nothing the target
+  is built from changed; runs that time out, crash or read files or the
+  environment (the versions' reads cannot be told apart). A change in
+  `node_modules` alone, or one that changes its arguments in place, is not
+  seen. Inputs come from the changed version's types.
+- **MCP.** `compare` (`base`, `time_ms`, `max_runs`, `search`, default on
+  here since it is asked for) runs the same on the open target and leaves the
+  open session as it was.
+
+Measured with `scripts/bench-versions.ts`: 138 one-edit mutants of 20 targets
+(the `examples/` functions, `real/cookie`, `real/jsonc-parser`: a changed
+operator, a number, a string, a condition, a deleted statement), Z3 only,
+seeds 1-3. A mutant counts as caught if the arm reports a new finding or a
+confirmed difference.
+
+| arm | seed 1 | seed 2 | seed 3 | mean |
+| --- | --- | --- | --- | --- |
+| CI as it was (explore the changed line) | 14 | 16 | 14 | 10.6% |
+| compare, inputs only (default) | 83 | 74 | 74 | 55.8% |
+| compare, with solver search | 95 | 94 | 91 | 67.6% |
+
+No false alarms on a comment-only change of any target, no difference
+unconfirmed on Node. The search found 12 to 20 mutants per seed that neither
+other arm did, so it is worth `search: true` where the time exists: it used
+the whole 10 s given on the cookie and jsonc targets (about as long as the
+exploration), against about 1.2 s for the inputs. It does little for the
+cookie and jsonc parsers (2 to 4 of 12 `parseCookie` mutants, 1 to 3 of 14
+`parseSetCookie`), where the changed value depends on long strings the solver
+gives up on. That is why it is off by default: its gain over inputs only
+(11.8 points) passed the 5-point gate, its time (up to 40% of a target's share) did not
+pass the 10% one.
+
 ## Metrics
 
 `packages/core/src/metrics.ts` keeps Prometheus metrics for the process,
@@ -735,6 +794,12 @@ assert do not fail the job. A test run that fails is logged and the job goes on.
 
 `"mutate": false`, or `--no-mutate` on the command line, leaves out
 [mutation](#mutation): targets stop sooner and keep smaller corpora.
+
+For targets with changed code the job also [compares](#comparing-versions)
+their results with the base revision's. `"compare": false` or `--no-compare`
+leaves that out; `"compare": { "fail": true }` fails the job on any
+difference, `{ "search": true }` also lets the solver look for inputs where
+the versions differ.
 
 For each target the job replays its corpus (`.concolic/corpus/`: inputs that
 added coverage or findings, kept between runs), then explores within a share
