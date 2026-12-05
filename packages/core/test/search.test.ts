@@ -245,5 +245,16 @@ describe("string conditions are written where the string comes from", () => {
     expect(r.values!.get("a")).toBe("xx");
     expect(r.values!.get("b")).toBe("zzz");
   });
-});
 
+  it("gives up on a string of thousands of pieces (a padding) in a moment", () => {
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "ab");
+    let big = s;
+    for (let i = 0; i < 12; i++) big = tb.op(SymOp.ADD, SymKind.STR, big, big);
+    const c = tb.op(SymOp.SEQ, BOOL, big, tb.str("z".repeat(8000)));
+    const t0 = performance.now();
+    const r = search(problem(tb, [[c, true]]));
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(r.end).not.toBe("solved");
+  });
+});
