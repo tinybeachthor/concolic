@@ -105,6 +105,7 @@ export interface GaugeSource {
     sidesTotal: number;
     frontier: Record<string, number>;
     liveStates: number;
+    solverMsByFate: { covered: number; uncovered: number };
     concretizedVars: number;
   };
 }
@@ -143,6 +144,21 @@ new client.Gauge({
     this.reset();
     for (const s of sources) {
       for (const [status, n] of Object.entries(s.gauges().frontier)) this.set({ target: s.target, status }, n);
+    }
+  },
+});
+
+new client.Gauge({
+  name: "concolic_side_solver_seconds",
+  help: "Solver time spent on frontier items of open sessions, by whether any run has taken the side they aim for.",
+  labelNames: ["target", "fate"],
+  registers: [registry],
+  collect() {
+    this.reset();
+    for (const s of sources) {
+      const f = s.gauges().solverMsByFate;
+      this.set({ target: s.target, fate: "covered" }, f.covered / 1000);
+      this.set({ target: s.target, fate: "uncovered" }, f.uncovered / 1000);
     }
   },
 });

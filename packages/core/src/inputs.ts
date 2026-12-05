@@ -15,6 +15,7 @@
 //   arg0$val[2].qty        a field of the value a Map has under that key
 //   mock.loadUser#1.tier   field of the value returned by the 2nd call of
 //                          the mocked function loadUser
+//   mock.loadUser$fails#1  whether that call fails (mocks made with `fails`)
 // This module resolves those paths against the schema and applies solver
 // models to the concrete input.
 import {
@@ -482,6 +483,11 @@ function sameAlt(node: SchemaNode, cur: unknown, value: ModelValue): boolean {
   return u.alts[altIndex(u, cur)]?.kind === typeof value;
 }
 
+/** whether a variable decides if a mocked call fails or which waiting thing goes first */
+export function isScheduleVar(name: string): boolean {
+  return /^mock\.(\$order|[\w$]+\$fails)#\d+$/.test(name);
+}
+
 /** how the Node shims' symbolic sources read in reports */
 const BUILTIN_DISPLAY: Record<string, string> = { fs_read: "fs.readFile", fs_exists: "fs.existsSync", env: "process.env" };
 
@@ -506,6 +512,8 @@ export function displayName(schema: TargetSchema, name: string, envKeys?: unknow
         const key = envKeys?.[Number(k)];
         return typeof key === "string" ? `process.env.${key}` : `process.env[#${k}]`;
       }
+      if (n === "$order") return `completion order, choice #${k}`;
+      if (n.endsWith("$fails")) return `${n.slice(0, -"$fails".length)}() fails #${k}`;
       return `${BUILTIN_DISPLAY[n] ?? n}()#${k}`;
     });
   }

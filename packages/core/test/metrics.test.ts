@@ -45,6 +45,15 @@ describe("metrics", () => {
       expect(sample(text, "concolic_solver_query_duration_seconds_count")).toBeGreaterThan(0);
       expect(sample(text, "concolic_explore_duration_seconds_count", t)).toBe(1);
 
+      // solver time is charged to the items it was spent for, by side
+      const costs = s.sideCosts();
+      const charged = costs.reduce((n, c) => n + c.ms, 0);
+      expect(charged).toBeGreaterThan(0);
+      expect(charged).toBeLessThanOrEqual(s.solverStats.ms + 1e-6);
+      expect(costs.reduce((n, c) => n + c.calls, 0)).toBeLessThanOrEqual(s.solverStats.calls);
+      const fate = (f: string) => sample(text, "concolic_side_solver_seconds", { target, fate: f });
+      expect(fate("covered") + fate("uncovered")).toBeCloseTo(charged / 1000, 6);
+
       // the refinement pass: every query is resolved by exactly one stage
       const f = rep.solver.refine;
       const since = (name: string, match: Record<string, string> = {}) =>

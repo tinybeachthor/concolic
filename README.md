@@ -137,9 +137,11 @@ covers in full. `CONCOLIC_SMT_LOG=<file>` appends every query with its time.
 | type parameters | their constraint (unconstrained: like `unknown`) |
 | `Date` | whether it is valid, and its time |
 | `Map<K, V>` with primitive `K`, `Set<T>` (and readonly forms) | symbolic size (6 at most), keys and values |
+| `Promise<T>`, `AsyncIterable<T>` (and iterators, generators) | the inputs of `T` (of an array of `T`), passed as a promise or async iterable; see [Async](#async) |
+| functions, and methods of an interface or object | callbacks: each call returns the next value of an input; see [Async](#async) |
 
 Nothing is generated outside the declared type. What cannot be generated
-(`any`, `unknown`, `object`, functions, classes and subclasses, typed arrays,
+(`any`, `unknown`, `object`, overloaded functions, classes and subclasses, typed arrays,
 `bigint`, weak collections, maps keyed by objects) is listed by `unmodeled()`
 as `unmodeled-type`; a union drops such members and keeps the others (at most
 one array or tuple, one `Map`, one `Set`, and 8 alternatives; objects must
@@ -274,6 +276,48 @@ than `Date`, `Map` and `Set`, functions) are skipped with the reason, and Jest a
 supported. `it.concurrent` tests run one at a time during capture. Schemas
 applied to `process.env`, file contents or mock return values are not used,
 and wrong-typed values for a schema's fields are not generated.
+
+## Async
+
+An `async` target is awaited, its microtasks run to the end, and timers fire on
+virtual time. A promise that never settles is a `hang`. Beyond that:
+
+- **Unhandled rejections.** A promise that rejects with nobody listening, when
+  the microtasks run out, is a finding (`unhandled_rejection`), as Node would
+  crash. Work a target leaves behind (timers, mocked calls still waiting) runs
+  after it returns, except intervals, and at most 1000 timers; the V8 replay
+  and exported tests do the same. A target's own `unhandledRejection` handler
+  is not honored.
+- **Failing mocks.** `mock(module, name, { fails: true })` (MCP `mock` with
+  `fails`) adds an input `mock.<name>$fails#k` per call: when true the call
+  rejects (or throws, if sync) a `MockFailure`. Catch, retry and fallback paths
+  are reached that way. A `MockFailure` that comes out of the target unchanged
+  is triaged `expected`; one nobody handles stays `new`.
+- **Completion order.** Calls of mocked async functions settle after the
+  microtasks run out. With several calls (and the next timer) waiting, which
+  goes first is an input, `mock.$order#c`, so races between them (stale
+  responses, a timeout against a load, a bug that needs calls to finish in a
+  given order) are explored. At most 6 choices per run; after that the first
+  goes first. `interleave: false` (MCP `open_target`) settles each call at once,
+  in call order. Exported tests settle the mocked calls by hand in the recorded
+  order, with fake timers; findings show `settled_in_order`.
+- **Async inputs.** A `Promise<T>` parameter or property resolves to the value
+  of `T`; `AsyncIterable<T>` (also `AsyncGenerator` and the iterator forms)
+  yields the elements of an array of `T`. In a union with other members, the
+  wrapped member is dropped (values could not tell them apart).
+- **Callbacks.** A parameter or interface member that is a function (one
+  signature) becomes input `mock.cb_<path>#k`: call k returns the k-th value of
+  its (awaited) return type; a callback returning `void` does nothing. Class
+  instances with methods stay unsupported. With `asyncFailures: true`
+  (MCP `open_target`), async callbacks may reject and promise parameters may be
+  rejected promises, as inputs `...$fails`.
+- **Generators.** A target that returns a generator (sync or async) is drained,
+  100 values at most, and the list is its value.
+- **AbortController / AbortSignal**, with `AbortSignal.timeout` on virtual time,
+  and `timers/promises` with `signal` and `setInterval`.
+
+Limits: `fs/promises` operations and promise or stream parameters settle at
+once; captured tests skip promise, stream and function arguments.
 
 ## Node built-ins
 
@@ -508,7 +552,25 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   waiting for the full budget stay `deferred`), and an exploration that
   stops at the plateau may leave a few such items.
   `explore({ hardPass: false })` skips both retries, `mediumTimeoutMs: 0`
-  the middle one.
+  the middle one. Once the first pass has stalled, open items are also
+  solved on the middle budget (the same larger-budget stage), and
+  `hardPassPatience` (default 30, env `CONCOLIC_HARD_PATIENCE`, `off` to
+  disable) ends the stage for the rest of the call when that many items in a
+  row are still unsolved, neither reached by a run nor proven infeasible.
+  It exists because the stage cost most of the solver time of three targets
+  and found nothing there: `loadPort` 55 of 55 items and
+  `roundTripSetCookie` 138 of 138 stayed unsolved (about 9 s and 74 s).
+  Z3 only, no resume, to the plateau, 25 targets (the 16 of
+  `bench-explore` plus jsonc-parser), same sides and findings on every one
+  in two runs: total solver time 91 and 94 s against 121-160 s in five runs
+  of the base (the spread is machine load), `loadPort` 8-9 s to 3.8 s,
+  `roundTripSetCookie` 72-89 s to 43 s. With resume on: 77 and 80 s against
+  90 and 108 s, and with `--tests` 121 s against 168 s; sides vary from run
+  to run on `parseSetCookieTarget` and `locationTarget` in the base too
+  (`parseSetCookieTarget` with `--tests`: 62, 65, 66 sides on the base, 66,
+  66, 66 with 30). 20 is too few: `parseSetCookieTarget` goes from 66 sides
+  to 64 in the one run made (the same as no hard pass at all, which also
+  loses a finding on `parseFlag`).
 - **Optimistic solving** (as in QSYM and Kirenenko): when the full query is
   unsat or gives up, a model of the flipped branch alone is run once per
   branch side. It may leave the item's path (an unsat path cannot be
@@ -535,6 +597,21 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   those sides; with a fixed 30 s budget both reach 35. Of 92 attempts, 7
   took the wanted side and none proved an open item infeasible.
   `parseDuration` reached its plateau about twice as soon.
+
+- **Keeping a long string's first characters** (tried, removed): for an
+  item whose path has 40 or more conditions, ask first for a model that
+  keeps all but the last half, then all but the last 15%, of each long base
+  string (`str.prefixof` of the base value), since the base run already
+  satisfies the conditions on those characters. The slow queries on
+  `loadPort` and the cookie parsers have one string variable and hundreds of
+  per-character conditions, so pinning by variable (what concretization
+  does) leaves nothing to free; this pins by position. 368 attempts on
+  `loadPort` found no model and solver time rose (9.2 to 14 s);
+  `parseSetCookieTarget` found 285 models, covered 63 sides instead of 66
+  and used 117 s of solver time instead of 51; `roundTripSetCookie` has
+  no string long enough. Sharing repeated subterms in a query was not the
+  gap: `SmtTranslator` already names them with `define-fun`, and the
+  unknown queries of those three targets have a median of 4 (`loadPort`), 82 and 1,584 of them.
 
 - **Gradual refinements** (`packages/core/src/refine.ts`, after the
   refinement types of [Flux](https://flux-rs.github.io/flux/)): each input

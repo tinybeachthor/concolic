@@ -8,7 +8,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { builtinModules } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { MockSchema, TargetSchema } from "./schema.ts";
+import { MAX_SCHEDULE_CHOICES, type MockSchema, type TargetSchema } from "./schema.ts";
 
 export interface Target {
   /** path to the .ts/.js file containing the function */
@@ -27,11 +27,34 @@ export interface BundleOptions {
   outDir?: string;
   /** when given, arguments of supported types become symbolic inputs */
   schema?: TargetSchema;
+  /** calls of async mocks settle in an order the input chooses (needs a schema) */
+  interleave?: boolean;
 }
 
 // both harnesses take what a value is from the controller's own definitions
 const VALUES = fileURLToPath(new URL("./values.ts", import.meta.url));
 const VALUES_IMPORT = `import { altIndex as __altOf, defaultValue as __dflt, isAbsent as __isAbsent, isStepped as __isStepped, isUndefinedMarker as __isU, markerOf as __marker } from ${JSON.stringify(VALUES)};`;
+
+// Shared by both harnesses. What a mocked call does when the input says it
+// fails (see failsMock): it rejects (async) or throws, with an error of its
+// own made at the call. And the number of scheduling choices a run reads from
+// its input (mock.$order#c); after that, whatever waits goes first-come.
+const MOCK_RUNTIME = `
+class __MockFailure extends Error {
+  constructor(name) {
+    super("concolic: " + name + "() failed");
+    this.name = "MockFailure";
+  }
+}
+const __mockFails = (name, async) => {
+  const e = new __MockFailure(name);
+  if (async) return Promise.reject(e);
+  throw e;
+};
+// a call whose result arrives later: another call may arrive first (see
+// completion order in the README)
+const __MAX_CHOICES = ${MAX_SCHEDULE_CHOICES};
+let __choices = 0;`;
 
 // Walks a schema at run time and wraps every leaf as a symbolic input named
 // by its path: arg0, arg0.user.name, arg0.items[1], arg0.items.length,
@@ -59,7 +82,15 @@ let __concrete = null;
 const __ALL = { has: () => true };
 const __concreteOf = (c) => c === true ? __ALL : c ? new Set(c) : null;
 const __c = (name) => __concrete !== null && __concrete.has(name);
+// a Promise or async iterable parameter: the value of the node, wrapped
+// a function parameter: calls return the next values of its mock
+const __callback = (node) => node.returns ? () => globalThis.__ccMock(node.name) : node.async ? () => Promise.resolve() : () => undefined;
+const __wrapped = (node, r) => node.wrap === "promise" ? (__failed(node) ? Promise.reject(new __MockFailure(node.pf)) : Promise.resolve(r)) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
 function __sym(node, path, v) {
+  const r = __symNode(node, path, v);
+  return node.wrap ? __wrapped(node, r) : r;
+}
+function __symNode(node, path, v) {
   switch (node.kind) {
     case "number": { const x = typeof v === "number" ? v : node.example ?? 0; return __c(path) ? x : __cc.symNumber(path, x); }
     case "boolean": return __c(path) ? !!v : __cc.symBool(path, !!v);
@@ -121,6 +152,7 @@ function __sym(node, path, v) {
       }
       return alt(0);
     }
+    case "callback": return __callback(node);
     case "optional":
       if (__isAbsent(node, v)) {
         return __c(path + "$present") ? (node.absent === "null" ? null : undefined) : __cc.symAbsent(path + "$present", node.absent === "null");
@@ -132,7 +164,7 @@ function __sym(node, path, v) {
 }
 `;
 
-function harnessSource(absFile: string, exportName: string, schema?: TargetSchema): string {
+function harnessSource(absFile: string, exportName: string, schema?: TargetSchema, interleave = false): string {
   const lines = [
     `import * as m from ${JSON.stringify(absFile)};`,
     `const f = m[${JSON.stringify(exportName)}];`,
@@ -154,15 +186,55 @@ function harnessSource(absFile: string, exportName: string, schema?: TargetSchem
     // coverage and the run's shape (and a resumed run takes other ones here
     // than a fresh run)
     lines.push(`const __quiet = (make) => { __cc.symCover(false); const v = make(); __cc.symCover(true); return v; };`);
-    lines.push(`globalThis.__ccMock = (name) => __quiet(() => {
-  const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
-  const m = __mocks[name];
-  // a resumed run gets the new input here (see sym_resume in the engine)
+    lines.push(MOCK_RUNTIME);
+    // an async mock's call settles when the microtasks run out, in an order
+    // the run's input chooses (mock.$order#c), see host/prelude.js
+    lines.push(`const __interleave = ${JSON.stringify(interleave)};
+__cc.choose = (n) => {
+  if (__choices >= __MAX_CHOICES) return 0;
+  const c = __choices++;
+  return __quiet(() => {
+    const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
+    if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
+    const j = __sym({ kind: "number" }, "mock.$order#" + c, (src["$order"] ?? [])[c]);
+    for (let i = 0; i < n - 1; i++) if (j === i) return i;
+    return n - 1;
+  });
+};`);
+    // whether a promise parameter rejects is input mock.<pf>$fails#0 (asyncFailures);
+    // read within the harness's quiet part, like a mocked call's
+    lines.push(`const __failed = (node) => {
+  const f = node.pf && __mocks[node.pf + "$fails"];
+  if (!f) return false;
   const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
   if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
-  const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
-  return m.async ? Promise.resolve(v) : v;
-});`);
+  return __sym(f.node, "mock." + node.pf + "$fails#0", (src[node.pf + "$fails"] ?? [])[0]) ? true : false;
+};`);
+    lines.push(`globalThis.__ccMock = (name) => {
+  const m = __mocks[name];
+  // the branch on whether the call fails is the harness's too: out of coverage
+  const out = __quiet(() => {
+    const k = __mockCalls[name] = (__mockCalls[name] ?? 0) + 1;
+    // a resumed run gets the new input here (see sym_resume in the engine)
+    const src = __cc.resumeInput ? (__cc.resumeInput.mocks ?? {}) : __mockInput;
+    if (__cc.resumeInput) __concrete = __concreteOf(__cc.resumeInput.concrete);
+    const v = __sym(m.node, "mock." + name + "#" + (k - 1), (src[name] ?? [])[k - 1]);
+    const f = __mocks[name + "$fails"];
+    const fails = f ? __sym(f.node, "mock." + name + "$fails#" + (k - 1), (src[name + "$fails"] ?? [])[k - 1]) : false;
+    return { v, failed: fails ? true : false, k };
+  });
+  if (__interleave && m.async) {
+    // decided now, delivered later; a failure's stack is the call's
+    const error = out.failed ? new __MockFailure(name) : undefined;
+    return new Promise((resolve, reject) => __cc.pend(() => {
+      __ccNote("order", name + "#" + (out.k - 1));
+      if (error) reject(error);
+      else resolve(out.v);
+    }));
+  }
+  if (out.failed) return __mockFails(name, m.async);
+  return m.async ? Promise.resolve(out.v) : out.v;
+};`);
     // a rest parameter's elements are passed one by one; the function's own
     // rest array then takes the symbolic length (see symRest)
     lines.push(`const __spread = (p, v) => {
@@ -200,7 +272,7 @@ export async function bundleTarget(target: Target, opts: BundleOptions = {}): Pr
   const absFile = path.resolve(target.file);
   const outDir = path.resolve(opts.outDir ?? path.join(process.cwd(), ".concolic", "build"));
   await mkdir(outDir, { recursive: true });
-  const harness = harnessSource(absFile, target.exportName, opts.schema);
+  const harness = harnessSource(absFile, target.exportName, opts.schema, opts.interleave);
   const key = createHash("sha256").update(absFile + "#" + target.exportName + "#" + harness).digest("hex").slice(0, 12);
   const bundlePath = path.join(outDir, `${path.basename(absFile).replace(/\.[^.]+$/, "")}.${key}.js`);
 
@@ -271,6 +343,9 @@ const REPLAY_SHIMS: Record<string, string> = {
   fs: "fs.cjs",
   "fs/promises": "fs-promises.cjs",
   process: "process.cjs",
+  // virtual time: these call the replay runtime's setTimeout, not Node's
+  timers: "timers.cjs",
+  "timers/promises": "timers-promises.cjs",
 };
 
 const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
@@ -343,7 +418,15 @@ const __raw = (v) => {
   return o;
 };
 const __items = (node, v) => v !== null && typeof v === "object" && Array.isArray(v["$" + node.kind]) ? v["$" + node.kind] : [];
+// a Promise or async iterable parameter: the value of the node, wrapped
+// a function parameter: calls return the next values of its mock
+const __callback = (node) => node.returns ? () => globalThis.__ccMock(node.name) : node.async ? () => Promise.resolve() : () => undefined;
+const __wrapped = (node, r) => node.wrap === "promise" ? (__failed(node) ? Promise.reject(new __MockFailure(node.pf)) : Promise.resolve(r)) : node.wrap === "asyncIterable" ? (async function* () { for (const x of r) yield x; })() : r;
 function __val(node, v) {
+  const r = __valNode(node, v);
+  return node.wrap ? __wrapped(node, r) : r;
+}
+function __valNode(node, v) {
   switch (node.kind) {
     case "number": return typeof v === "number" ? v : node.example ?? 0;
     case "boolean": return !!v;
@@ -377,6 +460,7 @@ function __val(node, v) {
       const k = __altOf(node, v);
       return k < 0 ? __val(node.alts[0], __dflt(node.alts[0])) : __val(node.alts[k], v);
     }
+    case "callback": return __callback(node);
     case "optional":
       if (__isAbsent(node, v)) return node.absent === "null" ? null : undefined;
       return __val(node.inner, v);
@@ -413,13 +497,57 @@ globalThis.setImmediate = (fn, ...a) => __addTimer(fn, 0, a, false);
 globalThis.clearTimeout = __clearTimer;
 globalThis.clearInterval = __clearTimer;
 globalThis.clearImmediate = __clearTimer;
-const __describe = (e) => (e instanceof Error ? { name: e.name, message: e.message, stack: String(e.stack || "") } : { name: typeof e, message: String(e) });
-function __runTimer() {
-  if (!__timers.length) return false;
-  let next = 0;
-  for (let i = 1; i < __timers.length; i++) {
-    if (__timers[i].at < __timers[next].at || (__timers[i].at === __timers[next].at && __timers[i].id < __timers[next].id)) next = i;
+// the engine's AbortSignal.timeout runs on virtual time: so does this one
+AbortSignal.timeout = (ms) => {
+  const c = new AbortController();
+  globalThis.setTimeout(() => c.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), ms);
+  return c.signal;
+};
+// a generator the target returns is drawn from, as in the engine (host/prelude.js)
+const __MAX_DRAINED = 100;
+const __isGenerator = (r) => {
+  if (r === null || typeof r !== "object") return false;
+  const tag = Object.prototype.toString.call(r);
+  return tag === "[object Generator]" || tag === "[object AsyncGenerator]";
+};
+const __drain = async (g) => {
+  const out = [];
+  while (out.length < __MAX_DRAINED) {
+    const x = await g.next();
+    if (x.done) return out;
+    out.push(x.value);
   }
+  await g.return();
+  return out;
+};
+const __describe = (e) => (e instanceof Error ? { name: e.name, message: e.message, stack: String(e.stack || "") } : { name: typeof e, message: String(e) });
+// same rules as the engine's cc.runTimer (host/prelude.js): what waits is the
+// pending mock calls in call order, then the next timer; once the target has
+// settled, intervals are not waited for and the number of timers is capped
+const __MAX_LATE_TIMERS = 1000;
+let __lateTimers = 0;
+const __pending = [];
+// which of n things waiting goes first: the run's input says, as mock.$order#c
+function __choose(n) {
+  if (__choices >= __MAX_CHOICES) return 0;
+  const v = Number((((__input.mocks ?? {})["$order"] ?? [])[__choices++]) ?? 0);
+  return Number.isInteger(v) && v >= 0 && v < n - 1 ? v : n - 1;
+}
+function __runTimer(settled) {
+  let next = -1;
+  for (let i = 0; i < __timers.length; i++) {
+    if (settled && __timers[i].every) continue;
+    if (next < 0 || __timers[i].at < __timers[next].at || (__timers[i].at === __timers[next].at && __timers[i].id < __timers[next].id)) next = i;
+  }
+  if (next >= 0 && settled && __lateTimers >= __MAX_LATE_TIMERS) next = -1;
+  const n = __pending.length + (next >= 0 ? 1 : 0);
+  if (n === 0) return false;
+  const pick = n > 1 ? __choose(n) : 0;
+  if (pick < __pending.length) {
+    __pending.splice(pick, 1)[0]();
+    return true;
+  }
+  if (settled) __lateTimers++;
   const t = __timers.splice(next, 1)[0];
   if (t.at > __now) __now = t.at;
   if (t.every) __timers.push({ ...t, at: __now + t.every });
@@ -428,12 +556,13 @@ function __runTimer() {
   } catch (e) {
     if (!__outcome || __outcome.status !== "throw") __outcome = { status: "throw", error: __describe(e), uncaught: true };
     __timers.length = 0;
+    __pending.length = 0;
   }
   return true;
 }
 `;
 
-function replayHarnessSource(absFile: string, exportName: string, schema: TargetSchema): string {
+function replayHarnessSource(absFile: string, exportName: string, schema: TargetSchema, interleave: boolean): string {
   const params = schema.params.map((p) => p.node);
   const rest = !!schema.params.at(-1)?.rest;
   const mocks = Object.fromEntries((schema.mocks ?? []).map((m) => [m.exportName, { node: m.returns, async: m.async }]));
@@ -441,16 +570,25 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
     `import * as m from ${JSON.stringify(absFile)};`,
     VALUES_IMPORT,
     REPLAY_RUNTIME,
+    MOCK_RUNTIME,
     `const __params = ${JSON.stringify(params)};`,
     `const __mocks = ${JSON.stringify(mocks)};`,
     `const __rest = ${rest};`,
     `let __input = { args: [], mocks: {} };`,
     `const __calls = {};`,
     `globalThis.__ccNote = () => {};`,
+    `const __failed = (node) => !!node.pf && !!__mocks[node.pf + "$fails"] && !!(((__input.mocks ?? {})[node.pf + "$fails"] ?? [])[0]);`,
     `globalThis.__ccMock = (name) => {
   const k = __calls[name] = (__calls[name] ?? 0) + 1;
   const mk = __mocks[name];
   const v = __val(mk.node, ((__input.mocks ?? {})[name] ?? [])[k - 1]);
+  const f = __mocks[name + "$fails"];
+  const failed = !!f && !!__val(f.node, ((__input.mocks ?? {})[name + "$fails"] ?? [])[k - 1]);
+  if (${JSON.stringify(interleave)} && mk.async) {
+    const error = failed ? new __MockFailure(name) : undefined;
+    return new Promise((resolve, reject) => __pending.push(() => (error ? reject(error) : resolve(v))));
+  }
+  if (failed) return __mockFails(name, mk.async);
   return mk.async ? Promise.resolve(v) : v;
 };`,
     `export async function replay(input) {
@@ -464,17 +602,30 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
       const spread = args.pop();
       return f(...args, ...(Array.isArray(spread) ? spread : []));
     })
+    .then((r) => (__isGenerator(r) ? __drain(r) : r))
     .then(
       (v) => { settled = true; if (!__outcome) __outcome = { status: "return", value: v === undefined ? { $undefined: true } : v }; },
       (e) => { settled = true; if (!__outcome) __outcome = { status: "throw", error: __describe(e) }; },
     );
+  const tick = () => new Promise((r) => __realSetImmediate(r));
+  const failed = () => !!__outcome && !!__outcome.uncaught;
+  // until the target settles: whatever it waits for
   for (;;) {
-    await new Promise((r) => __realSetImmediate(r));
-    if (__outcome && (settled || __outcome.uncaught)) break;
-    if (!__runTimer()) {
-      await new Promise((r) => __realSetImmediate(r));
-      if (__outcome) break;
-      if (!__runTimer()) break;
+    await tick();
+    if (failed() || settled) break;
+    if (!__runTimer(false)) {
+      await tick();
+      if (failed() || settled) break;
+      if (!__runTimer(false)) break;
+    }
+  }
+  // then what it left behind, as the engine does
+  while (settled && !failed()) {
+    await tick();
+    if (failed()) break;
+    if (!__runTimer(true)) {
+      await tick();
+      if (failed() || !__runTimer(true)) break;
     }
   }
   return __outcome ?? { status: "hang" };
@@ -483,11 +634,11 @@ function replayHarnessSource(absFile: string, exportName: string, schema: Target
 }
 
 /** Bundles the target for a replay of inputs on Node (V8). */
-export async function bundleReplay(schema: TargetSchema, opts: { outDir?: string } = {}): Promise<string> {
+export async function bundleReplay(schema: TargetSchema, opts: { outDir?: string; interleave?: boolean } = {}): Promise<string> {
   const absFile = path.resolve(schema.file);
   const outDir = path.resolve(opts.outDir ?? path.join(process.cwd(), ".concolic", "build"));
   await mkdir(outDir, { recursive: true });
-  const harness = replayHarnessSource(absFile, schema.exportName, schema);
+  const harness = replayHarnessSource(absFile, schema.exportName, schema, !!opts.interleave);
   const key = createHash("sha256").update(absFile + "#" + schema.exportName + "#replay#" + harness).digest("hex").slice(0, 12);
   const out = path.join(outDir, `${path.basename(absFile).replace(/\.[^.]+$/, "")}.${key}.replay.mjs`);
   const result = await build({

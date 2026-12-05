@@ -4,8 +4,8 @@
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
 //                                 [--no-medium] [--no-shape] [--loop-free] [--tests] [--no-resume]
-//                                 [--no-mutate] [--seed N] [--search on|off|measure] [--search-ms N]
-//                                 [--jsonc] [--workers N]
+//                                 [--no-mutate] [--seed N] [--focus file:start-end] [--jsonc] [--no-hard-pass] [--hard-patience K]
+//                                 [--search on|off|measure] [--search-ms N] [--workers N]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -13,11 +13,17 @@
 // exploration only. --tests first seeds each target with the calls the
 // repository's passing tests make to it (examples/targets.test.ts); the time
 // to run those tests is not counted.
+//
+// Phase 0 of plans/abstract-execution.md is measured here: how much solver
+// time goes to branch sides no run ever takes (the ceiling for proving sides
+// unreachable), and, with --focus (applied to every chosen target, so use it
+// with --only), how much goes to items whose runs never advanced the focus
+// region (the ceiling for pruning by necessary conditions).
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { captureTests, Session, type CaptureReport, type SolverStats } from "../packages/core/src/index.ts";
+import { captureTests, Session, type CaptureReport, type SideCost, type SolverStats } from "../packages/core/src/index.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -45,13 +51,18 @@ const TARGETS: Target[] = [
   ["real/cookie/harness.ts", "roundTripSetCookie"],
 ].map(([f, e]) => ({ file: `examples/${f}`, exportName: e! }));
 
-// the jsonc-parser targets, behind --jsonc (slow: they run to the time limit)
-if (process.argv.includes("--jsonc")) {
-  for (const e of [
-    "scanTarget", "commentValueTarget", "stripCommentsTarget", "differentialTarget", "treeTarget",
-    "locationTarget", "formatTarget", "modifyPropertyTarget", "modifyItemTarget",
-  ]) TARGETS.push({ file: "examples/real/jsonc-parser/harness.ts", exportName: e });
-}
+/** examples/real/jsonc-parser, added with --jsonc (kept apart so default runs stay comparable) */
+const JSONC: Target[] = [
+  "scanTarget",
+  "commentValueTarget",
+  "stripCommentsTarget",
+  "differentialTarget",
+  "treeTarget",
+  "locationTarget",
+  "formatTarget",
+  "modifyPropertyTarget",
+  "modifyItemTarget",
+].map((e) => ({ file: "examples/real/jsonc-parser/harness.ts", exportName: e }));
 
 export interface TargetResult {
   target: string;
@@ -73,11 +84,101 @@ export interface TargetResult {
   solver: SolverStats;
   /** frontier items by status when exploration stopped */
   frontier: Record<string, number>;
+  /** where solver time went (absent in older results) */
+  phase0?: Phase0;
+  /** items the quick budget gave up on: how they ended, and the solver ms they cost */
+  deferred?: Record<string, { items: number; ms: number }>;
+}
+
+/** solver time by what became of the side an item aimed for (see Session#sideCosts) */
+export interface Phase0 {
+  /** solver ms of all checks, and the part charged to frontier items */
+  solverMs: number;
+  chargedMs: number;
+  /** charged ms on sides no run took by the end, and on sides some run took */
+  uncoveredMs: number;
+  coveredMs: number;
+  /** items and charged ms by the status each ended in */
+  byStatus: Record<string, { items: number; ms: number }>;
+  /** the costliest sides that stayed uncovered */
+  topUncovered: { side: string; ms: number; items: number; statuses: SideCost["statuses"] }[];
+  /** with a focus: charged ms on items whose runs added nothing to the focus region */
+  focus?: { region: string; sides: number; covered: number; chargedMs: number; wastedMs: number; wastedItems: number; items: number };
 }
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name);
   return i >= 0 ? process.argv[i + 1] : undefined;
+}
+
+const focusSpec = arg("--focus");
+
+/** "file:start-end" -> a focus, the file relative to the repository root */
+function parseFocus(spec: string): { file: string; startLine: number; endLine: number } {
+  const m = /^(.+):(\d+)-(\d+)$/.exec(spec);
+  if (!m) throw new Error(`--focus: expected file:start-end, got ${spec}`);
+  return { file: path.join(root, m[1]!), startLine: Number(m[2]), endLine: Number(m[3]) };
+}
+
+function phase0(s: Session): Phase0 {
+  const sides = s.sideCosts();
+  const sum = (f: (c: SideCost) => boolean) => sides.filter(f).reduce((n, c) => n + c.ms, 0);
+  const byStatus: Phase0["byStatus"] = {};
+  for (const it of s.items) {
+    const e = (byStatus[it.status] ??= { items: 0, ms: 0 });
+    e.items++;
+    e.ms += s.itemCosts.get(it.id)?.ms ?? 0;
+  }
+  const out: Phase0 = {
+    solverMs: s.solverStats.ms,
+    chargedMs: sum(() => true),
+    uncoveredMs: sum((c) => !c.covered),
+    coveredMs: sum((c) => c.covered),
+    byStatus,
+    topUncovered: sides
+      .filter((c) => !c.covered)
+      .slice(0, 8)
+      .map((c) => ({
+        side: `${c.source ? `${path.relative(root, c.source.file)}:${c.source.line}` : c.site}|${c.dir}`,
+        ms: c.ms,
+        items: c.items,
+        statuses: c.statuses,
+      })),
+  };
+  const f = s.focus;
+  if (f) {
+    const inFocus = new Set<string>();
+    for (const [site, info] of s.sites) {
+      if (info.source?.file === f.file && info.source.line >= f.startLine && info.source.line <= f.endLine) inFocus.add(site);
+    }
+    // an item is useful if a run solved for it took a focus side no earlier run had
+    const seen = new Set<string>();
+    const useful = new Set<number>();
+    for (const r of s.runs) {
+      let adds = false;
+      for (const [site, taken] of r.decisions) {
+        if (inFocus.has(site) && !seen.has(`${site}|${taken}`)) {
+          seen.add(`${site}|${taken}`);
+          adds = true;
+        }
+      }
+      if (adds && r.forItem !== undefined) useful.add(r.forItem);
+    }
+    let chargedMs = 0;
+    let wastedMs = 0;
+    let wastedItems = 0;
+    let items = 0;
+    for (const [id, c] of s.itemCosts) {
+      items++;
+      chargedMs += c.ms;
+      if (!useful.has(id)) {
+        wastedMs += c.ms;
+        wastedItems++;
+      }
+    }
+    out.focus = { region: `${path.relative(root, f.file)}:${f.startLine}-${f.endLine}`, sides: inFocus.size * 2, covered: seen.size, chargedMs, wastedMs, wastedItems, items };
+  }
+  return out;
 }
 
 async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau", capture?: CaptureReport): Promise<TargetResult> {
@@ -99,8 +200,9 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
     ...(arg("--search-ms") ? { searchMs: Number(arg("--search-ms")) } : {}),
   });
   try {
+    if (focusSpec) s.setFocus(parseFocus(focusSpec));
     if (capture) await s.seedFromTests({ capture });
-    const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until });
+    const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until, ...(process.argv.includes("--no-hard-pass") ? { hardPass: false } : {}), ...(arg("--hard-patience") ? { hardPassPatience: Number(arg("--hard-patience")) } : {}) });
     // coverage over time, rebuilt from the runs in order
     const covered = new Set<string>();
     const curve: [number, number][] = [];
@@ -128,6 +230,17 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
       curve,
       solver: s.solverStats,
       frontier: rep.frontier,
+      phase0: phase0(s),
+      deferred: (() => {
+        const out: Record<string, { items: number; ms: number }> = {};
+        for (const id of s.everDeferred) {
+          const it = s.items[id]!;
+          const e = (out[it.status] ??= { items: 0, ms: 0 });
+          e.items++;
+          e.ms += s.itemCosts.get(id)?.ms ?? 0;
+        }
+        return out;
+      })(),
     };
   } finally {
     await s.close();
@@ -195,6 +308,34 @@ function loops(s: SolverStats["loopFree"] | undefined): string {
   return s?.tried ? `loop-free: ${s.tried} (sat ${s.sat}, reached ${s.reached}, proofs ${s.proofs})` : "";
 }
 
+/** where solver time went: the ceilings for phase 0 of plans/abstract-execution.md */
+function phase0Lines(r: TargetResult): string[] {
+  const p = r.phase0;
+  if (!p) return [];
+  const pct = (a: number, b: number) => `${Math.round((100 * a) / Math.max(1, b))}%`;
+  const status = Object.entries(p.byStatus)
+    .filter(([, v]) => v.ms > 0)
+    .map(([k, v]) => `${k} ${v.items} (${fmtMs(Math.round(v.ms))})`)
+    .join(", ");
+  const lines = [
+    " ".repeat(4) +
+      `solver on uncovered sides ${fmtMs(Math.round(p.uncoveredMs))} of ${fmtMs(Math.round(p.chargedMs))} charged (${pct(p.uncoveredMs, p.chargedMs)}), ` +
+      `${pct(p.uncoveredMs, r.plateauMs)} of time to plateau; by status: ${status || "—"}`,
+  ];
+  for (const t of p.topUncovered.slice(0, 3)) {
+    lines.push(" ".repeat(8) + `${t.side} ${fmtMs(Math.round(t.ms))} ${t.items} item(s) ${JSON.stringify(t.statuses)}`);
+  }
+  if (p.focus) {
+    const f = p.focus;
+    lines.push(
+      " ".repeat(4) +
+        `focus ${f.region}: ${f.covered}/${f.sides} sides, ${f.wastedItems}/${f.items} items never advanced it, ` +
+        `${fmtMs(Math.round(f.wastedMs))} of ${fmtMs(Math.round(f.chargedMs))} charged (${pct(f.wastedMs, f.chargedMs)}), ${pct(f.wastedMs, r.plateauMs)} of time to plateau`,
+    );
+  }
+  return lines;
+}
+
 /** totals over targets, and the "?" ops that would pay most to model */
 function totals(results: TargetResult[]): string {
   const sum = (f: (r: TargetResult) => number) => results.reduce((n, r) => n + f(r), 0);
@@ -236,6 +377,25 @@ function totals(results: TargetResult[]): string {
     return sum;
   }, undefined);
   if (loops(free)) lines.push(loops(free));
+  const ps = results.filter((r) => r.phase0);
+  if (ps.length) {
+    const un = ps.reduce((n, r) => n + r.phase0!.uncoveredMs, 0);
+    const charged = ps.reduce((n, r) => n + r.phase0!.chargedMs, 0);
+    const plateau = ps.reduce((n, r) => n + r.plateauMs, 0);
+    const el = ps.reduce((n, r) => n + r.elapsedMs, 0);
+    lines.push(
+      `phase 0, §4.1 ceiling: solver on never-covered sides ${fmtMs(Math.round(un))} of ${fmtMs(Math.round(charged))} charged; ` +
+        `${Math.round((100 * un) / Math.max(1, plateau))}% of time to plateau, ${Math.round((100 * un) / Math.max(1, el))}% of elapsed (go at 15%)`,
+    );
+    const fs = ps.filter((r) => r.phase0!.focus);
+    if (fs.length) {
+      const w = fs.reduce((n, r) => n + r.phase0!.focus!.wastedMs, 0);
+      lines.push(
+        `phase 0, §4.2 ceiling: solver on items that never advanced the focus ${fmtMs(Math.round(w))}; ` +
+          `${Math.round((100 * w) / Math.max(1, fs.reduce((n, r) => n + r.plateauMs, 0)))}% of time to plateau (go at 15%)`,
+      );
+    }
+  }
   return lines.join("\n");
 }
 
@@ -267,7 +427,7 @@ const only = arg("--only");
 const out = arg("--out");
 const base = arg("--compare");
 const results: TargetResult[] = [];
-const chosen = TARGETS.filter((t) => !only || only.split(",").some((o) => `${t.file}#${t.exportName}`.includes(o)));
+const chosen = [...TARGETS, ...(process.argv.includes("--jsonc") ? JSONC : [])].filter((t) => !only || only.split(",").some((o) => `${t.file}#${t.exportName}`.includes(o)));
 const capture = process.argv.includes("--tests")
   ? await captureTests({ root, targets: chosen.map((t) => ({ ...t, file: path.join(root, t.file) })), runner: "vitest" })
   : undefined;
@@ -280,6 +440,10 @@ for (const t of chosen) {
   if (retries(r)) console.log(retries(r));
   if (searched(r)) console.log(searched(r));
   if (loops(r.solver.loopFree)) console.log(" ".repeat(4) + loops(r.solver.loopFree));
+  for (const l of phase0Lines(r)) console.log(l);
+  if (r.deferred && Object.keys(r.deferred).length) {
+    console.log(" ".repeat(4) + "deferred, then: " + Object.entries(r.deferred).map(([k, v]) => `${k} ${v.items} (${fmtMs(Math.round(v.ms))})`).join(", "));
+  }
 }
 console.log(totals(results));
 if (out) writeFileSync(out, JSON.stringify(results, null, 1));
