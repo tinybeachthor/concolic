@@ -21,6 +21,8 @@ import { AbsEval, literalStr, member, Narrow, normNum, containsNum, meetAbs, sam
 import { ALL_CHARS, has, intersect, single, subtract, unite, type Ranges } from "./charset.ts";
 import { Evaluator, exact, type Value } from "./evaluate.ts";
 import { relate, type Bounds } from "./relate.ts";
+import { reachable, search, type ProblemDump, type SearchResult } from "./search.ts";
+import { appendFileSync } from "node:fs";
 import type { ModelValue } from "./solver.ts";
 import { smtVarName, SymKind, SymOp, toNumber, type SmtTranslator, type SymNumber } from "./sym.ts";
 
@@ -832,7 +834,7 @@ export type QueryResult = {
   resume?: Map<string, ModelValue>;
 };
 
-export type Stage = "refine" | "relate" | "abstract" | "guess" | "lazy" | "repair" | "fallback";
+export type Stage = "refine" | "relate" | "abstract" | "guess" | "lazy" | "repair" | "fallback" | "search";
 
 export interface RefineOutcome {
   result: QueryResult;
@@ -859,6 +861,8 @@ export interface RefineOutcome {
   inconclusive: number[];
   /** path constraints in the largest query sent (0: none) */
   sent: number;
+  /** what the branch-distance search did after the solver gave up */
+  search?: SearchResult;
 }
 
 export interface RefineOptions {
@@ -870,6 +874,11 @@ export interface RefineOptions {
   hints?: boolean;
   /** values of seed inputs, tried after the models */
   seeds?: readonly ReadonlyMap<string, ModelValue>[];
+  /**
+   * when the full query gives up, search for a model by branch distance
+   * (search.ts): "on" answers with it, "measure" only records what it did
+   */
+  search?: { mode: "on" | "measure"; maxMs: number; maxEvals: number };
 }
 
 type Precise = { atom: Atom; c: string; pin: boolean };
@@ -891,6 +900,7 @@ function rootOp(tr: SmtTranslator, id: number): number {
  *   lazy      the solver gets the "?" atoms and only the facts it needs
  *   repair    its model, moved into the refinements, still satisfies "?"
  *   fallback  the full (minimized) query
+ *   search    it gave up, and a search by branch distance found a model
  */
 export async function refineSolve(
   q: RefineQuery,
@@ -1192,7 +1202,64 @@ export async function refineSolve(
   // (not for the lazy rounds: their constraints need not imply the hints)
   if (unpinned && opts.hints) sel.narrowed = hintsFor(q, unpinned, sel.vars);
   const r = await ask(sel);
+  if (r.fresh === "unknown" && opts.search && guided && !q.opaque.size && ![...residual].some((n) => unchecked.has(n))) {
+    const names = [...residual];
+    const problem: Parameters<typeof search>[0] = {
+      trace: q.tr.trace,
+      atoms: open,
+      vars: names.map((name) => {
+        const v = q.vars.get(name)!;
+        const start = place(name, v.concrete) ?? v.concrete;
+        return { name, kind: v.kind, start: start ?? (v.kind === SymKind.STR ? "" : v.kind === SymKind.BOOL ? false : 0) };
+      }),
+      env: (name) => fixed.get(name) ?? q.vars.get(name)?.concrete,
+      project: (name, value) => {
+        const v = q.vars.get(name)!;
+        if (typeof value === "number" && (Math.abs(value) > v.bound || (int && !Number.isInteger(value)))) return undefined;
+        const x = place(name, value);
+        return fits(name, x) ? x : undefined;
+      },
+      maxMs: opts.search.maxMs,
+      maxEvals: opts.search.maxEvals,
+    };
+    const found = search(problem);
+    if (process.env.CONCOLIC_SEARCH_CORPUS) dumpProblem(process.env.CONCOLIC_SEARCH_CORPUS, q, open, problem, sel, fixed);
+    out.search = found;
+    if (opts.search.mode === "on" && found.values) return done("search", merged({ fresh: found.values }));
+  }
   return done("fallback", merged(r), r.fresh === "unsat" && !sel.constraints.some((c) => pinned.has(c)));
+}
+
+/** CONCOLIC_SEARCH_CORPUS=<file>: every problem the search is given, one JSON line each (see search.ts ProblemDump) */
+function dumpProblem(
+  file: string,
+  q: RefineQuery,
+  open: readonly PathAtom[],
+  problem: Parameters<typeof search>[0],
+  sel: Selection,
+  fixed: ReadonlyMap<string, ModelValue>,
+): void {
+  const sort = q.tr.numberSort;
+  const decl = (name: string, kind: number) =>
+    `(declare-const ${smtVarName(name)} ${kind === SymKind.BOOL ? "Bool" : kind === SymKind.STR ? "String" : sort})`;
+  const aux = q.tr.auxFor(sel.constraints);
+  const env: Record<string, ModelValue> = {};
+  for (const [name, v] of q.vars) if (v.concrete !== undefined) env[name] = v.concrete;
+  for (const [name, v] of fixed) env[name] = v;
+  const bounds: Record<string, number> = {};
+  for (const [name, v] of q.vars) bounds[name] = v.bound;
+  const dump: ProblemDump = {
+    nodes: reachable(q.tr.trace, open.map((a) => a.node)),
+    strs: q.tr.trace.strs ?? [],
+    vars: q.tr.trace.vars,
+    atoms: open.map((a) => ({ node: a.node, taken: a.taken })),
+    search: problem.vars.map((v) => ({ ...v })),
+    env,
+    bounds,
+    decls: [...[...sel.vars].map((n) => decl(n, q.vars.get(n)?.kind ?? SymKind.NUM)), ...aux.decls],
+    asserts: [...sel.constraints, ...aux.defs],
+  };
+  appendFileSync(file, JSON.stringify(dump) + "\n");
 }
 
 // ---- session state ---------------------------------------------------------
@@ -1257,6 +1324,10 @@ export interface RefineStats {
   withheld: number;
   /** current limit on lazy rounds (see RoundBudget) */
   roundsK: number;
+  /** branch-distance searches after the solver gave up, by how they ended */
+  search: { tried: number; solved: number; blocked: number; stalled: number; budget: number; evals: number; ms: number };
+  /** op that stopped a search, by name */
+  searchBlockedBy: Record<string, number>;
   /** estimate: each decided query at the mean time of a solver call with its outcome */
   solverMsAvoided: number;
   /** variables solved by a witness and removed from queries */
@@ -1274,9 +1345,10 @@ export interface RefineStats {
 export function emptyRefineStats(): RefineStats {
   return {
     queries: 0, ms: 0, decided: { unsat: 0, sat: 0 },
-    byStage: { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0 },
+    byStage: { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0, search: 0 },
     lazyRounds: [], lazyUnsat: 0, candidateHits: { witness: 0, implied: 0, cached: 0, seed: 0 }, atomsEntailed: 0, evalInconclusive: 0, withheld: 0, roundsK: 0,
     solverMsAvoided: 0, staticVars: 0, witnessFailed: 0, atoms: { precise: 0, unknown: 0 }, atomsDropped: 0, unknownByOp: {},
+    search: { tried: 0, solved: 0, blocked: 0, stalled: 0, budget: 0, evals: 0, ms: 0 }, searchBlockedBy: {},
   };
 }
 
@@ -1296,6 +1368,8 @@ export function refineStatsDelta(a: RefineStats, b: RefineStats): RefineStats {
     evalInconclusive: a.evalInconclusive - b.evalInconclusive,
     withheld: a.withheld - b.withheld,
     roundsK: a.roundsK,
+    search: minus(a.search, b.search),
+    searchBlockedBy: Object.fromEntries(Object.entries(minus(a.searchBlockedBy, b.searchBlockedBy)).filter(([, n]) => n)),
     solverMsAvoided: a.solverMsAvoided - b.solverMsAvoided,
     staticVars: a.staticVars - b.staticVars,
     witnessFailed: a.witnessFailed - b.witnessFailed,

@@ -400,7 +400,7 @@ describe("loop against Z3 on random conjunctions", () => {
 
   for (const sort of ["Int", "Real"] as const) {
     it(`agrees with the full query (${sort})`, async () => {
-      const stages: Record<Stage, number> = { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0 };
+      const stages: Record<Stage, number> = { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0, search: 0 };
       const models: Map<string, ModelValue>[] = [];
       let compared = 0;
       let hints = 0;

@@ -222,6 +222,15 @@ export interface SessionOptions {
   /** recent solver models tried as candidate answers (default 8) */
   refineCandidates?: number;
   /**
+   * when a query gives up, search for a model by branch distance over the
+   * path's conditions (search.ts): "on" runs what it finds, "measure" only
+   * counts it (solverStats.refine.search), "off" skips it. Default "on";
+   * CONCOLIC_SEARCH sets it.
+   */
+  search?: "off" | "measure" | "on";
+  /** time limit of one such search (default 20 ms) */
+  searchMs?: number;
+  /**
    * once coverage stops growing, try first the items of runs that went
    * somewhere new where no input is in sight (branches on concrete values, as
    * in a parser over token kinds), and of runs solved from those. It reorders
@@ -1029,6 +1038,8 @@ export class Session {
       refineRounds: o.refineRounds ?? 0,
       refineHints: o.refineHints ?? true,
       refineCandidates: o.refineCandidates ?? 8,
+      search: o.search ?? (process.env.CONCOLIC_SEARCH as "off" | "measure" | "on" | undefined) ?? "on",
+      searchMs: o.searchMs ?? 20,
       shapeGuidance: o.shapeGuidance ?? true,
       mutate: o.mutate ?? true,
       interleave: o.interleave ?? true,
@@ -2912,7 +2923,10 @@ export class Session {
         }
         return r;
       },
-      { rounds: this.#rounds.rounds, models: this.#models, seeds: this.#seedModels, hints: this.opts.refineHints && this.opts.bv },
+      {
+        rounds: this.#rounds.rounds, models: this.#models, seeds: this.#seedModels, hints: this.opts.refineHints && this.opts.bv,
+        search: this.opts.search === "off" ? undefined : { mode: this.opts.search, maxMs: this.opts.searchMs, maxEvals: 20_000 },
+      },
     );
     if (o.rounds) this.#rounds.note(o.stage !== "fallback");
     this.#noteRefine(o);
@@ -2966,6 +2980,17 @@ export class Session {
     metrics.refineAtomsEntailed.inc(t, o.entailed);
     st.withheld += o.withheld;
     metrics.refineAtomsWithheld.inc(t, o.withheld);
+    if (o.search) {
+      const s = st.search;
+      s.tried++;
+      s[o.search.end === "solved" ? "solved" : o.search.end]++;
+      s.evals += o.search.evals;
+      s.ms += o.search.ms;
+      if (o.search.blocked !== undefined) {
+        const name = opName(o.search.blocked);
+        st.searchBlockedBy[name] = (st.searchBlockedBy[name] ?? 0) + 1;
+      }
+    }
   }
 
   /** what every model must satisfy: literal unions, array lengths, declared refinements */
