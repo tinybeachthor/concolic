@@ -25,3 +25,6 @@ export * from "./absint.ts";
 export * from "./loops.ts";
 export * from "./mutate.ts";
 export * from "./capture/index.ts";
+export * from "./diff.ts";
+export * from "./base.ts";
+export * from "./versions.ts";

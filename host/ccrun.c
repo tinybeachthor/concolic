@@ -237,6 +237,15 @@ static JSValue js_cc_sym_cover(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+/* __cc.symReuse(on): variables with the name of an existing one are that
+   variable (see sym_reuse) */
+static JSValue js_cc_sym_reuse(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    sym_reuse(argc > 0 && JS_ToBool(ctx, argv[0]) > 0);
+    return JS_UNDEFINED;
+}
+
 /* __cc.symRest(f, array) -> before f is called with the array's elements as
    its rest arguments: the array f collects them in gets this array's length
    shadow */
@@ -289,6 +298,7 @@ static void install_natives(JSContext *ctx)
     JS_SetPropertyStr(ctx, cc, "symAbsent", JS_NewCFunction(ctx, js_cc_sym_absent, "symAbsent", 2));
     JS_SetPropertyStr(ctx, cc, "symPresent", JS_NewCFunction(ctx, js_cc_sym_present, "symPresent", 2));
     JS_SetPropertyStr(ctx, cc, "symCover", JS_NewCFunction(ctx, js_cc_sym_cover, "symCover", 1));
+    JS_SetPropertyStr(ctx, cc, "symReuse", JS_NewCFunction(ctx, js_cc_sym_reuse, "symReuse", 1));
     JS_SetPropertyStr(ctx, cc, "symRest", JS_NewCFunction(ctx, js_cc_sym_rest, "symRest", 2));
     JS_SetPropertyStr(ctx, cc, "symMap", JS_NewCFunction(ctx, js_cc_sym_map, "symMap", 3));
     JS_FreeValue(ctx, cc);

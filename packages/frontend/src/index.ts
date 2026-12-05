@@ -6,3 +6,4 @@ export * from "./dictionary.ts";
 export * from "./shapes.ts";
 export * from "./validators.ts";
 export * from "./testcalls.ts";
+export * from "./compare.ts";

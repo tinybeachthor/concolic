@@ -67,6 +67,7 @@ static uint32_t n_pins, cap_pins;
 static uint32_t *cps;   /* requested checkpoint depths, ascending */
 static uint32_t n_cps, cp_next;
 static bool truncated;
+static bool reuse_vars;
 bool sym_cov_on = false;
 static uint8_t cov_hits[SYM_COV_SIZE];  /* saturating counts by slot */
 static uint16_t cov_used[SYM_COV_SIZE]; /* slots hit, in order of first hit */
@@ -126,8 +127,24 @@ uint32_t sym_str(const char *s, size_t len)
     return push_node(S_STR, SK_STR, 0, 0, i);
 }
 
+void sym_reuse(bool on)
+{
+    reuse_vars = on;
+}
+
+/* the variable called `name` of this kind, when variables are reused */
+static uint32_t find_var(const char *name, SymKind kind)
+{
+    if (!reuse_vars) return 0;
+    for (uint32_t i = 0; i < n_vars; i++)
+        if (vars[i].kind == kind && !strcmp(vars[i].name, name ? name : "")) return vars[i].node;
+    return 0;
+}
+
 uint32_t sym_var_str(const char *name, const char *s, size_t len)
 {
+    uint32_t known = find_var(name, SK_STR);
+    if (known) return known;
     int32_t i = push_str(s, len);
     if (i < 0) {
         truncated = true;
@@ -140,6 +157,8 @@ uint32_t sym_var_str(const char *name, const char *s, size_t len)
 
 uint32_t sym_var(const char *name, SymKind kind, double concrete)
 {
+    uint32_t known = find_var(name, kind);
+    if (known) return known;
     if (n_vars >= MAX_VARS) {
         truncated = true;
         return 0;

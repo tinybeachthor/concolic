@@ -5,11 +5,14 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import {
   captureTests,
+  compareVersions,
+  keptInputs,
   pushMetrics,
   refineSummary,
   Session,
   writeMetricsFile,
   type CaptureReport,
+  type CompareReport,
   type Finding,
   type TestRunner,
   type V8Verdict,
@@ -31,6 +34,14 @@ export interface CiConfig {
    * (default true); false stops sooner and keeps smaller corpora
    */
   mutate?: boolean;
+  /**
+   * For targets with changed code, also compare their results with the base
+   * revision's on the inputs the exploration found (default true). Where they
+   * differ is reported: it may be what the change is for. `fail: true` fails the
+   * job on any difference; `search: true` also lets the solver look for inputs
+   * where they differ, which finds more and takes most of the time given.
+   */
+  compare?: boolean | { fail?: boolean; search?: boolean };
   /** V8 verdicts that fail the job (default confirmed, message-differs) */
   failOn?: V8Verdict[];
   /**
@@ -71,12 +82,16 @@ export interface TargetReport {
   refinement?: string;
   /** what seeds from tests and schemas contributed */
   seeds?: string;
+  /** results compared with the base revision's, for targets with changed code */
+  changes?: CompareReport;
 }
 
 export interface CiReport {
   targets: TargetReport[];
   elapsedMs: number;
   failed: boolean;
+  /** the job fails on any difference from the base (config `compare.fail`) */
+  failOnChange?: boolean;
 }
 
 export function loadConfig(file: string): CiConfig {
@@ -102,9 +117,11 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
   const budgetMs = (o.budgetSeconds ?? o.config.budgetSeconds ?? 300) * 1000;
   const failOn = new Set<V8Verdict>(o.config.failOn ?? ["confirmed", "message-differs"]);
   const dot = path.join(o.root, ".concolic");
+  const compare = o.config.compare === false ? undefined : typeof o.config.compare === "object" ? o.config.compare : {};
+  const baseRev = o.base ?? o.config.base ?? "origin/main";
   let changed: ChangedLines | undefined;
   try {
-    changed = changedLines(o.base ?? o.config.base ?? "origin/main", o.root);
+    changed = changedLines(baseRev, o.root);
   } catch (e) {
     log(`git diff failed (${(e as Error).message.split("\n")[0]}): exploring every target in full`);
   }
@@ -203,6 +220,28 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
           await s.explore({ stopWhen: "plateau", timeMs: per, maxRuns: 1_000_000 });
         }
         s.setFocus(undefined);
+        if (compare) {
+          // the exploration's inputs on both versions, and the solver's search if asked
+          const left = Math.max(0, budgetMs - (performance.now() - t0));
+          try {
+            const c = await compareVersions(s, {
+              base: baseRev,
+              projectRoot: o.root,
+              timeMs: Math.min(share * 0.4, left),
+              focus: w.ranges,
+              search: compare.search,
+              log,
+            });
+            w.report.changes = c;
+            log(
+              c.skipped
+                ? `${w.report.target}: not compared: ${c.skipped}`
+                : `${w.report.target}: ${c.differences.length} difference(s) from ${c.base.slice(0, 10)}, ${c.inputs.run} inputs and ${c.searchRuns} searched runs`,
+            );
+          } catch (e) {
+            log(`${w.report.target}: comparing with ${baseRev}: ${(e as Error).message}`);
+          }
+        }
       } else log(`${w.report.target}: unchanged, corpus replayed`);
       // findings hit only by corpus replay have not been checked on V8 yet
       for (const f of s.findings()) if (f.firstRun >= 0 && !f.v8 && s.opts.replayOnV8) await s.replayFinding(f.id);
@@ -244,7 +283,13 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
     }
   }
   const reports = work.map((w) => w.report);
-  return { targets: reports, elapsedMs: performance.now() - t0, failed: reports.some((r) => r.failing.length || r.error) };
+  const failOnChange = !!compare?.fail;
+  return {
+    targets: reports,
+    elapsedMs: performance.now() - t0,
+    failOnChange,
+    failed: reports.some((r) => r.failing.length || r.error || (failOnChange && r.changes?.differences.length)),
+  };
 }
 
 export function configPath(root: string, given?: string): string {

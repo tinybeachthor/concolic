@@ -100,6 +100,16 @@
   globalThis.clearTimeout = clearTimer;
   globalThis.clearInterval = clearTimer;
   globalThis.clearImmediate = clearTimer;
+  // Back to the start of a run: the clock, the random numbers and the timers.
+  // A harness that runs two versions of the target calls it between them.
+  cc.resetEnv = function () {
+    now = Date.UTC(2026, 0, 1);
+    seed = 0x9e3779b9 | 0;
+    timers.length = 0;
+    timerSeq = 0;
+    pending.length = 0;
+    lateTimers = 0;
+  };
   // Calls of mocked async functions (see bundle.ts) wait here and settle when
   // the microtasks run out, as I/O does. Whatever waits - those calls in call
   // order, then the next timer - is a candidate for what happens next; with
