@@ -447,15 +447,15 @@ plateau in every run). **The ceiling is much looser than the gate suggests**:
   `cookie parseSetCookieTarget` (77 s) and `roundTripSetCookie` (106 s)
   hold nearly all of it (54 + 77 + 106 s, each rounded, against 236 s).
   The other 22 targets spend 0.1 s or less each on uncovered sides.
-- **What those sides are.** The costliest ones are
-  `new Date(val)` followed by `Number.isFinite(date.valueOf())`
-  (`cookie/index.ts:440`), case-insensitive enum matches after
-  `toLowerCase()` (`:448`, `:459`) and loop-carried string state in
-  `path-browserify` `normalizeStringArray` (`:54`, `:82`). The first two are
-  reachable in V8 and blocked here by unmodeled natives; a primitive-domain
-  executor would treat `Date` and `toLowerCase` as top and prove nothing
-  about them. The third needs relational facts about `res` across loop
-  iterations that intervals do not hold.
+- **What those sides are.** The costliest are the sides after the fifth or
+  sixth `;` attribute of a Set-Cookie header (`cookie/index.ts:440` the
+  `max-age` regex test, `:448`, `:452`, `:459`) and the `res.length`/slash
+  tests in `path-browserify` `normalizeStringArray` (`:54`, `:82`). The
+  items' conditions are nested chains such as
+  `header.slice(header.indexOf("=", header.indexOf(";", header.indexOf(";", …`
+  and `(dir + "/app.conf").slice(…)` concatenations five and more levels deep.
+  The queries are deep string terms the solver gives up on. Most are
+  feasible in V8 (`priority=low` after five other attributes).
 - **Against time to plateau the ratio is not meaningful.** The solver time
   after the plateau (the stop rule waits for 50 more items) counts in the
   numerator and not in the denominator. In the 60 s runs the ceiling is 18%
@@ -470,17 +470,33 @@ reasons count as waste too. A real ceiling needs the necessary-condition
 facts themselves, which is Phase 2's work.
 
 **Verdict.** The measurement does not say that unreachable sides are where
-the time goes. It says the time goes to a handful of sides behind unmodeled
-natives and loop-carried strings. Two cheaper things to try before the
-executor, both already named above, would test that:
+the time goes. It says the time goes to a handful of sides whose queries are
+deep string terms. Two cheap checks followed, both negative:
 
-1. the `jsshaker` oracle (§4.6) on the cookie and path-browserify bundles,
-   to see whether any of the 14 sides above are removable at all;
-2. a contract for `Date` parsing, `toLowerCase` and `localeCompare`-style
-   natives (§4.5), which would turn the costliest deferred sides into
-   queries the solver can answer.
+1. **`jsshaker` oracle (§4.6).** Every `if` side of `cookie/index.ts` (70
+   markers) and `path-browserify` (184) was marked with a call, the module
+   shaken with its exports as entry points (jsshaker 0.3.1, preset
+   `recommended`, branch and constant folding on), and the surviving markers
+   counted. Nothing vanished: 0 of 254. A control file shows what this can
+   tell: it removed a branch on a constant (`const k = 3; if (k > 5)`) and
+   kept `n > 10 && n < 5`, `x.length < 0` and a `typeof` test that cannot
+   hold. So the oracle proves only constant-foldable sides, and the result
+   says no side is constant-dead. It neither confirms nor refutes the
+   uncovered sides, and it shows that a tool at this level is no stand-in for
+   the interval and string domains of §3.2.
+2. **Do natives block the deferred items (§4.5)?** No. After a run to the
+   plateau, `parseSetCookieTarget` has one unmodeled event in total (`Date`
+   at `:444`, count 1) and `loadPort` has none. Contracts for `Date` and
+   `toLowerCase` would not touch the deferred time. The deferred items fail
+   on term depth, not on lost shadows.
 
-Phase 1 stays unbuilt until one of those shows the sides are dead.
+Phase 1 stays unbuilt: neither check found dead sides, and the main cost is
+queries on deep string terms, which no part of this plan addresses. If the
+time on those items is worth chasing, the experiment is on the solver side,
+for example naming repeated subterms (`indexOf` chains, repeated
+`(dir + "/app.conf")`) with shared definitions in the query, or cutting the
+nesting depth by keeping the earlier attributes concrete. That is a different
+plan from this one.
 
 ### Phase 1: executor plus unreachable sides (§3, §4.1)
 
