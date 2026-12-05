@@ -491,12 +491,31 @@ deep string terms. Two cheap checks followed, both negative:
    on term depth, not on lost shadows.
 
 Phase 1 stays unbuilt: neither check found dead sides, and the main cost is
-queries on deep string terms, which no part of this plan addresses. If the
-time on those items is worth chasing, the experiment is on the solver side,
-for example naming repeated subterms (`indexOf` chains, repeated
-`(dir + "/app.conf")`) with shared definitions in the query, or cutting the
-nesting depth by keeping the earlier attributes concrete. That is a different
-plan from this one.
+queries on deep string terms, which no part of this plan addresses.
+
+Follow-up on those queries (2026-12-04), Z3 only:
+
+- **The queries are long, not deep.** The costliest unknown queries on
+  `loadPort` are about 550 per-character conditions on one string
+  (`str.at(dir + "/app.conf", k)` for k up to 137 and beyond), median 46 KB
+  and up to 2.7 MB, with up to 1,500 `define-fun`s. `SmtTranslator` already
+  shares repeated subterms, so naming them is not a new lever.
+- **Pinning the first characters of the base string** (the nearest thing to
+  "keep earlier attributes concrete") failed: no model in 368 tries on
+  `loadPort`, and 63 instead of 66 sides on `parseSetCookieTarget` (README,
+  "Keeping a long string's first characters"). Removed.
+- **Where the time went was the budget, not the term.** The retries on the
+  larger budget (retried deferred items, and open items once the search has
+  stalled) cost most of the solver time of the three targets and solved
+  nothing there: 55 of 55 on `loadPort`, 138 of 138 on `roundTripSetCookie`.
+  Ending that stage after 30 unsolved items in a row (`hardPassPatience`)
+  keeps every side and finding on 25 targets and cuts total solver time by
+  about a third (README, "Budgets by likelihood of sat"). Turning the hard
+  pass off outright halves it but loses a finding on `parseFlag` and sides on
+  `parseSetCookieTarget`.
+- **What is left** are those same items, unsolved by any budget. They are
+  still not known to be unreachable, and the plan's executor would not decide
+  them either (the `jsshaker` check above).
 
 ### Phase 1: executor plus unreachable sides (§3, §4.1)
 

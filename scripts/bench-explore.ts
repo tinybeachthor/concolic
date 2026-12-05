@@ -4,7 +4,7 @@
 //   node scripts/bench-explore.ts [--time S] [--until budget|plateau] [--only substr]
 //                                 [--out file.json] [--compare base.json] [--no-refine] [--no-hints]
 //                                 [--no-medium] [--no-shape] [--loop-free] [--tests] [--no-resume]
-//                                 [--no-mutate] [--seed N] [--focus file:start-end] [--jsonc]
+//                                 [--no-mutate] [--seed N] [--focus file:start-end] [--jsonc] [--no-hard-pass] [--hard-patience K]
 //
 // Each target is explored once (up to --time seconds, or until coverage
 // plateaus); coverage over time and when each finding was first hit are
@@ -85,6 +85,8 @@ export interface TargetResult {
   frontier: Record<string, number>;
   /** where solver time went (absent in older results) */
   phase0?: Phase0;
+  /** items the quick budget gave up on: how they ended, and the solver ms they cost */
+  deferred?: Record<string, { items: number; ms: number }>;
 }
 
 /** solver time by what became of the side an item aimed for (see Session#sideCosts) */
@@ -196,7 +198,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
   try {
     if (focusSpec) s.setFocus(parseFocus(focusSpec));
     if (capture) await s.seedFromTests({ capture });
-    const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until });
+    const rep = await s.explore({ maxRuns: 1_000_000, timeMs, stopWhen: until, ...(process.argv.includes("--no-hard-pass") ? { hardPass: false } : {}), ...(arg("--hard-patience") ? { hardPassPatience: Number(arg("--hard-patience")) } : {}) });
     // coverage over time, rebuilt from the runs in order
     const covered = new Set<string>();
     const curve: [number, number][] = [];
@@ -225,6 +227,16 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
       solver: s.solverStats,
       frontier: rep.frontier,
       phase0: phase0(s),
+      deferred: (() => {
+        const out: Record<string, { items: number; ms: number }> = {};
+        for (const id of s.everDeferred) {
+          const it = s.items[id]!;
+          const e = (out[it.status] ??= { items: 0, ms: 0 });
+          e.items++;
+          e.ms += s.itemCosts.get(id)?.ms ?? 0;
+        }
+        return out;
+      })(),
     };
   } finally {
     await s.close();
@@ -402,6 +414,9 @@ for (const t of chosen) {
   if (retries(r)) console.log(retries(r));
   if (loops(r.solver.loopFree)) console.log(" ".repeat(4) + loops(r.solver.loopFree));
   for (const l of phase0Lines(r)) console.log(l);
+  if (r.deferred && Object.keys(r.deferred).length) {
+    console.log(" ".repeat(4) + "deferred, then: " + Object.entries(r.deferred).map(([k, v]) => `${k} ${v.items} (${fmtMs(Math.round(v.ms))})`).join(", "));
+  }
 }
 console.log(totals(results));
 if (out) writeFileSync(out, JSON.stringify(results, null, 1));

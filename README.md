@@ -552,7 +552,25 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   waiting for the full budget stay `deferred`), and an exploration that
   stops at the plateau may leave a few such items.
   `explore({ hardPass: false })` skips both retries, `mediumTimeoutMs: 0`
-  the middle one.
+  the middle one. Once the first pass has stalled, open items are also
+  solved on the middle budget (the same larger-budget stage), and
+  `hardPassPatience` (default 30, env `CONCOLIC_HARD_PATIENCE`, `off` to
+  disable) ends the stage for the rest of the call when that many items in a
+  row are still unsolved, neither reached by a run nor proven infeasible.
+  It exists because the stage cost most of the solver time of three targets
+  and found nothing there: `loadPort` 55 of 55 items and
+  `roundTripSetCookie` 138 of 138 stayed unsolved (about 9 s and 74 s).
+  Z3 only, no resume, to the plateau, 25 targets (the 16 of
+  `bench-explore` plus jsonc-parser), same sides and findings on every one
+  in two runs: total solver time 91 and 94 s against 121-160 s in five runs
+  of the base (the spread is machine load), `loadPort` 8-9 s to 3.8 s,
+  `roundTripSetCookie` 72-89 s to 43 s. With resume on: 77 and 80 s against
+  90 and 108 s, and with `--tests` 121 s against 168 s; sides vary from run
+  to run on `parseSetCookieTarget` and `locationTarget` in the base too
+  (`parseSetCookieTarget` with `--tests`: 62, 65, 66 sides on the base, 66,
+  66, 66 with 30). 20 is too few: `parseSetCookieTarget` goes from 66 sides
+  to 64 in the one run made (the same as no hard pass at all, which also
+  loses a finding on `parseFlag`).
 - **Optimistic solving** (as in QSYM and Kirenenko): when the full query is
   unsat or gives up, a model of the flipped branch alone is run once per
   branch side. It may leave the item's path (an unsat path cannot be
@@ -579,6 +597,21 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   those sides; with a fixed 30 s budget both reach 35. Of 92 attempts, 7
   took the wanted side and none proved an open item infeasible.
   `parseDuration` reached its plateau about twice as soon.
+
+- **Keeping a long string's first characters** (tried, removed): for an
+  item whose path has 40 or more conditions, ask first for a model that
+  keeps all but the last half, then all but the last 15%, of each long base
+  string (`str.prefixof` of the base value), since the base run already
+  satisfies the conditions on those characters. The slow queries on
+  `loadPort` and the cookie parsers have one string variable and hundreds of
+  per-character conditions, so pinning by variable (what concretization
+  does) leaves nothing to free; this pins by position. 368 attempts on
+  `loadPort` found no model and solver time rose (9.2 to 14 s);
+  `parseSetCookieTarget` found 285 models, covered 63 sides instead of 66
+  and used 117 s of solver time instead of 51; `roundTripSetCookie` has
+  no string long enough. Sharing repeated subterms in a query was not the
+  gap: `SmtTranslator` already names them with `define-fun`, and the
+  unknown queries of those three targets have a median of 4 (`loadPort`), 82 and 1,584 of them.
 
 - **Gradual refinements** (`packages/core/src/refine.ts`, after the
   refinement types of [Flux](https://flux-rs.github.io/flux/)): each input

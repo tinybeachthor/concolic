@@ -575,7 +575,21 @@ export interface ExploreOptions {
    * left (default true); false leaves them deferred, for tight budgets
    */
   hardPass?: boolean;
+  /**
+   * Stop the hard pass for the rest of the call after this many items in a
+   * row, solved on a larger budget than the first pass's (deferred ones
+   * retried, and open ones once the search has stalled), were still unsolved:
+   * neither reached by a run nor proven infeasible. Default 30; Infinity
+   * never stops (env CONCOLIC_HARD_PATIENCE=off). On the benchmarks the
+   * loops that do not pay stop early (loadPort 55 of 55 and
+   * roundTripSetCookie 138 of 138 retried items stayed unsolved) and 20 is
+   * already too few for parseSetCookieTarget, which loses sides.
+   */
+  hardPassPatience?: number;
 }
+
+/** see ExploreOptions.hardPassPatience */
+const HARD_PASS_PATIENCE = 30;
 
 /** failed attempts (infeasible, unknown, diverged) after which a side ranks last */
 const SIDE_ATTEMPTS = 4;
@@ -838,6 +852,10 @@ export class Session {
    * time goes to sides that stay uncovered (plans/abstract-execution.md,
    * phase 0).
    */
+  /** explore calls whose hard pass was stopped for lack of success (hardPassPatience) */
+  hardPassStopped = 0;
+  /** items the quick budget gave up on, by id (to see what their retries cost and found) */
+  readonly everDeferred = new Set<number>();
   readonly itemCosts = new Map<number, { ms: number; calls: number }>();
   /** the item being planned, for whichever async chain asks */
   readonly #charge = new AsyncLocalStorage<FrontierItem>();
@@ -2663,6 +2681,7 @@ export class Session {
             ? "unknown"
             : "deferred";
     if (item.status === "deferred") {
+      this.everDeferred.add(item.id);
       item.rung = mode === "medium" ? 2 : undefined;
       if (mode === "medium") this.solverStats.deferredAgain++;
       else this.solverStats.deferred++;
@@ -3387,7 +3406,11 @@ export class Session {
     await this.#seedFromSchemas();
     if (this.runs.every((r) => r.seed)) await this.runInput((await this.#solveSeed()) ?? this.defaultInput());
     const plateauRuns = o.plateauRuns ?? 50;
-    const hardPass = o.hardPass ?? true;
+    let hardPass = o.hardPass ?? true;
+    const env = process.env.CONCOLIC_HARD_PATIENCE;
+    const patience = o.hardPassPatience ?? (env === "off" ? Infinity : Number(env) || HARD_PASS_PATIENCE);
+    /** hard-pass items in a row that stayed unsolved */
+    let hardFails = 0;
     let lastProgress = -1;
     // progress is measured in items tried: a failed one costs solver time
     // but adds no run
@@ -3494,6 +3517,9 @@ export class Session {
         break;
       }
       const items = [...batch];
+      // items solved on a larger budget than the first pass's (retried
+      // deferred ones, and open ones once the search has stalled)
+      const retried = mode === "quick" ? [] : items;
       tried += items.length;
       // an optimistic run is a plain run: it is not judged against the item
       const forItem = (it: FrontierItem, p: Plan) => (p.optimistic ? undefined : it);
@@ -3507,6 +3533,14 @@ export class Session {
         items.forEach((it, k) => {
           if (plans[k] && results[k]) this.#judgeOptimistic(it, plans[k], this.#record(plans[k].input, results[k], forItem(it, plans[k])));
         });
+      }
+      for (const item of retried) {
+        if (item.status === "seen") hardFails = 0;
+        else if (item.status === "deferred" || item.status === "unknown") hardFails++;
+      }
+      if (hardPass && hardFails >= patience) {
+        hardPass = false;
+        this.hardPassStopped++;
       }
       for (const item of items) {
         // a deferred item has not failed yet
