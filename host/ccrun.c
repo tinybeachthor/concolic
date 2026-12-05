@@ -367,6 +367,46 @@ static void set_deadline(long timeout_ms)
     }
 }
 
+/* ---- unhandled promise rejections ------------------------------------------
+   Rejected promises nobody handles, oldest first. The promises are kept, not
+   their reasons: a resumed run recomputes a promise's result from its
+   expression, so the reason is read when it is reported. */
+
+static JSValue *g_unhandled;
+static size_t g_unhandled_n, g_unhandled_cap;
+
+static void rejection_tracker(JSContext *ctx, JSValueConst promise, JSValueConst reason,
+                              bool is_handled, void *opaque)
+{
+    if (is_handled) {
+        for (size_t i = 0; i < g_unhandled_n; i++) {
+            if (JS_VALUE_GET_PTR(g_unhandled[i]) != JS_VALUE_GET_PTR(promise))
+                continue;
+            JS_FreeValue(ctx, g_unhandled[i]);
+            memmove(g_unhandled + i, g_unhandled + i + 1, (g_unhandled_n - i - 1) * sizeof(JSValue));
+            g_unhandled_n--;
+            return;
+        }
+        return;
+    }
+    if (g_unhandled_n == g_unhandled_cap) {
+        g_unhandled_cap = g_unhandled_cap ? g_unhandled_cap * 2 : 8;
+        g_unhandled = realloc(g_unhandled, g_unhandled_cap * sizeof(JSValue));
+    }
+    g_unhandled[g_unhandled_n++] = JS_DupValue(ctx, promise);
+}
+
+/* the first unhandled rejection ends the run, as it ends a Node process */
+static void report_unhandled(JSContext *ctx, JSValueConst cc)
+{
+    JSValue reason = JS_PromiseResult(ctx, g_unhandled[0]);
+    JSValue fn = JS_GetPropertyStr(ctx, cc, "unhandled");
+    JSValue r = JS_Call(ctx, fn, cc, 1, &reason);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, reason);
+}
+
 /* Runs the target. A resumed run returns into this function from the
    checkpoint inside JS_Call and finishes the same way, writing to the
    g_out_fd it was given. */
@@ -375,6 +415,7 @@ static void child_run(JSContext *ctx, const char *input, size_t input_len, long 
     JSRuntime *rt = JS_GetRuntime(ctx);
     set_deadline(timeout_ms);
     sym_cov_on = true; /* states and resumed runs inherit it */
+    JS_SetHostPromiseRejectionTracker(rt, rejection_tracker, NULL);
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue cc = JS_GetPropertyStr(ctx, global, "__cc");
@@ -397,6 +438,11 @@ static void child_run(JSContext *ctx, const char *input, size_t input_len, long 
                 continue;
             }
             if (r > 0) continue;
+            /* no microtask is left: a rejection still unhandled stays so */
+            if (g_unhandled_n > 0) {
+                report_unhandled(ctx, cc);
+                break;
+            }
             JSValue fired = JS_Call(ctx, run_timer, cc, 0, NULL);
             if (JS_IsException(fired)) {
                 if (g_timed_out) break;
@@ -844,7 +890,14 @@ int main(int argc, char **argv)
     SymHostHooks hooks = { .checkpoint = host_checkpoint, .resume_failed = host_resume_failed };
     JS_SymSetHostHooks(&hooks);
 
-    eval_or_die(ctx, (const char *)prelude_js, prelude_js_len, "<prelude>");
+    /* JS_Eval wants the byte after the source to be NUL; the embedded array
+       has none, so what followed it in memory decided whether this loaded */
+    char *prelude = malloc(prelude_js_len + 1);
+    if (!prelude) fatal("out of memory");
+    memcpy(prelude, prelude_js, prelude_js_len);
+    prelude[prelude_js_len] = '\0';
+    eval_or_die(ctx, prelude, prelude_js_len, "<prelude>");
+    free(prelude);
     install_natives(ctx);
     JS_SymSetSkipFilename(ctx, "<prelude>");
 

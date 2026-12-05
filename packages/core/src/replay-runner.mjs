@@ -35,7 +35,7 @@ const finish = (o) => {
   process.stdout.write(JSON.stringify(o) + "\n", () => process.exit(0));
 };
 process.on("uncaughtException", (e) => finish({ status: "throw", error: describe(e), uncaught: true }));
-process.on("unhandledRejection", (e) => finish({ status: "throw", error: describe(e), uncaught: true }));
+process.on("unhandledRejection", (e) => finish({ status: "throw", error: describe(e), uncaught: true, unhandled: true }));
 
 let data = "";
 process.stdin.setEncoding("utf8");

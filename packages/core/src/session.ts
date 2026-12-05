@@ -11,7 +11,8 @@
 // one chosen frontier item, triaging findings, explaining paths and
 // exporting findings as vitest tests.
 import { originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
-import { existsSync, readFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +30,9 @@ import {
   defaultArgs,
   defaultValue,
   extractMockSchema,
+  failsMock,
+  failsName,
+  MAX_SCHEDULE_CHOICES,
   extractSchema,
   hasOpenParts,
   hasTestFacts,
@@ -51,7 +55,7 @@ import {
 } from "../../frontend/src/index.ts";
 import { AssumptionError, compileAssumption, type AssumptionVar, type CompiledAssumption } from "./assume.ts";
 import { declaredFor, leftOut, prepareRefinements, type Declared, type SkippedRefinement } from "./declared.ts";
-import { applyModel, isStructuralVar, nodeForVar, parseVarName, valueOfVar, type RunInput } from "./inputs.ts";
+import { applyModel, isScheduleVar, isStructuralVar, nodeForVar, parseVarName, valueOfVar, type RunInput } from "./inputs.ts";
 import { findLoops, loopEntries, loopsAt, type LoopAt } from "./loops.ts";
 import { metrics, trackSession, untrackSession, writeMetricsFile } from "./metrics.ts";
 import { mutate, seededRng, type Dictionary, type MutateContext, type Rng } from "./mutate.ts";
@@ -228,6 +232,15 @@ export interface SessionOptions {
   /** recent solver models tried as candidate answers (default 8) */
   refineCandidates?: number;
   /**
+   * when a query gives up, search for a model by branch distance over the
+   * path's conditions (search.ts): "on" runs what it finds, "measure" only
+   * counts it (solverStats.refine.search), "off" skips it. Default "on";
+   * CONCOLIC_SEARCH sets it.
+   */
+  search?: "off" | "measure" | "on";
+  /** time limit of one such search (default 20 ms) */
+  searchMs?: number;
+  /**
    * once coverage stops growing, try first the items of runs that went
    * somewhere new where no input is in sight (branches on concrete values, as
    * in a parser over token kinds), and of runs solved from those. It reorders
@@ -242,6 +255,20 @@ export interface SessionOptions {
    * then goes on for as long as they keep finding things. Default true.
    */
   mutate?: boolean;
+  /**
+   * Calls of mocked async functions settle when the microtasks run out, and
+   * which goes first - those calls in call order, then the next timer - is an
+   * input (mock.$order#c, see ORDER_MOCK): races between them are explored.
+   * False settles each call at once, in call order. Default true.
+   */
+  interleave?: boolean;
+  /**
+   * Async callbacks the target is given may fail, and promise parameters may
+   * reject: whether they do is an input (mock.<name>$fails#k, see failsMock).
+   * Default false: most targets do not handle those, and exploring them
+   * reports the same unhandled failure at every call.
+   */
+  asyncFailures?: boolean;
   /** seed of the mutator (default 1) */
   mutateSeed?: number;
   /** cache solver answers and unsat cores (default true) */
@@ -469,6 +496,8 @@ export interface RunRecord {
   status: RunStatus;
   value?: unknown;
   error?: RunResult["error"];
+  /** a promise rejected and nothing handled it */
+  unhandled?: boolean;
   /** branch decisions; sites are keyed by TypeScript location */
   decisions: [site: string, taken: boolean][];
   /** frontier item this run was solved for */
@@ -503,6 +532,8 @@ export interface Finding {
   name?: string;
   message?: string;
   location?: SourceLoc;
+  /** the failure is a promise rejected and nothing handled it */
+  unhandled?: boolean;
   input: RunInput;
   /** shorthand for input.args */
   args: unknown[];
@@ -565,7 +596,21 @@ export interface ExploreOptions {
    * left (default true); false leaves them deferred, for tight budgets
    */
   hardPass?: boolean;
+  /**
+   * Stop the hard pass for the rest of the call after this many items in a
+   * row, solved on a larger budget than the first pass's (deferred ones
+   * retried, and open ones once the search has stalled), were still unsolved:
+   * neither reached by a run nor proven infeasible. Default 30; Infinity
+   * never stops (env CONCOLIC_HARD_PATIENCE=off). On the benchmarks the
+   * loops that do not pay stop early (loadPort 55 of 55 and
+   * roundTripSetCookie 138 of 138 retried items stayed unsolved) and 20 is
+   * already too few for parseSetCookieTarget, which loses sides.
+   */
+  hardPassPatience?: number;
 }
+
+/** see ExploreOptions.hardPassPatience */
+const HARD_PASS_PATIENCE = 30;
 
 /** failed attempts (infeasible, unknown, diverged) after which a side ranks last */
 const SIDE_ATTEMPTS = 4;
@@ -600,6 +645,20 @@ const DRY_AFTER_A_FIND = 5;
 const MAX_HUNG_MUTANTS = 3;
 /** constants this many lines from an untaken branch side count as near it */
 const NEAR_LINES = 3;
+
+/** solver time spent on one branch side (see Session#sideCosts) */
+export interface SideCost {
+  site: string;
+  dir: boolean;
+  source?: SourceLoc;
+  /** has any run taken this side */
+  covered: boolean;
+  /** frontier items for the side, by the status each ended in */
+  items: number;
+  statuses: Partial<Record<SideStatus, number>>;
+  ms: number;
+  calls: number;
+}
 
 export interface FocusReport {
   focus: Focus;
@@ -724,6 +783,7 @@ interface LedgerEntry {
   name?: string;
   message?: string;
   location?: SourceLoc;
+  unhandled?: boolean;
   input: RunInput;
   v8?: V8Check;
   envKeys?: string[];
@@ -807,6 +867,20 @@ export class Session {
   readonly opts: Opts;
   readonly runs: RunRecord[] = [];
   readonly items: FrontierItem[] = [];
+  /**
+   * Solver time spent for each frontier item (by id): every check made while
+   * planning it, lifts and proofs included. Checks outside a plan (the seed
+   * query, relaxing a focus) are not charged. Used to find how much solver
+   * time goes to sides that stay uncovered (plans/abstract-execution.md,
+   * phase 0).
+   */
+  /** explore calls whose hard pass was stopped for lack of success (hardPassPatience) */
+  hardPassStopped = 0;
+  /** items the quick budget gave up on, by id (to see what their retries cost and found) */
+  readonly everDeferred = new Set<number>();
+  readonly itemCosts = new Map<number, { ms: number; calls: number }>();
+  /** the item being planned, for whichever async chain asks */
+  readonly #charge = new AsyncLocalStorage<FrontierItem>();
   readonly sites = new Map<string, SiteInfo>();
   readonly findingsByKey = new Map<string, Finding>();
   readonly events = new Map<string, UnmodeledEvent>();
@@ -937,6 +1011,7 @@ export class Session {
       sidesTotal: cov.sidesTotal,
       frontier: this.frontierSummary(),
       liveStates: this.#states.length,
+      solverMsByFate: this.solverMsByFate(),
       concretizedVars: this.concreteInputs()?.length ?? 0,
     };
   }
@@ -979,8 +1054,12 @@ export class Session {
       refineRounds: o.refineRounds ?? 0,
       refineHints: o.refineHints ?? true,
       refineCandidates: o.refineCandidates ?? 8,
+      search: o.search ?? (process.env.CONCOLIC_SEARCH as "off" | "measure" | "on" | undefined) ?? "on",
+      searchMs: o.searchMs ?? 20,
       shapeGuidance: o.shapeGuidance ?? true,
       mutate: o.mutate ?? true,
+      interleave: o.interleave ?? true,
+      asyncFailures: o.asyncFailures ?? false,
       mutateSeed: o.mutateSeed ?? 1,
       cache: o.cache ?? true,
       validators: o.validators ?? true,
@@ -993,7 +1072,12 @@ export class Session {
       { tsconfig: opts.tsconfig, maxArrayLength: opts.maxArrayLength },
     );
     // the Node shims' symbolic sources (fs reads, process.env)
-    schema.mocks = [...BUILTIN_MOCKS];
+    schema.mocks = [...BUILTIN_MOCKS, ...(schema.mocks ?? [])];
+    if (opts.asyncFailures) {
+      // whether an async callback's calls, or a promise parameter, fail is an input too
+      const names = [...schema.mocks.filter((m) => m.builtin === "callback" && m.async).map((m) => m.exportName), ...promiseNames(schema)];
+      schema.mocks.push(...names.map(failsMock));
+    }
     const validators = opts.validators && schema.validators ? await loadValidators(schema.validators, { outDir: opts.outDir }) : undefined;
     const solver = createSolver({ timeoutMs: opts.solverTimeoutMs, unsatCores: opts.unsatCores });
     let s: Session;
@@ -1049,7 +1133,7 @@ export class Session {
   static async #start(schema: TargetSchema, opts: Opts) {
     const { bundlePath, mapPath } = await bundleTarget(
       { file: schema.file, exportName: schema.exportName },
-      { schema, outDir: opts.outDir, against: opts.against },
+      { schema, outDir: opts.outDir, interleave: opts.interleave, against: opts.against },
     );
     const map = new TraceMap(JSON.parse(await readFile(mapPath, "utf8")));
     const pool = await ZygotePool.start(bundlePath, opts.poolSize);
@@ -1076,7 +1160,7 @@ export class Session {
    * return type. Rebuilds the bundle; the execution tree is kept (sites are
    * keyed by source location).
    */
-  async mock(module: string, exportName: string): Promise<void> {
+  async mock(module: string, exportName: string, o: { fails?: boolean } = {}): Promise<void> {
     const ms = extractMockSchema(
       { file: path.resolve(module), exportName },
       { tsconfig: this.opts.tsconfig, maxArrayLength: this.opts.maxArrayLength },
@@ -1087,14 +1171,18 @@ export class Session {
     }
     const skipped = await Session.#declaredTypes([{ name: `${exportName}()`, node: ms.returns }], this.opts, this.#solver);
     if (!this.opts.typeRefinements) ms.returns = stripRefinements(ms.returns);
-    await this.#rebuild({ ...this.schema, mocks: [...current.filter((m) => m.exportName !== exportName), ms] });
+    // with `fails`, whether call k fails is an input too (mock.<name>$fails#k)
+    const kept = current.filter((m) => m.exportName !== exportName && m.exportName !== failsName(exportName));
+    await this.#rebuild({ ...this.schema, mocks: [...kept, ms, ...(o.fails ? [failsMock(exportName)] : [])] });
     this.#noteSkipped(skipped);
   }
 
   async unmock(exportName: string): Promise<void> {
     await this.#rebuild({
       ...this.schema,
-      mocks: (this.schema.mocks ?? []).filter((m) => m.builtin || m.exportName !== exportName),
+      mocks: (this.schema.mocks ?? []).filter((m) =>
+        m.builtin === "fails" ? m.exportName !== failsName(exportName) : m.builtin || m.exportName !== exportName,
+      ),
     });
   }
 
@@ -1226,6 +1314,7 @@ export class Session {
       status: r.status,
       value: r.value,
       error: r.error,
+      ...(r.unhandled ? { unhandled: true } : {}),
       decisions: (sym?.trace ?? []).map(([line, col, pc, , taken]) => [this.#siteKey(line, col, pc), taken === 1]),
       forItem: forItem?.id,
       ...(seed ? { seed: { kind: seed.kind, source: seed.source, file: seed.file } } : {}),
@@ -1634,7 +1723,8 @@ export class Session {
   concreteInputs(): string[] | undefined {
     if (!this.opts.concretize || !this.focus || !this.#focusReached || this.#relevanceOff) return undefined;
     if (this.#concreteStale) {
-      this.#concrete = [...this.#seenVars].filter((n) => !this.#relevant.has(n)).sort();
+      // what is scheduled or fails acts through the harness's branches, which no relevance reaches
+      this.#concrete = [...this.#seenVars].filter((n) => !this.#relevant.has(n) && !isScheduleVar(n)).sort();
       this.#concreteStale = false;
     }
     return this.#concrete;
@@ -1893,15 +1983,16 @@ export class Session {
   }
 
   /** what tells findings apart, and where the failure was */
-  #findingKey(run: Pick<RunRecord, "status" | "error">): { key: string; loc?: SourceLoc } {
+  #findingKey(run: Pick<RunRecord, "status" | "error" | "unhandled">): { key: string; loc?: SourceLoc } {
     const loc = this.#errorLocation(run.error?.stack, VALIDATION_ERRORS.has(run.error?.name ?? ""));
     const msg = run.error?.message?.replace(/-?\d+(\.\d+)?/g, "N");
     const where = loc ? `${path.relative(process.cwd(), loc.file)}:${loc.line}:${loc.column}` : "";
     // same error type thrown at the same place is one finding, whatever the
     // message says (messages often embed input values); without a location
     // the normalized message tells findings apart
-    const key = where ? `${run.status}|${run.error?.name ?? ""}|${where}` : `${run.status}|${run.error?.name ?? ""}|${msg ?? ""}`;
-    return { key, loc };
+    const base = where ? `${run.status}|${run.error?.name ?? ""}|${where}` : `${run.status}|${run.error?.name ?? ""}|${msg ?? ""}`;
+    // a rejection nobody handled is told apart from the same error thrown
+    return { key: run.unhandled ? `${base}|unhandled` : base, loc };
   }
 
   #noteFinding(rec: RunRecord): void {
@@ -1910,6 +2001,7 @@ export class Session {
     const f = this.findingsByKey.get(key);
     if (f) {
       f.count++;
+      this.#expectMockFailure(f, rec);
       if (f.firstRun < 0) {
         // known from the ledger, hit again now
         f.firstRun = rec.id;
@@ -1920,21 +2012,37 @@ export class Session {
       return;
     }
     metrics.findings.inc({ target: this.target, kind: rec.status });
-    this.findingsByKey.set(key, {
+    const created: Finding = {
       id: this.findingsByKey.size,
       key,
       kind: rec.status as Finding["kind"],
       name: rec.error?.name,
       message: rec.error?.message,
       location: loc,
+      ...(rec.unhandled ? { unhandled: true } : {}),
       input: rec.input,
       args: rec.args,
       firstRun: rec.id,
       count: 1,
       triage: "new",
       envKeys: envKeysOf(rec),
-    });
+    };
+    this.#expectMockFailure(created, rec);
+    this.findingsByKey.set(key, created);
     void this.#saveLedger();
+  }
+
+  /**
+   * A mocked call that was made to fail and whose error reaches the caller as
+   * it is: the target let a dependency's failure through, which is what a
+   * function without a handler does. Not a finding to review; a failure that
+   * is wrapped, changed or left unhandled still is.
+   */
+  #expectMockFailure(f: Finding, rec: Pick<RunRecord, "error" | "unhandled">): void {
+    if (f.triage !== "new" || rec.unhandled || rec.error?.name !== "MockFailure") return;
+    f.triage = "expected";
+    f.expectedBy = "mock failure";
+    f.note = "a mocked call was made to fail (mock.<name>$fails) and the target does not handle it";
   }
 
   /** the first frame in a source; `skipLibraries`: outside node_modules */
@@ -2322,6 +2430,13 @@ export class Session {
     st.ms += ms;
     st.byOutcome[outcome].n++;
     st.byOutcome[outcome].ms += ms;
+    const item = this.#charge.getStore();
+    if (item) {
+      const c = this.itemCosts.get(item.id) ?? { ms: 0, calls: 0 };
+      c.ms += ms;
+      c.calls++;
+      this.itemCosts.set(item.id, c);
+    }
     metrics.queries.inc({ target: this.target, solver: solver ?? "none", outcome, tier });
   }
 
@@ -2415,7 +2530,11 @@ export class Session {
     return this.#solvers[worker]!;
   }
 
-  async #plan(item: FrontierItem, solver: SmtSolver = this.#solver, mode: SolveMode = "full"): Promise<Plan | null> {
+  #plan(item: FrontierItem, solver: SmtSolver = this.#solver, mode: SolveMode = "full"): Promise<Plan | null> {
+    return this.#charge.run(item, () => this.#planItem(item, solver, mode));
+  }
+
+  async #planItem(item: FrontierItem, solver: SmtSolver, mode: SolveMode): Promise<Plan | null> {
     if (this.opts.quickTimeoutMs <= 0) mode = "full";
     const base = this.runs[item.fromRun]!;
     const sym = base.sym;
@@ -2590,6 +2709,7 @@ export class Session {
             ? "unknown"
             : "deferred";
     if (item.status === "deferred") {
+      this.everDeferred.add(item.id);
       item.rung = mode === "medium" ? 2 : undefined;
       if (mode === "medium") this.solverStats.deferredAgain++;
       else this.solverStats.deferred++;
@@ -2820,7 +2940,10 @@ export class Session {
         }
         return r;
       },
-      { rounds: this.#rounds.rounds, models: this.#models, seeds: this.#seedModels, hints: this.opts.refineHints && this.opts.bv },
+      {
+        rounds: this.#rounds.rounds, models: this.#models, seeds: this.#seedModels, hints: this.opts.refineHints && this.opts.bv,
+        search: this.opts.search === "off" ? undefined : { mode: this.opts.search, maxMs: this.opts.searchMs, maxEvals: 20_000 },
+      },
     );
     if (o.rounds) this.#rounds.note(o.stage !== "fallback");
     this.#noteRefine(o);
@@ -2874,6 +2997,17 @@ export class Session {
     metrics.refineAtomsEntailed.inc(t, o.entailed);
     st.withheld += o.withheld;
     metrics.refineAtomsWithheld.inc(t, o.withheld);
+    if (o.search) {
+      const s = st.search;
+      s.tried++;
+      s[o.search.end === "solved" ? "solved" : o.search.end]++;
+      s.evals += o.search.evals;
+      s.ms += o.search.ms;
+      if (o.search.blocked !== undefined) {
+        const name = opName(o.search.blocked);
+        st.searchBlockedBy[name] = (st.searchBlockedBy[name] ?? 0) + 1;
+      }
+    }
   }
 
   /** what every model must satisfy: literal unions, array lengths, declared refinements */
@@ -3314,7 +3448,11 @@ export class Session {
     await this.#seedFromSchemas();
     if (this.runs.every((r) => r.seed)) await this.runInput((await this.#solveSeed()) ?? this.defaultInput());
     const plateauRuns = o.plateauRuns ?? 50;
-    const hardPass = o.hardPass ?? true;
+    let hardPass = o.hardPass ?? true;
+    const env = process.env.CONCOLIC_HARD_PATIENCE;
+    const patience = o.hardPassPatience ?? (env === "off" ? Infinity : Number(env) || HARD_PASS_PATIENCE);
+    /** hard-pass items in a row that stayed unsolved */
+    let hardFails = 0;
     let lastProgress = -1;
     // progress is measured in items tried: a failed one costs solver time
     // but adds no run
@@ -3421,6 +3559,9 @@ export class Session {
         break;
       }
       const items = [...batch];
+      // items solved on a larger budget than the first pass's (retried
+      // deferred ones, and open ones once the search has stalled)
+      const retried = mode === "quick" ? [] : items;
       tried += items.length;
       // an optimistic run is a plain run: it is not judged against the item
       const forItem = (it: FrontierItem, p: Plan) => (p.optimistic ? undefined : it);
@@ -3434,6 +3575,14 @@ export class Session {
         items.forEach((it, k) => {
           if (plans[k] && results[k]) this.#judgeOptimistic(it, plans[k], this.#record(plans[k].input, results[k], forItem(it, plans[k])));
         });
+      }
+      for (const item of retried) {
+        if (item.status === "seen") hardFails = 0;
+        else if (item.status === "deferred" || item.status === "unknown") hardFails++;
+      }
+      if (hardPass && hardFails >= patience) {
+        hardPass = false;
+        this.hardPassStopped++;
       }
       for (const item of items) {
         // a deferred item has not failed yet
@@ -3505,7 +3654,7 @@ export class Session {
     const f = this.findings().find((x) => x.id === id);
     if (!f) throw new Error(`no finding ${id}`);
     if (this.opts.against) return this.#replayVersions(f);
-    this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir });
+    this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir, interleave: this.opts.interleave });
     let o: ReplayOutcome;
     try {
       o = await replayOnNode(await this.#replayBundle, f.input, this.opts.replayTimeoutMs);
@@ -3526,8 +3675,8 @@ export class Session {
    */
   async #replayVersions(f: Finding): Promise<V8Check> {
     const a = this.opts.against!;
-    this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir });
-    this.#replayBaseBundle ??= bundleReplay({ ...this.schema, file: a.baseFile }, { outDir: this.opts.outDir, base: a });
+    this.#replayBundle ??= bundleReplay(this.schema, { outDir: this.opts.outDir, interleave: this.opts.interleave });
+    this.#replayBaseBundle ??= bundleReplay({ ...this.schema, file: a.baseFile }, { outDir: this.opts.outDir, interleave: this.opts.interleave, base: a });
     const t0 = performance.now();
     let verdict: V8Verdict;
     let detail: string | undefined;
@@ -3597,6 +3746,7 @@ export class Session {
           name: e.name,
           message: e.message,
           location: e.location,
+          ...(e.unhandled ? { unhandled: true } : {}),
           input: e.input,
           args: e.input.args,
           firstRun: -1,
@@ -3622,6 +3772,7 @@ export class Session {
       name: f.name,
       message: f.message,
       location: f.location,
+      ...(f.unhandled ? { unhandled: true } : {}),
       input: f.input,
       v8: f.v8,
       envKeys: f.envKeys,
@@ -3676,6 +3827,38 @@ export class Session {
       reached: bs.filter((b) => b.reached).length,
       fullyCovered: bs.filter((b) => b.sides[0] && b.sides[1]).length,
     };
+  }
+
+  /**
+   * Solver time charged to each branch side (site and direction) over its
+   * frontier items, with whether any run has taken the side. Sides with no
+   * solver time are left out.
+   */
+  sideCosts(): SideCost[] {
+    const by = new Map<string, SideCost>();
+    for (const it of this.items) {
+      const c = this.itemCosts.get(it.id);
+      if (!c) continue;
+      const key = `${it.site}|${it.dir}`;
+      let e = by.get(key);
+      if (!e) {
+        const s = this.sites.get(it.site);
+        e = { site: it.site, dir: it.dir, source: s?.source, covered: !!s?.covered[it.dir ? 1 : 0], items: 0, ms: 0, calls: 0, statuses: {} };
+        by.set(key, e);
+      }
+      e.items++;
+      e.ms += c.ms;
+      e.calls += c.calls;
+      e.statuses[it.status] = (e.statuses[it.status] ?? 0) + 1;
+    }
+    return [...by.values()].sort((a, b) => b.ms - a.ms);
+  }
+
+  /** solver ms charged to sides some run has taken, and to sides none has */
+  solverMsByFate(): { covered: number; uncovered: number } {
+    const out = { covered: 0, uncovered: 0 };
+    for (const c of this.sideCosts()) out[c.covered ? "covered" : "uncovered"] += c.ms;
+    return out;
   }
 
   frontierSummary(): Record<SideStatus, number> {
@@ -3743,8 +3926,12 @@ export class Session {
     const out = path.resolve(
       outFile ?? path.join(process.cwd(), ".concolic", "tests", `${this.opts.exportName}.finding${f.id}.test.ts`),
     );
+    // from where the file really is: the test runner resolves imports from the real path
+    // (os.tmpdir() is a link on macOS)
+    await mkdir(path.dirname(out), { recursive: true });
+    const here = realpathSync(path.dirname(out));
     const rel = (p: string) => {
-      const r = path.relative(path.dirname(out), p).replace(/\\/g, "/");
+      const r = path.relative(here, p).replace(/\\/g, "/");
       return r.startsWith(".") ? r : `./${r}`;
     };
     const lines = [
@@ -3769,15 +3956,63 @@ export class Session {
         lines.push(`vi.mock(${JSON.stringify(spec)}, async () => { const m = (await import(${JSON.stringify(shim(file!))})).default; return { ...m, default: m }; });`);
       }
     }
-    for (const m of this.schema.mocks ?? []) {
-      if (m.builtin) continue;
-      const calls = f.input.mocks[m.exportName] ?? [];
-      const chain = calls.map((v) => `.${m.async ? "mockResolvedValueOnce" : "mockReturnValueOnce"}(${jsLiteral(v)})`).join("");
+    // A run that chose which waiting call or timer goes first (mock.$order#c)
+    // is replayed by settling the calls by hand, in that order.
+    const order = (f.input.mocks["$order"] ?? []).map(Number);
+    const scheduled = order.length > 0 && (this.schema.mocks ?? []).some((m) => (!m.builtin || m.builtin === "callback") && m.async);
+    if (scheduled) {
       lines.push(
-        `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
-        `  ...(await importOriginal<object>()),`,
-        `  ${m.exportName}: vi.fn()${chain},`,
-        `}));`,
+        `const deferred = vi.hoisted(() => {`,
+        `  const pending: Array<() => void> = [];`,
+        `  // call k of a mocked async function: answered (or failed) when the test settles it`,
+        `  const stub = (name: string, values: unknown[], fails: unknown[]) => {`,
+        `    let k = 0;`,
+        `    return () => {`,
+        `      const i = k++;`,
+        `      const error = fails[i] === true ? Object.assign(new Error(\`concolic: \${name}() failed\`), { name: "MockFailure" }) : undefined;`,
+        `      return new Promise((resolve, reject) => void pending.push(() => (error ? reject(error) : resolve(values[i]))));`,
+        `    };`,
+        `  };`,
+        `  return { pending, stub };`,
+        `});`,
+      );
+    }
+    for (const m of this.schema.mocks ?? []) {
+      if (m.builtin && m.builtin !== "callback") continue;
+      // a callback is an argument of the call, not an import: a const the call takes
+      const callback = m.builtin === "callback";
+      const calls = f.input.mocks[m.exportName] ?? [];
+      // calls the input made to fail (see failsMock) reject or throw the error the engine's stub makes
+      const fails = f.input.mocks[failsName(m.exportName)] ?? [];
+      if (scheduled && m.async) {
+        const stub = `deferred.stub(${JSON.stringify(m.exportName)}, [${calls.map(jsLiteral).join(", ")}], ${JSON.stringify(fails)})`;
+        lines.push(
+          ...(callback
+            ? [`const ${m.exportName} = ${stub};`]
+            : [
+                `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
+                `  ...(await importOriginal<object>()),`,
+                `  ${m.exportName}: ${stub},`,
+                `}));`,
+              ]),
+        );
+        continue;
+      }
+      const failure = `Object.assign(new Error(${JSON.stringify(`concolic: ${m.exportName}() failed`)}), { name: "MockFailure" })`;
+      const chain = Array.from({ length: Math.max(calls.length, fails.length) }, (_, k) =>
+        fails[k] === true
+          ? m.async ? `.mockRejectedValueOnce(${failure})` : `.mockImplementationOnce(() => { throw ${failure}; })`
+          : `.${m.async ? "mockResolvedValueOnce" : "mockReturnValueOnce"}(${jsLiteral(calls[k])})`,
+      ).join("");
+      lines.push(
+        ...(callback
+          ? [`const ${m.exportName} = vi.fn()${chain};`]
+          : [
+              `vi.mock(${JSON.stringify(rel(m.module))}, async (importOriginal) => ({`,
+              `  ...(await importOriginal<object>()),`,
+              `  ${m.exportName}: vi.fn()${chain},`,
+              `}));`,
+            ]),
       );
     }
     const title = `${f.name ?? f.kind}: ${f.message ?? ""}`.trim();
@@ -3785,12 +4020,52 @@ export class Session {
       const v = f.input.mocks.env?.[k];
       return typeof v === "string" ? `  process.env[${JSON.stringify(key)}] = ${JSON.stringify(v)};` : `  delete process.env[${JSON.stringify(key)}];`;
     });
+    const call = `${this.opts.exportName}(${callArgs(this.schema, f.input.args).map((a, i) => argLiteral(this.schema, i, a, (pf) => f.input.mocks[failsName(pf)]?.[0] === true)).join(", ")})`;
+    const body = scheduled
+      ? [
+          // the engine's scheduler (host/prelude.js): what waits is the pending calls in
+          // call order, then the next timer; with several, the recorded choice says which
+          `  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });`,
+          `  vi.setSystemTime(new Date(Date.UTC(2026, 0, 1)));`,
+          `  const order: number[] = ${JSON.stringify(order)};`,
+          `  let choice = 0;`,
+          `  const result = Promise.resolve(${call});`,
+          `  result.catch(() => {}); // seen below`,
+          `  for (let step = 0; step < 1000; step++) {`,
+          `    await new Promise((r) => setImmediate(r));`,
+          `    const n = deferred.pending.length + (vi.getTimerCount() > 0 ? 1 : 0);`,
+          `    if (n === 0) break;`,
+          `    let pick = 0;`,
+          `    if (n > 1 && choice < ${MAX_SCHEDULE_CHOICES}) {`,
+          `      const v = order[choice++] ?? 0;`,
+          `      pick = Number.isInteger(v) && v >= 0 && v < n - 1 ? v : n - 1;`,
+          `    }`,
+          `    if (pick < deferred.pending.length) deferred.pending.splice(pick, 1)[0]!();`,
+          `    else await vi.advanceTimersToNextTimerAsync();`,
+          `  }`,
+          `  await result;`,
+        ]
+      : [`  await ${call};`];
     lines.push(
       `import { ${this.opts.exportName} } from ${JSON.stringify(rel(this.opts.file))};`,
       ``,
       `it(${JSON.stringify(`finding #${f.id} ${title}`)}, async () => {`,
       ...env,
-      `  await ${this.opts.exportName}(${callArgs(this.schema, f.input.args).map(jsLiteral).join(", ")});`,
+      ...(f.unhandled
+        ? [
+            // the call returns normally: the failure is a rejection nobody handles
+            `  const unhandled: unknown[] = [];`,
+            `  const onRejection = (e: unknown) => void unhandled.push(e);`,
+            `  process.on("unhandledRejection", onRejection);`,
+            `  try {`,
+            ...body.map((l) => `  ${l}`),
+            `    for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));`,
+            `  } finally {`,
+            `    process.off("unhandledRejection", onRejection);`,
+            `  }`,
+            `  if (unhandled.length) throw unhandled[0];`,
+          ]
+        : body),
       `}${f.kind === "timeout" ? `, ${this.opts.runTimeoutMs * 5}` : ""});`,
       ``,
     );
@@ -3799,6 +4074,78 @@ export class Session {
     await writeFile(out, code);
     return { path: out, code };
   }
+}
+
+const hasWrap = (n: SchemaNode): boolean =>
+  !!n.wrap ||
+  n.kind === "callback" ||
+  (n.kind === "object" && n.fields.some((f) => hasWrap(f.node))) ||
+  (n.kind === "array" && hasWrap(n.element)) ||
+  (n.kind === "tuple" && n.elements.some(hasWrap)) ||
+  (n.kind === "optional" && hasWrap(n.inner));
+
+/** JS source for a value of `node`: a promise or async iterable parameter is built as one */
+export function jsLiteralFor(node: SchemaNode, v: unknown, rejects: (pf: string) => boolean = () => false): string {
+  if (!hasWrap(node)) return jsLiteral(v);
+  const { wrap: _, ...bare } = node;
+  const plain = (): string => {
+    switch (bare.kind) {
+      case "object":
+        if (!isPlainObjectValue(v)) return jsLiteral(v);
+        return `{ ${Object.entries(v)
+          .map(([k, x]) => {
+            const f = bare.fields.find((g) => g.name === k);
+            return `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}: ${f ? jsLiteralFor(f.node, x) : jsLiteral(x)}`;
+          })
+          .join(", ")} }`;
+      case "array":
+        return Array.isArray(v) ? `[${v.map((e) => jsLiteralFor(bare.element, e)).join(", ")}]` : jsLiteral(v);
+      case "tuple":
+        return Array.isArray(v) ? `[${v.map((e, i) => (bare.elements[i] ? jsLiteralFor(bare.elements[i]!, e) : jsLiteral(e))).join(", ")}]` : jsLiteral(v);
+      case "optional":
+        return v === undefined || isUndefinedMarker(v) || v === null ? jsLiteral(v) : jsLiteralFor(bare.inner, v);
+      case "callback":
+        // calls answer from the mock of that name, declared above the test
+        return bare.returns ? bare.name : bare.async ? "async () => undefined" : "() => undefined";
+      default:
+        return jsLiteral(v);
+    }
+  };
+  const body = plain();
+  if (node.wrap === "promise") {
+    return node.pf && rejects(node.pf)
+      ? `Promise.reject(Object.assign(new Error(${JSON.stringify(`concolic: ${node.pf}() failed`)}), { name: "MockFailure" }))`
+      : `Promise.resolve(${body})`;
+  }
+  if (node.wrap === "asyncIterable") return `(async function* () { yield* ${body}; })()`;
+  return body;
+}
+
+const isPlainObjectValue = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v) && !isUndefinedMarker(v) && !markerOf(v);
+
+/** the literal of the i-th argument of a call (rest elements take their element's node) */
+function argLiteral(schema: TargetSchema, i: number, v: unknown, rejects?: (pf: string) => boolean): string {
+  const p = schema.params[Math.min(i, schema.params.length - 1)];
+  if (!p) return jsLiteral(v);
+  const node = p.rest && p.node.kind === "array" ? p.node.element : p.node;
+  return jsLiteralFor(node, v, rejects);
+}
+
+/** the names of the promise parameters in a schema */
+function promiseNames(schema: TargetSchema): string[] {
+  const out: string[] = [];
+  const walk = (n: SchemaNode): void => {
+    if (n.pf) out.push(n.pf);
+    if (n.kind === "object") n.fields.forEach((f) => walk(f.node));
+    else if (n.kind === "array" || n.kind === "set") walk(n.element);
+    else if (n.kind === "tuple") n.elements.forEach(walk);
+    else if (n.kind === "optional") walk(n.inner);
+    else if (n.kind === "alts") n.alts.forEach(walk);
+    else if (n.kind === "union") n.variants.forEach((v) => walk(v.node));
+  };
+  schema.params.forEach((p) => walk(p.node));
+  return out;
 }
 
 /** the arguments of the call an input stands for (rest elements one by one) */
@@ -3911,6 +4258,7 @@ function verdictFor(f: Finding, o: ReplayOutcome): V8Verdict {
   if (o.status === "error") return "error";
   if (o.status !== f.kind) return "divergent";
   if (f.kind !== "throw") return "confirmed";
+  if (!!o.unhandled !== !!f.unhandled) return "divergent";
   if (o.error?.name !== f.name) return "divergent";
   return o.error?.message === f.message ? "confirmed" : "message-differs";
 }

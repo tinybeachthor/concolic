@@ -18,7 +18,7 @@ import {
   type SourceLoc,
   type Strategy,
 } from "../../core/src/index.ts";
-import { isUndefinedMarker } from "../../frontend/src/index.ts";
+import { failsName, isUndefinedMarker } from "../../frontend/src/index.ts";
 
 const INSTRUCTIONS = `Concolic testing for TypeScript functions.
 
@@ -83,12 +83,16 @@ function inputText(input: RunInput, s: Session): Json {
 }
 
 function findingView(f: Finding, s: Session): Json {
+  // the order in which calls of mocked async functions settled (see completion order)
+  const settled = (f.firstRun >= 0 ? s.runs[f.firstRun]?.notes?.order : undefined) ?? [];
   return {
     id: f.id,
     triage: f.triage,
     ...(f.note ? { note: f.note } : {}),
     ...(f.expectedBy ? { expected_by: f.expectedBy } : {}),
     kind: f.kind,
+    ...(f.unhandled ? { unhandled_rejection: true } : {}),
+    ...(settled.length > 1 ? { settled_in_order: settled } : {}),
     error: f.name ? `${f.name}: ${f.message ?? ""}` : f.message,
     at: loc(f.location),
     input: inputText(f.input, s),
@@ -267,6 +271,18 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
           .boolean()
           .optional()
           .describe("use the validation schemas of the parameters (default true; loading them imports their modules on Node)"),
+        async_failures: z
+          .boolean()
+          .optional()
+          .describe(
+            "async callbacks the target is given may fail and promise parameters may reject, as inputs (default false)",
+          ),
+        interleave: z
+          .boolean()
+          .optional()
+          .describe(
+            "calls of mocked async functions settle in an order the inputs choose, against each other and against timers (default true); false settles each at once, in call order",
+          ),
       },
     },
     handle(async (a) => {
@@ -284,6 +300,8 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         resume: a.resume === "on" ? true : a.resume === "off" ? false : "auto",
         mutate: a.mutate ?? opts.sessionDefaults?.mutate,
         validators: a.validators,
+        interleave: a.interleave,
+        asyncFailures: a.async_failures,
       });
       const s = session;
       const schemas = s.validatorSummary();
@@ -358,7 +376,9 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
         frontier: s.frontierSummary(),
         findings: s.findings().map((f) => ({ id: f.id, triage: f.triage, error: `${f.name ?? f.kind}: ${f.message ?? ""}` })),
         assumptions: s.assumptions.map((x) => ({ id: x.id, expr: x.expr })),
-        mocks: (s.schema.mocks ?? []).map((m) => `${rel(m.module)}#${m.exportName}`),
+        mocks: (s.schema.mocks ?? [])
+          .filter((m) => m.builtin !== "fails" && m.builtin !== "order")
+          .map((m) => `${rel(m.module)}#${m.exportName}${s.schema.mocks!.some((f) => f.exportName === failsName(m.exportName)) ? " (can fail)" : ""}`),
         focus: s.focus && { ...s.focus, file: rel(s.focus.file) },
         solver_errors: s.solverErrors.length,
       };
@@ -483,11 +503,20 @@ export function createServer(opts: ServerOptions = {}): { server: McpServer; clo
     {
       description:
         "Replace an exported function of a module the target imports with a stub returning symbolic values of its declared return type (one fresh value per call). Inputs that previously threw are re-run.",
-      inputSchema: { module: z.string().describe("path of the module that defines the function"), export: z.string() },
+      inputSchema: {
+        module: z.string().describe("path of the module that defines the function"),
+        export: z.string(),
+        fails: z
+          .boolean()
+          .optional()
+          .describe(
+            "also make whether each call fails an input (it rejects or throws a MockFailure), to reach the target's catch, retry and fallback code. A failure the target lets through is expected, not a finding",
+          ),
+      },
     },
     handle(async (a) => {
       const s = need();
-      await s.mock(path.resolve(a.module), a.export);
+      await s.mock(path.resolve(a.module), a.export, { fails: a.fails });
       const m = s.schema.mocks!.find((x) => x.exportName === a.export)!;
       return { mocked: `${rel(m.module)}#${m.exportName}`, returns: m.returns, async: m.async, runs: s.runs.length };
     }),
