@@ -21,6 +21,8 @@ export interface RunResult {
   status: RunStatus;
   value?: unknown;
   error?: RunError;
+  /** a promise rejected and nothing handled it (the run ends as an uncaught throw) */
+  unhandled?: boolean;
   logs: string[];
   /** symbolic trace; absent if the run produced none */
   sym?: SymTrace;
@@ -187,6 +189,7 @@ export class Zygote {
       status: body.status,
       value: body.value,
       error: body.error,
+      ...(body.unhandled ? { unhandled: true } : {}),
       logs: body.logs ?? [],
       sym: msg.sym ?? undefined,
       checkpoints,
