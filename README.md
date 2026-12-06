@@ -676,6 +676,27 @@ in total than bit-blasting, which solved all of them; 32 sampled queries that
 had given up turned out unsat given 30 s; and `smt.sls.enable` changed
 nothing measurable.
 
+[Z3-Noodler](https://github.com/VeriFIT/z3-noodler) 1.8.2 (a string solver
+built on Z3 5.1.0) is not in the portfolio: it would not pay. Measured by
+replaying 8,778 distinct queries logged from main `f972f93` on all 25
+benchmark targets (default solvers, resume off; 7,443 of them the path
+conditions a run's own input satisfies, so known sat):
+- No wrong answer: no unsat on a known-sat query, every sat model checked in
+  Z3, no disagreement with Z3 or cvc5. It does still answer sat for issues
+  [565](https://github.com/VeriFIT/z3-noodler/issues/565) and
+  [578](https://github.com/VeriFIT/z3-noodler/issues/578), hangs on
+  [568](https://github.com/VeriFIT/z3-noodler/issues/568) and crashed on 14
+  `roundTripSetCookie` queries, so a sat answer would need its model checked.
+- No gain: it settles about as many queries as Z3 and fewer than cvc5 (917
+  queries: 471, 472 and 568). Joining the portfolio after 50 ms would have saved
+  1.5 of 61 s of solver time, 5% on `roundTripSetCookie` and nothing on any
+  other target. No branch side needs its model. Of the 20 queries the
+  portfolio gave up on, it settled none, even with 8 s (cvc5: 2).
+- Why: after the bit-vector encoding, the string rules and the search after a
+  give-up, almost nothing is left for another string solver, and most solver
+  time is slow bit-vector unsat queries.
+Revisit it only for a target whose queries stay unknown after the search.
+
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
 `concretize`, `bv`, `optimistic`, `refine`, `refineHints`, `shapeGuidance`,
 `quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
