@@ -74,9 +74,20 @@ static uint16_t cov_used[SYM_COV_SIZE]; /* slots hit, in order of first hit */
 static uint32_t n_cov;
 static uint32_t shape = 0x811c9dc5u; /* FNV-1a over the keys */
 
+/*
+ * Once the trace is full no later decision is recorded, so nothing built from
+ * here on can reach a path condition: it would only be sent to the controller
+ * (a run that never ends builds millions of nodes this way). Such values stay
+ * concrete, as they do when a limit is hit.
+ */
+static bool full(void)
+{
+    return n_trace >= MAX_TRACE;
+}
+
 static uint32_t push_node(SymOp op, SymKind kind, uint32_t a, uint32_t b, double c)
 {
-    if (n_nodes >= MAX_NODES) {
+    if (n_nodes >= MAX_NODES || full()) {
         truncated = true;
         return 0;
     }
@@ -101,6 +112,7 @@ static uint32_t push_node(SymOp op, SymKind kind, uint32_t a, uint32_t b, double
 
 static int32_t push_str(const char *s, size_t len)
 {
+    if (full()) return -1;
     if (n_strs >= cap_strs) {
         uint32_t nc = cap_strs ? cap_strs * 2 : 64;
         SymString *ns = realloc(strs, nc * sizeof(SymString));
@@ -283,6 +295,10 @@ void sym_event(const char *kind, const char *detail, int line, int col)
 void sym_pin(uint32_t node)
 {
     if (!node) return;
+    if (full()) {
+        truncated = true;
+        return;
+    }
     if (n_pins >= cap_pins) {
         uint32_t nc = cap_pins ? cap_pins * 2 : 64;
         SymPin *np = realloc(pins, nc * sizeof(SymPin));
