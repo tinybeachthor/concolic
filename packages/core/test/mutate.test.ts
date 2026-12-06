@@ -241,11 +241,11 @@ export function f(s: string, xs: number[]): number { const k = TABLE[s]; return 
 describe("exploring with mutation", () => {
   afterEach(() => void vi.unstubAllEnvs());
 
-  // split is not modeled: nothing past it is on the frontier. Each step
+  // normalize is not modeled (its answer is concrete): nothing past it is on the frontier. Each step
   // executes something new, which is what mutation builds on.
   const BEHIND_SPLIT = `
 export function run(line: string): number {
-  const parts = line.split(":");
+  const parts = line.normalize().split(":");
   if (parts.length > 1) {
     if (parts[0] === "cmd") throw new Error("planted");
     return 1;
@@ -367,7 +367,7 @@ export function run(m: Map<string, number>, ...rest: string[]): number {
 
   it("only makes inputs that satisfy the assumptions", async () => {
     const file = fixture(`
-export function f(n: number, s: string): number { return s.split(",").length > 1 && n > 0 ? 1 : 0; }
+export function f(n: number, s: string): number { return s.normalize().split(",").length > 1 && n > 0 ? 1 : 0; }
 `);
     const s = await open(file, "f", { mutate: true });
     try {

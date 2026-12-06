@@ -33,7 +33,11 @@ $(BUILD)/libqjs.a: $(QJS_OBJS)
 $(BUILD)/prelude.h: host/prelude.js | $(BUILD)
 	cd host && xxd -i prelude.js > ../$@
 
-$(BUILD)/ccrun: host/ccrun.c $(BUILD)/prelude.h $(BUILD)/libqjs.a $(SYM_DIR)/sym.h
+# The models (JS stand-ins for natives the engine cannot follow) likewise.
+$(BUILD)/models.h: host/models.js | $(BUILD)
+	cd host && xxd -i models.js > ../$@
+
+$(BUILD)/ccrun: host/ccrun.c $(BUILD)/prelude.h $(BUILD)/models.h $(BUILD)/libqjs.a $(SYM_DIR)/sym.h
 	$(CC) $(CFLAGS) -o $@ host/ccrun.c $(BUILD)/libqjs.a $(LDLIBS)
 
 # Upstream test runner linked against the patched engine.

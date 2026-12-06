@@ -30,9 +30,9 @@ const PARSE_V2 = `export function parse(s: string, n: number): number {
 }
 `;
 
-// split is not modeled: only a mutated input gets past it
+// normalize is not modeled: only a mutated input gets past it
 const SPLIT = `export function run(line: string): number {
-  if (line.split(":").length > 1) throw new Error("planted: split");
+  if (line.normalize().split(":").length > 1) throw new Error("planted: split");
   return 0;
 }
 `;

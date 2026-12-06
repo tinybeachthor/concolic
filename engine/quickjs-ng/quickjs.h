@@ -1521,6 +1521,13 @@ JS_EXTERN uintptr_t js_std_cmd(int cmd, ...);
 JS_EXTERN JSValue JS_SymNewCollection(JSContext *ctx, bool is_set, JSValueConst entries);
 JS_EXTERN void JS_SymSetSize(JSValueConst collection, uint32_t sym);
 
+/* CONCOLIC: models, JS stand-ins for natives (see sym_models in quickjs.c).
+   Functions from the file `name` are the models' own code: their branches
+   are recorded at the call site of the native they stand in for. */
+JS_EXTERN void JS_SymSetModelsFilename(JSContext *ctx, const char *name);
+JS_EXTERN bool JS_SymAddModel(JSContext *ctx, JSValueConst native, JSValueConst fn, int flags);
+JS_EXTERN void JS_SymSetDecline(JSContext *ctx, JSValueConst v);
+
 #ifdef __cplusplus
 } /* extern "C" { */
 #endif
