@@ -18219,6 +18219,34 @@ static uint32_t sym_operand(JSContext *ctx, JSValueConst v)
 
 static JSAtom sym_skip_atom = JS_ATOM_NULL;
 
+/* ---- models: JS stand-ins for natives the engine cannot follow ------------
+ *
+ * host/models.js registers a function for a native (RegExp.prototype.exec,
+ * ...). When the native is called with a symbolic receiver or argument, the
+ * model runs instead: it is ordinary traced JS, so its branches on the
+ * input are path conditions and the strings it returns carry shadows. A
+ * model may decline (return the sentinel set with JS_SymSetDecline) or throw,
+ * and the native then runs as it would without a model. With
+ * SYM_MODEL_CHECK the native runs as well, on the plain values, and its
+ * answer is the one kept if the two differ. */
+static JSAtom sym_models_atom = JS_ATOM_NULL;
+#define SYM_MAX_MODELS 64
+typedef struct SymModel {
+    JSObject *native;
+    JSValue fn;
+    int flags;
+} SymModel;
+static SymModel sym_models[SYM_MAX_MODELS];
+static int sym_n_models;
+static JSValue sym_decline = JS_UNDEFINED;
+
+/* is the frame running the models' (or the prelude's) own code */
+static inline bool sym_frame_is_harness(JSFunctionBytecode *b)
+{
+    return (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom) ||
+           (sym_models_atom != JS_ATOM_NULL && b->filename == sym_models_atom);
+}
+
 /* the time of a Date that depends on inputs, or NULL */
 static JSValue *sym_date_slot(JSValueConst v)
 {
@@ -18275,6 +18303,36 @@ void JS_SymSetSkipFilename(JSContext *ctx, const char *name)
     sym_skip_atom = JS_NewAtom(ctx, name);
 }
 
+void JS_SymSetModelsFilename(JSContext *ctx, const char *name)
+{
+    sym_models_atom = JS_NewAtom(ctx, name);
+}
+
+/* the model `fn` stands in for the native function `native`; false if the
+   arguments are not functions or the table is full */
+bool JS_SymAddModel(JSContext *ctx, JSValueConst native, JSValueConst fn, int flags)
+{
+    JSObject *p;
+    if (JS_VALUE_GET_TAG(native) != JS_TAG_OBJECT || !JS_IsFunction(ctx, fn) ||
+        sym_n_models >= SYM_MAX_MODELS)
+        return false;
+    p = JS_VALUE_GET_OBJ(native);
+    if (p->class_id != JS_CLASS_C_FUNCTION)
+        return false;
+    sym_models[sym_n_models].native = p;
+    sym_models[sym_n_models].fn = JS_DupValue(ctx, fn);
+    sym_models[sym_n_models].flags = flags;
+    sym_n_models++;
+    return true;
+}
+
+/* what a model returns to leave the call to the native */
+void JS_SymSetDecline(JSContext *ctx, JSValueConst v)
+{
+    JS_FreeValue(ctx, sym_decline);
+    sym_decline = JS_DupValue(ctx, v);
+}
+
 static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
                                  JSValueConst this_obj, int argc,
                                  JSValueConst *argv, JSValueConst ret,
@@ -18310,7 +18368,7 @@ static void sym_current_site(JSContext *ctx, int *line, int *col)
         if (!js_class_has_bytecode(p->class_id) || !sf->cur_pc)
             continue;
         b = p->u.func.function_bytecode;
-        if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
+        if (sym_frame_is_harness(b))
             continue;
         *line = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1, col);
         return;
@@ -18345,6 +18403,9 @@ static no_inline void sym_native_branch(JSContext *ctx, uint32_t node,
         /* the prelude's own use of a collection is not the target's */
         if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
             return;
+        /* a model's is the call site's of the native it stands in for */
+        if (sym_models_atom != JS_ATOM_NULL && b->filename == sym_models_atom)
+            continue;
         pc = sf->cur_pc - b->byte_code_buf - 1;
         line = find_line_num(ctx, b, pc, &col);
         /* no instruction offset reaches this range */
@@ -18365,6 +18426,19 @@ static no_inline void sym_record_branch(JSContext *ctx, JSFunctionBytecode *b,
         return;
     if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
         return;
+    if (sym_models_atom != JS_ATOM_NULL && b->filename == sym_models_atom) {
+        /* a model's branch on the input is recorded at the call site of the
+           native it stands in for, in a range of pcs of its own: the model
+           function and the instruction tell the sites apart */
+        uint32_t h = (uint32_t)b->line_num * 0x9e3779b1u ^
+                     (uint32_t)(insn - b->byte_code_buf) * 0x85ebca77u;
+        h = (h ^ h >> 15) * 0x2c1b3c6du;
+        h ^= h >> 12;
+        sym_current_site(ctx, &line, &col);
+        if (line)
+            sym_branch(line, col, 0x80000000u | (h & 0x7fffffffu), v.sym, taken);
+        return;
+    }
     pc = insn - b->byte_code_buf;
     line = find_line_num(ctx, b, pc, &col);
     sym_branch(line, col, pc, v.sym, taken);
@@ -18379,7 +18453,7 @@ static no_inline void sym_cover_branch(JSFunctionBytecode *b,
                                        int concrete)
 {
     uint32_t h;
-    if (sym_skip_atom != JS_ATOM_NULL && b->filename == sym_skip_atom)
+    if (sym_frame_is_harness(b))
         return;
     h = (uint32_t)b->line_num * 0x9e3779b1u ^ (uint32_t)b->col_num * 0x85ebca77u;
     h ^= (uint32_t)(insn - b->byte_code_buf) << 1 | (taken != 0);
@@ -18390,6 +18464,185 @@ static no_inline void sym_cover_branch(JSFunctionBytecode *b,
     sym_cover(h);
     if (concrete)
         sym_shape_add(h);
+}
+
+static SymModel *sym_find_model(JSObject *p)
+{
+    for (int i = 0; i < sym_n_models; i++)
+        if (sym_models[i].native == p)
+            return &sym_models[i];
+    return NULL;
+}
+
+/* the natives sym_model_native follows itself; a model does not replace them */
+static bool sym_has_c_model(JSContext *ctx, JSObject *p, JSValueConst this_obj)
+{
+    return (void *)p->u.cfunc.c_function.generic == (void *)js_regexp_test &&
+           sym_regexp_plain(ctx, this_obj);
+}
+
+/* equal, whatever their shadows: strings and numbers by value, arrays by their
+   elements and the `index`, `input` and `groups` of a match */
+static bool sym_same(JSContext *ctx, JSValueConst a, JSValueConst b, int depth)
+{
+    bool oa = JS_VALUE_GET_TAG(a) == JS_TAG_OBJECT;
+    bool ob = JS_VALUE_GET_TAG(b) == JS_TAG_OBJECT;
+    if (oa != ob)
+        return false;
+    if (!oa)
+        return js_same_value(ctx, a, b);
+    if (JS_VALUE_GET_OBJ(a) == JS_VALUE_GET_OBJ(b))
+        return true;
+    if (depth > 4 || !JS_IsArray(a) || !JS_IsArray(b))
+        return false;
+    int64_t la, lb;
+    if (JS_GetLength(ctx, a, &la) || JS_GetLength(ctx, b, &lb)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return false;
+    }
+    if (la != lb)
+        return false;
+    static const char *const props[] = { "index", "input", "groups" };
+    bool same = true;
+    for (int64_t i = 0; same && i < la + 3; i++) {
+        JSValue x = i < la ? JS_GetPropertyInt64(ctx, a, i) : JS_GetPropertyStr(ctx, a, props[i - la]);
+        JSValue y = i < la ? JS_GetPropertyInt64(ctx, b, i) : JS_GetPropertyStr(ctx, b, props[i - la]);
+        same = !JS_IsException(x) && !JS_IsException(y) && sym_same(ctx, x, y, depth + 1);
+        JS_FreeValue(ctx, x);
+        JS_FreeValue(ctx, y);
+    }
+    return same;
+}
+
+/* the lastIndex of a RegExp (a call changes it); undefined for anything else */
+static JSValue sym_last_index(JSContext *ctx, JSValueConst v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_REGEXP) {
+        JSValue li = JS_GetProperty(ctx, v, JS_ATOM_lastIndex);
+        if (JS_IsException(li)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return JS_UNDEFINED;
+        }
+        li.sym = 0;
+        return li;
+    }
+    return JS_UNDEFINED;
+}
+
+static void sym_set_last_index(JSContext *ctx, JSValueConst v, JSValueConst li)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_REGEXP && !JS_IsUndefined(li)) {
+        if (JS_SetProperty(ctx, v, JS_ATOM_lastIndex, JS_DupValue(ctx, li)) < 0)
+            JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+}
+
+static int sym_model_depth;
+
+/* Runs the model m in place of the native. Returns
+     SYM_MODEL_SETTLED  the call is settled, *out is its result;
+     SYM_MODEL_NATIVE   the native ran on the plain values (the model declined,
+                        differed or failed) and *out is its result, to be
+                        treated as one of an unmodeled native;
+     SYM_MODEL_NONE     nothing ran: the native is to run as usual. */
+enum { SYM_MODEL_NONE, SYM_MODEL_SETTLED, SYM_MODEL_NATIVE };
+static int sym_run_model(JSContext *ctx, JSClassCall *call_func,
+                         JSValueConst func_obj, JSValueConst this_obj,
+                         int argc, JSValueConst *argv, int flags,
+                         SymModel *m, JSValue *out)
+{
+    JSValue cargs[6], tv, native = JS_UNDEFINED, r;
+    JSValue li_t0 = JS_UNDEFINED, li_a0 = JS_UNDEFINED;
+    JSValue li_t1 = JS_UNDEFINED, li_a1 = JS_UNDEFINED;
+    bool check = (m->flags & 1) && argc <= 6;
+    int status = SYM_MODEL_SETTLED;
+    for (int i = 0; check && i < argc; i++)
+        if (JS_IsFunction(ctx, argv[i]))
+            check = false;
+    if (check) {
+        /* the native on the plain values first; what it did to the RegExps
+           is undone for the model to do again */
+        tv = this_obj;
+        tv.sym = 0;
+        for (int i = 0; i < argc; i++) {
+            cargs[i] = argv[i];
+            cargs[i].sym = 0;
+        }
+        li_t0 = sym_last_index(ctx, this_obj);
+        li_a0 = argc ? sym_last_index(ctx, argv[0]) : JS_UNDEFINED;
+        native = call_func(ctx, func_obj, tv, argc, cargs, flags);
+        li_t1 = sym_last_index(ctx, this_obj);
+        li_a1 = argc ? sym_last_index(ctx, argv[0]) : JS_UNDEFINED;
+        sym_set_last_index(ctx, this_obj, li_t0);
+        if (argc)
+            sym_set_last_index(ctx, argv[0], li_a0);
+        if (JS_IsException(native)) {
+            /* the call throws whatever the model says */
+            *out = native;
+            native = JS_UNDEFINED;
+            status = SYM_MODEL_NATIVE;
+            goto done;
+        }
+    }
+    sym_model_depth++;
+    r = JS_Call(ctx, m->fn, this_obj, argc, argv);
+    sym_model_depth--;
+    if (JS_IsException(r)) {
+        if (!check)
+            { *out = r; goto done; } /* a callback's exception, or the model's bug */
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        r = JS_DupValue(ctx, sym_decline);
+    }
+    if (JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(sym_decline) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(r) == JS_VALUE_GET_OBJ(sym_decline)) {
+        JS_FreeValue(ctx, r);
+        if (!check) {
+            status = SYM_MODEL_NONE;
+            goto done;
+        }
+        /* the native's answer stands; its effect on the RegExps is back */
+        sym_set_last_index(ctx, this_obj, li_t1);
+        if (argc)
+            sym_set_last_index(ctx, argv[0], li_a1);
+        *out = native;
+        native = JS_UNDEFINED;
+        status = SYM_MODEL_NATIVE;
+        goto done;
+    }
+    if (check) {
+        JSValue li_t2 = sym_last_index(ctx, this_obj);
+        JSValue li_a2 = argc ? sym_last_index(ctx, argv[0]) : JS_UNDEFINED;
+        bool same = sym_same(ctx, r, native, 0) && sym_same(ctx, li_t2, li_t1, 0) &&
+                    sym_same(ctx, li_a2, li_a1, 0);
+        JS_FreeValue(ctx, li_t2);
+        JS_FreeValue(ctx, li_a2);
+        if (!same) {
+            JSValue nv = JS_GetProperty(ctx, func_obj, JS_ATOM_name);
+            const char *name = JS_IsString(nv) ? JS_ToCString(ctx, nv) : NULL;
+            sym_record_event(ctx, "model-divergent", name ? name : "<native>");
+            if (name)
+                JS_FreeCString(ctx, name);
+            JS_FreeValue(ctx, nv);
+            JS_FreeValue(ctx, r);
+            sym_set_last_index(ctx, this_obj, li_t1);
+            if (argc)
+                sym_set_last_index(ctx, argv[0], li_a1);
+            *out = native;
+            native = JS_UNDEFINED;
+            status = SYM_MODEL_NATIVE;
+            goto done;
+        }
+    }
+    *out = r;
+done:
+    JS_FreeValue(ctx, native);
+    JS_FreeValue(ctx, li_t0);
+    JS_FreeValue(ctx, li_a0);
+    JS_FreeValue(ctx, li_t1);
+    JS_FreeValue(ctx, li_a1);
+    return status;
 }
 
 /* Calls a non-bytecode function while symbolic inputs exist. Known string
@@ -18418,7 +18671,23 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
     }
     JSStackFrame *caller = ctx->rt->current_stack_frame;
     sym_keep_ret = false;
-    if (has_sym && p->class_id == JS_CLASS_C_FUNCTION && argc >= 1 && argc <= 4 &&
+    JSValue native_ret = JS_UNINITIALIZED;
+    if (has_sym && sym_n_models && sym_model_depth < 8 && p->class_id == JS_CLASS_C_FUNCTION) {
+        SymModel *m = sym_find_model(p);
+        if (m && !sym_has_c_model(ctx, p, this_obj)) {
+            JSValue mret;
+            int st = sym_run_model(ctx, call_func, func_obj, this_obj, argc, argv, flags, m, &mret);
+            if (st == SYM_MODEL_SETTLED) {
+                sym_pin_returned(ctx, caller, mret);
+                return mret;
+            }
+            if (st == SYM_MODEL_NATIVE)
+                native_ret = mret; /* the call is made: what follows is as for any native */
+        }
+    }
+    if (JS_VALUE_GET_TAG(native_ret) != JS_TAG_UNINITIALIZED) {
+        ret = native_ret;
+    } else if (has_sym && p->class_id == JS_CLASS_C_FUNCTION && argc >= 1 && argc <= 4 &&
         (void *)p->u.cfunc.c_function.generic == (void *)js_regexp_test &&
         sym_regexp_plain(ctx, this_obj)) {
         /* modeled as a whole: the exec call inside must not pin the input */

@@ -47,6 +47,7 @@
 #include "quickjs.h"
 #include "sym.h"
 #include "prelude.h" /* generated: prelude_js, prelude_js_len */
+#include "models.h"  /* generated: models_js, models_js_len */
 
 static double now_ms(void)
 {
@@ -287,6 +288,30 @@ static JSValue js_cc_sym_map(JSContext *ctx, JSValueConst this_val,
     return v;
 }
 
+/* __cc.model(native, fn, flags): fn stands in for the native when it is called
+   with symbolic values (see JS_SymAddModel); flags bit 0: check it against the
+   native on every call */
+static JSValue js_cc_model(JSContext *ctx, JSValueConst this_val,
+                           int argc, JSValueConst *argv)
+{
+    int flags = 0;
+    if (argc < 2)
+        return JS_ThrowTypeError(ctx, "model(native, function, flags)");
+    if (argc > 2 && JS_ToInt32(ctx, &flags, argv[2]))
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, JS_SymAddModel(ctx, argv[0], argv[1], flags));
+}
+
+/* __cc.decline(value): what a model returns to leave the call to the native */
+static JSValue js_cc_decline(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+{
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "decline(value)");
+    JS_SymSetDecline(ctx, argv[0]);
+    return JS_UNDEFINED;
+}
+
 static void install_natives(JSContext *ctx)
 {
     JSValue global = JS_GetGlobalObject(ctx);
@@ -298,6 +323,8 @@ static void install_natives(JSContext *ctx)
     JS_SetPropertyStr(ctx, cc, "symAbsent", JS_NewCFunction(ctx, js_cc_sym_absent, "symAbsent", 2));
     JS_SetPropertyStr(ctx, cc, "symPresent", JS_NewCFunction(ctx, js_cc_sym_present, "symPresent", 2));
     JS_SetPropertyStr(ctx, cc, "symCover", JS_NewCFunction(ctx, js_cc_sym_cover, "symCover", 1));
+    JS_SetPropertyStr(ctx, cc, "model", JS_NewCFunction(ctx, js_cc_model, "model", 3));
+    JS_SetPropertyStr(ctx, cc, "decline", JS_NewCFunction(ctx, js_cc_decline, "decline", 1));
     JS_SetPropertyStr(ctx, cc, "symReuse", JS_NewCFunction(ctx, js_cc_sym_reuse, "symReuse", 1));
     JS_SetPropertyStr(ctx, cc, "symRest", JS_NewCFunction(ctx, js_cc_sym_rest, "symRest", 2));
     JS_SetPropertyStr(ctx, cc, "symMap", JS_NewCFunction(ctx, js_cc_sym_map, "symMap", 3));
@@ -900,6 +927,17 @@ int main(int argc, char **argv)
     free(prelude);
     install_natives(ctx);
     JS_SymSetSkipFilename(ctx, "<prelude>");
+    JS_SymSetModelsFilename(ctx, "<models>");
+    /* CONCOLIC_MODELS=off runs without the models (to compare) */
+    const char *models_env = getenv("CONCOLIC_MODELS");
+    if (!models_env || strcmp(models_env, "off") != 0) {
+        char *models = malloc(models_js_len + 1);
+        if (!models) fatal("out of memory");
+        memcpy(models, models_js, models_js_len);
+        models[models_js_len] = '\0';
+        eval_or_die(ctx, models, models_js_len, "<models>");
+        free(models);
+    }
 
     size_t blen;
     char *bundle = read_file(argv[1], &blen);

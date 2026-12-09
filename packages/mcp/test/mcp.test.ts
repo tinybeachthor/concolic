@@ -48,10 +48,10 @@ describe("MCP server", () => {
   });
 
   it("opens a target with mutation turned off", async () => {
-    // split is not modeled: only a mutated input gets past it
+    // normalize is not modeled: only a mutated input gets past it
     const file = path.join(work, "split.ts");
     writeFileSync(file, `export function run(line: string): number {
-  if (line.split(":").length > 1) throw new Error("planted: split");
+  if (line.normalize().split(":").length > 1) throw new Error("planted: split");
   return 0;
 }
 `);

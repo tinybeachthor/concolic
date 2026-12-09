@@ -30,6 +30,7 @@ the inputs of passing tests and from validation schemas (zod and similar); see
 | `engine/sym/` | Expression store, branch trace and events (`sym.c`) |
 | `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
+| `host/models.js` | JS models of natives the engine cannot follow: `RegExp` `exec`/`test`/`replace`/`match`/`search`/`split` and the `String` methods that use them |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
 | `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
@@ -58,6 +59,25 @@ exit is a condition on the length), and `Date`, `Map` and `Set` (see
 calls with symbolic arguments return concrete results and are reported as
 `unmodeled-call` events; symbolic object keys and array indexes are reported as
 `symbolic-key` / `symbolic-index` events.
+
+**Models.** A native that is not modeled in C can have a model in JS
+(`host/models.js`, registered with `__cc.model(native, fn, flags)`). When the
+native is called with a symbolic receiver or argument, the model runs in its
+place. It is ordinary traced JS, so its branches on the input are path
+conditions and what it returns (slices and concatenations of the input) keeps
+its shadows. The regex models are a backtracking matcher over `charAt`: along a
+path the match positions are concrete, a character class is one condition (the
+engine's `RegExp.prototype.test` on one character), and flipping a condition
+asks for an input that goes the other way. A model may decline (the `u`/`v`/`d`
+flags, named groups, lookbehind, subjects over 2048 characters): the native then
+runs as it would without one. With the check flag the native also runs on the
+plain values, and where the two differ the native's answer is kept and a
+`model-divergent` event is recorded. `host/models.js` also loads in Node, where
+`packages/core/test/native-models.test.ts` compares every model with its native.
+Branches in models are recorded at the call site of the native, in a range of
+program counters of their own, and are reported apart (`coverage.models`); the
+frontier ranks them after the target's. `CONCOLIC_MODELS=off` runs without
+models.
 
 Inputs are named by path (`arg0.items[2].qty`, `arg0.items.length`,
 `arg0.coupon$present`, `arg0.mode$alt` for the alternative of a union); the

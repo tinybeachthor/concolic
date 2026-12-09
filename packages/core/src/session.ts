@@ -683,7 +683,14 @@ export interface ExploreReport {
   engineDivergent: Finding[];
   /** solver use during this call */
   solver: SolverStats;
-  coverage: { sites: number; sidesCovered: number; sidesTotal: number };
+  coverage: {
+    sites: number;
+    sidesCovered: number;
+    sidesTotal: number;
+    /** branches in the models of natives (host/models.js), at the call sites of
+     *  the natives: counted apart, so the numbers above are the target's */
+    models?: { sites: number; sidesCovered: number; sidesTotal: number };
+  };
   /** with mutation: what this call's mutated inputs did */
   mutation?: MutationStats;
   frontier: Record<SideStatus, number>;
@@ -861,6 +868,11 @@ type Opts = Required<Omit<SessionOptions, "tsconfig" | "outDir" | "ledgerDir" | 
   outDir?: string;
   ledgerDir: string;
 };
+
+/** a site in a model of a native (pcs from 0x80000000: see sym_record_branch) */
+export function isModelSite(site: string): boolean {
+  return Number(site.slice(site.lastIndexOf("#") + 1)) >= 0x80000000;
+}
 
 export class Session {
   schema: TargetSchema;
@@ -3212,8 +3224,13 @@ export class Session {
     const uncovered = (it: FrontierItem) => !this.sites.get(it.site)?.covered[it.dir ? 1 : 0];
     const lib = (it: FrontierItem) => (this.#isLibrarySite(it.site) ? 1 : 0);
     const capped = (it: FrontierItem) => ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) >= SIDE_ATTEMPTS ? 1 : 0);
+    // A model's branch is a way to a new path of the target, but one of many: a
+    // regex scanning a string has several per character. Past the sides that
+    // are uncovered, its items come after the target's.
+    const model = (it: FrontierItem) => (isModelSite(it.site) ? 1 : 0);
     // uncovered sides first, then the ones guarding more uncovered code
-    const value = (it: FrontierItem) => (uncovered(it) ? [0, capped(it), -this.#gain(it.site, it.dir)] : [1, capped(it), 0]);
+    const value = (it: FrontierItem) =>
+      uncovered(it) ? [0, 0, capped(it), -this.#gain(it.site, it.dir)] : [1, model(it), capped(it), 0];
     // An item ranks by its branch side first, then on its own. A parser has
     // tens of thousands of items on a few hundred sides, so a side is ranked
     // once per pick.
@@ -3786,8 +3803,25 @@ export class Session {
 
   coverageSummary(): ExploreReport["coverage"] {
     let covered = 0;
-    for (const s of this.sites.values()) covered += Number(s.covered[0]) + Number(s.covered[1]);
-    return { sites: this.sites.size, sidesCovered: covered, sidesTotal: this.sites.size * 2 };
+    let sites = 0;
+    let mCovered = 0;
+    let mSites = 0;
+    for (const s of this.sites.values()) {
+      const sides = Number(s.covered[0]) + Number(s.covered[1]);
+      if (isModelSite(s.site)) {
+        mCovered += sides;
+        mSites++;
+      } else {
+        covered += sides;
+        sites++;
+      }
+    }
+    return {
+      sites,
+      sidesCovered: covered,
+      sidesTotal: sites * 2,
+      ...(mSites ? { models: { sites: mSites, sidesCovered: mCovered, sidesTotal: mSites * 2 } } : {}),
+    };
   }
 
   /**
