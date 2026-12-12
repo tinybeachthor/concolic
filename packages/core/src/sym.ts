@@ -446,10 +446,10 @@ export class SmtTranslator {
     return `(and (<= (- ${lit}) ${v}) (<= ${v} ${lit}))`;
   }
 
-  /** SMT boolean for "branch condition `node` evaluated to `taken`", or null */
   /** why the last `branch` returned null */
   lastUnsupported?: string;
 
+  /** SMT boolean for "branch condition `node` evaluated to `taken`", or null */
   branch(node: number, taken: boolean): string | null {
     try {
       const b = this.toBool(this.term(node));
