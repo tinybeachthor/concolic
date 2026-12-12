@@ -152,6 +152,73 @@ describe("concolic ci", () => {
     expect(markdown(off)).not.toContain("difference");
   });
 
+  it("fails on a blocked feature on changed lines only", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "concolic-ci-"));
+    git(root, "init", "-q", "-b", "main");
+    // the lookup already there is not the change's to answer for
+    const v1 = `const T: Record<string, number> = { a: 1 };
+export function price(k: string, j: string): number {
+  if (T[k] === 2) return 1;
+  return 0;
+}
+`;
+    writeFileSync(path.join(root, "price.ts"), v1);
+    git(root, "add", ".");
+    git(root, "commit", "-q", "-m", "base");
+    const config: CiConfig = {
+      targets: ["price.ts#price"],
+      budgetSeconds: 30,
+      base: "main",
+      workers: 1,
+      compare: false,
+      features: { fail: ["symbolic-key"] },
+    };
+    const first = await runCi({ config, root });
+    expect(first.failed).toBe(false);
+    expect(first.targets[0]!.features!.existing["symbolic-key"]).toBe(1);
+
+    git(root, "checkout", "-q", "-b", "feature");
+    const v2 = v1.replace("  return 0;", "  if (T[j] === 3) return 2;\n  return 0;");
+    writeFileSync(path.join(root, "price.ts"), v2);
+    git(root, "commit", "-q", "-am", "change");
+    const second = await runCi({ config, root });
+    expect(second.targets[0]!.features!.failing.map((h) => h.source!.line)).toEqual([4]);
+    expect(second.failed).toBe(true);
+    expect(markdown(second)).toMatch(/symbolic-key `string key` at price.ts:4 \(\*\*fails\*\*\)/);
+    expect(junit(second)).toMatch(/<failure[^]*symbolic-key/);
+
+    const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+    writeFileSync(path.join(root, "concolic.config.json"), JSON.stringify(config));
+    // lint has no runs, so it cannot see what only runs report
+    const lint = spawnSync(process.execPath, [main, "lint"], { cwd: root, encoding: "utf8" });
+    expect(lint.status).toBe(0);
+
+    const allowed = v2.replace("  if (T[j]", "  // concolic-allow symbolic-key: two entries, both tested\n  if (T[j]");
+    writeFileSync(path.join(root, "price.ts"), allowed);
+    git(root, "commit", "-q", "-am", "allow");
+    const third = await runCi({ config, root });
+    expect(third.targets[0]!.features!.failing).toEqual([]);
+    expect(third.failed).toBe(false);
+    expect(markdown(third)).toContain("allowed: two entries, both tested");
+  });
+
+  it("lints a changed line without exploring", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "concolic-lint-"));
+    git(root, "init", "-q", "-b", "main");
+    writeFileSync(path.join(root, "f.ts"), "export function f(s: string): number {\n  return s.length;\n}\n");
+    const config: CiConfig = { targets: ["f.ts#f"], base: "main", features: { fail: ["eval"] } };
+    writeFileSync(path.join(root, "concolic.config.json"), JSON.stringify(config));
+    git(root, "add", ".");
+    git(root, "commit", "-q", "-m", "base");
+    const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+    const lint = () => spawnSync(process.execPath, [main, "lint"], { cwd: root, encoding: "utf8" });
+    expect(lint().status).toBe(0);
+    writeFileSync(path.join(root, "f.ts"), 'export function f(s: string): number {\n  return eval("s.length") as number;\n}\n');
+    const r = lint();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("eval `eval` at f.ts:2");
+  });
+
   const split: CiConfig = { targets: ["split.ts#run"], budgetSeconds: 20 };
 
   it("mutates inputs unless the config says not to", async () => {

@@ -1,6 +1,7 @@
 // CI output: a markdown summary and JUnit XML (one test case per target).
 import type { Finding } from "../../core/src/index.ts";
 import type { CiReport, TargetReport } from "./ci.ts";
+import { describeHit, featureLines } from "./features.ts";
 
 const where = (f: Finding) => (f.location ? `${f.location.file.split("/").slice(-2).join("/")}:${f.location.line}` : "");
 const describe = (f: Finding) => `${f.name ?? f.kind}: ${f.message ?? ""}`;
@@ -56,6 +57,9 @@ export function markdown(r: CiReport): string {
       ...(c.differences.length > MAX_SHOWN ? [`- and ${c.differences.length - MAX_SHOWN} more`] : []),
     );
   }
+  const slow = r.targets.filter((t) => t.slowest);
+  if (slow.length) lines.push("", ...slow.map((t) => `- \`${t.target}\`: ${t.slowest}`));
+  for (const t of r.targets) if (t.features) lines.push(...featureLines(t.target, t.features, r.root ?? ""));
   for (const t of r.targets) {
     if (t.error) lines.push("", `### \`${t.target}\`: error`, "", "```", t.error, "```");
     if (!t.failing.length) continue;
@@ -75,14 +79,18 @@ export function junit(r: CiReport): string {
     const time = (t.elapsedMs / 1000).toFixed(3);
     if (t.error) return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"><error message="${xml(t.error)}"/></testcase>`;
     const changes = r.failOnChange ? (t.changes?.differences ?? []) : [];
-    if (!t.failing.length && !changes.length) return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"/>`;
+    const features = t.features?.failing ?? [];
+    if (!t.failing.length && !changes.length && !features.length) return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"/>`;
     const body = [
       ...t.failing.map((f) => `${describe(f)} at ${where(f)}\ninput: ${JSON.stringify(f.args)}`),
       ...changes.map((f) => `differs from the base: ${change(f)}`),
+      ...features.map((h) => describeHit(h, r.root ?? "")),
     ].join("\n\n");
-    return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"><failure message="${xml(`${t.failing.length + changes.length} finding(s)`)}">${xml(body)}</failure></testcase>`;
+    return `  <testcase classname="concolic" name="${xml(t.target)}" time="${time}"><failure message="${xml(`${t.failing.length + changes.length + features.length} finding(s)`)}">${xml(body)}</failure></testcase>`;
   });
-  const failures = r.targets.filter((t) => t.failing.length || (r.failOnChange && t.changes?.differences.length)).length;
+  const failures = r.targets.filter(
+    (t) => t.failing.length || t.features?.failing.length || (r.failOnChange && t.changes?.differences.length),
+  ).length;
   const errors = r.targets.filter((t) => t.error).length;
   return [
     `<?xml version="1.0" encoding="UTF-8"?>`,
