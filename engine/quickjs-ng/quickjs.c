@@ -18228,7 +18228,15 @@ static JSAtom sym_skip_atom = JS_ATOM_NULL;
  * model may decline (return the sentinel set with JS_SymSetDecline) or throw,
  * and the native then runs as it would without a model. With
  * SYM_MODEL_CHECK the native runs as well, on the plain values, and its
- * answer is the one kept if the two differ. */
+ * answer is the one kept if the two differ. SYM_MODEL_REACH is for a native
+ * that reads what an object holds (JSON.stringify): its model also runs when
+ * only something inside the first argument is symbolic. A native the prelude
+ * calls (console.log) gets no model. */
+#define SYM_MODEL_CHECK 1
+#define SYM_MODEL_REACH 2
+/* how much of an object is looked through for a symbolic value */
+#define SYM_HOLDS_DEPTH 8
+#define SYM_HOLDS_VALUES 1000
 static JSAtom sym_models_atom = JS_ATOM_NULL;
 #define SYM_MAX_MODELS 64
 typedef struct SymModel {
@@ -18556,7 +18564,7 @@ static int sym_run_model(JSContext *ctx, JSClassCall *call_func,
     JSValue cargs[6], tv, native = JS_UNDEFINED, r;
     JSValue li_t0 = JS_UNDEFINED, li_a0 = JS_UNDEFINED;
     JSValue li_t1 = JS_UNDEFINED, li_a1 = JS_UNDEFINED;
-    bool check = (m->flags & 1) && argc <= 6;
+    bool check = (m->flags & SYM_MODEL_CHECK) && argc <= 6;
     int status = SYM_MODEL_SETTLED;
     for (int i = 0; check && i < argc; i++)
         if (JS_IsFunction(ctx, argv[i]))
@@ -18645,6 +18653,48 @@ done:
     return status;
 }
 
+/* does v, or an array or plain object it holds, in its own data properties
+   and elements, carry a shadow? Bounded: a model declines large values
+   anyway. */
+static bool sym_holds(JSValueConst v, int depth, int *budget)
+{
+    JSObject *p;
+    JSShapeProperty *prs;
+    if (v.sym)
+        return true;
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || depth >= SYM_HOLDS_DEPTH)
+        return false;
+    p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY)
+        return false;
+    prs = get_shape_prop(p->shape);
+    for (int i = 0; i < p->shape->prop_count && *budget > 0; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK))
+            continue;
+        --*budget;
+        if (sym_holds(p->prop[i].u.value, depth + 1, budget))
+            return true;
+    }
+    if (p->class_id == JS_CLASS_ARRAY && p->fast_array)
+        for (uint32_t i = 0; i < p->u.array.count && *budget > 0; i++) {
+            --*budget;
+            if (sym_holds(p->u.array.u.values[i], depth + 1, budget))
+                return true;
+        }
+    return false;
+}
+
+/* is the frame the prelude's own code */
+static bool sym_frame_is_prelude(JSStackFrame *sf)
+{
+    JSObject *p;
+    if (!sf || sym_skip_atom == JS_ATOM_NULL || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(sf->cur_func);
+    return js_class_has_bytecode(p->class_id) &&
+           p->u.func.function_bytecode->filename == sym_skip_atom;
+}
+
 /* Calls a non-bytecode function while symbolic inputs exist. Known string
    and Math builtins are modeled (sym_model_native); for any other C
    function, symbolic arguments are reported and the result is concrete. */
@@ -18672,9 +18722,15 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
     JSStackFrame *caller = ctx->rt->current_stack_frame;
     sym_keep_ret = false;
     JSValue native_ret = JS_UNINITIALIZED;
-    if (has_sym && sym_n_models && sym_model_depth < 8 && p->class_id == JS_CLASS_C_FUNCTION) {
+    if (sym_n_models && sym_model_depth < 8 && p->class_id == JS_CLASS_C_FUNCTION) {
         SymModel *m = sym_find_model(p);
-        if (m && !sym_has_c_model(ctx, p, this_obj)) {
+        if (m && sym_frame_is_prelude(caller))
+            m = NULL;
+        if (m && !has_sym && (m->flags & SYM_MODEL_REACH) && argc >= 1) {
+            int budget = SYM_HOLDS_VALUES;
+            has_sym = sym_holds(argv[0], 0, &budget);
+        }
+        if (m && has_sym && !sym_has_c_model(ctx, p, this_obj)) {
             JSValue mret;
             int st = sym_run_model(ctx, call_func, func_obj, this_obj, argc, argv, flags, m, &mret);
             if (st == SYM_MODEL_SETTLED) {
@@ -66597,6 +66653,55 @@ static bool sym_is_finite_input(JSValueConst v)
     return op == S_VAR;
 }
 
+/* The text Number() reads as a number (StringToNumber): isNaN of a string is
+   whether the text does not match. */
+#define SYM_NUMBER_TEXT \
+    "^\\s*(?:[+-]?(?:Infinity|(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)" \
+    "|0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+)?\\s*$"
+
+/* isNaN(s) for a string s, as a condition on its text; 0 if it has no shadow */
+static uint32_t sym_isnan_text(JSValueConst v)
+{
+    uint32_t t;
+    if (!v.sym)
+        return 0;
+    t = sym_node(S_RETEST, SK_BOOL, v.sym,
+                 sym_node(S_PAIR, SK_NUM, sym_str(SYM_NUMBER_TEXT, strlen(SYM_NUMBER_TEXT)),
+                          sym_num(0)));
+    return t ? sym_node(S_LNOT, SK_BOOL, t, 0) : 0;
+}
+
+/* String.fromCharCode(...codes) joins one character per code; 0 if a code is
+   converted from a string or an object, or there are very many */
+static uint32_t sym_from_char_codes(JSContext *ctx, int argc, JSValueConst *argv)
+{
+    uint32_t out = 0;
+    if (argc > 256)
+        return 0;
+    for (int i = 0; i < argc; i++) {
+        uint32_t part;
+        if (!sym_is_num_or_bool(argv[i]))
+            return 0;
+        if (argv[i].sym) {
+            part = sym_node(S_FROMCHARCODE, SK_STR, argv[i].sym, 0);
+        } else {
+            int32_t code;
+            JSValue one;
+            if (JS_ToInt32(ctx, &code, argv[i]))
+                return 0;
+            one = js_new_string_char(ctx, code & 0xffff);
+            part = sym_operand(ctx, one);
+            JS_FreeValue(ctx, one);
+        }
+        if (part && out)
+            part = sym_node(S_ADD, SK_STR, out, part);
+        if (!part)
+            return 0;
+        out = part;
+    }
+    return out;
+}
+
 static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
                                  JSValueConst this_obj, int argc,
                                  JSValueConst *argv, JSValueConst ret,
@@ -66630,6 +66735,28 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
             sym_model_nopin = true;
             return 0;
         }
+    }
+
+    if (((void *)f.generic == (void *)js_global_isNaN ||
+         (void *)f.generic == (void *)js_number_isNaN) && argc >= 1 && ret_bool &&
+        sym_tag_is_string(JS_VALUE_GET_TAG(argv[0]))) {
+        if ((void *)f.generic == (void *)js_number_isNaN) {
+            /* false for every string */
+            *modeled = true;
+            sym_model_nopin = true;
+            return 0;
+        }
+        uint32_t node = sym_isnan_text(argv[0]);
+        if (node) {
+            *modeled = true;
+            return node;
+        }
+    }
+
+    if ((void *)f.generic == (void *)js_string_fromCharCode && ret_str) {
+        uint32_t node = sym_from_char_codes(ctx, argc, argv);
+        *modeled = node != 0;
+        return node;
     }
 
     /* String.prototype methods on a string receiver */
@@ -66970,6 +67097,19 @@ static void sym_pin_reachable(JSContext *ctx, JSValueConst v)
         sym_reach_object(ctx, &r, r.todo[--r.n]);
     free(r.todo);
     free(r.seen);
+}
+
+/* for models (__cc.pinned, __cc.finite): the model goes on to depend on v's
+   own value */
+void JS_SymPinValue(JSContext *ctx, JSValueConst v)
+{
+    sym_pin_value(ctx, v);
+}
+
+/* a number or boolean input, or one truncated: finite for every input */
+bool JS_SymIsFiniteInput(JSValueConst v)
+{
+    return sym_is_finite_input(v);
 }
 
 static bool sym_is_array_method(void *fn)
@@ -67385,6 +67525,7 @@ static JSValue sym_eval_op(SymEval *ev, int op, uint32_t a, uint32_t b, double c
     case S_SLICE: r = js_string_slice(ctx, A, 2, args); break;
     case S_SUBSTRING: r = js_string_substring(ctx, A, 2, args); break;
     case S_TOSTR: r = JS_ToString(ctx, A); break;
+    case S_FROMCHARCODE: r = js_string_fromCharCode(ctx, JS_UNDEFINED, 1, &A); break;
     case S_STRTOINT: r = JS_ToNumber(ctx, A); break;
     case S_PARSEINT: {
         JSValue pargs[2] = { A, js_int32(10) };

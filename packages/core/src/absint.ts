@@ -559,7 +559,7 @@ const strOnly = (a: Abs | undefined): Str | undefined => (a?.k === "str" ? a.s :
 const PAIRED = new Set<number>([SymOp.INDEXOF, SymOp.LASTINDEXOF, SymOp.SLICE, SymOp.SUBSTRING, SymOp.RETEST]);
 const UNARY = new Set<number>([
   SymOp.NEG, SymOp.TONUM, SymOp.LNOT, SymOp.STRLEN, SymOp.ISDIGITS, SymOp.TOSTR, SymOp.STRTOINT, SymOp.PARSEINT,
-  SymOp.FLOOR, SymOp.CEIL, SymOp.TRUNC, SymOp.ABS, SymOp.LOWER, SymOp.UPPER,
+  SymOp.FLOOR, SymOp.CEIL, SymOp.TRUNC, SymOp.ABS, SymOp.LOWER, SymOp.UPPER, SymOp.FROMCHARCODE,
 ]);
 const BINARY = new Set<number>([
   SymOp.ADD, SymOp.SUB, SymOp.MUL, SymOp.MOD, SymOp.LT, SymOp.LE, SymOp.GT, SymOp.GE,
@@ -809,6 +809,16 @@ export class AbsEval {
       case SymOp.TOSTR: {
         const s = asStr(x);
         return s && str(s);
+      }
+      case SymOp.FROMCHARCODE: {
+        // one character, with the number's code where that is a code unit
+        const p = asNum(x);
+        const inside = p !== undefined && p.lo >= 0 && p.hi <= 0xffff;
+        const chars: Ranges = inside ? (p.set ?? [[p.lo, p.hi]]) : [[0, 0xffff]];
+        // (of a code read past the end of a string: "")
+        const read = this.trace.nodes[a];
+        const least = !inside && read && read[0] === SymOp.CHARCODE ? 0 : 1;
+        return str([{ lo: least, hi: 1, chars, head: [chars] }]);
       }
       case SymOp.STRTOINT:
       case SymOp.PARSEINT: {

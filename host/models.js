@@ -9,7 +9,8 @@
 //
 // Matching positions stay concrete along a path: what the solver sees is the
 // comparison of each character read with what the pattern wants, and flipping
-// one asks for an input that goes the other way.
+// one asks for an input that goes the other way. JSON.stringify joins the
+// strings and numbers of a value with punctuation, so its text keeps theirs.
 //
 // The file also loads in Node, where it returns the models without
 // registering them (the tests compare each against its native).
@@ -1013,11 +1014,148 @@
     return out;
   }
 
+  // ---- JSON.stringify ------------------------------------------------------------
+
+  // the helpers that drop shadows (see ccrun.c); in Node there are none
+  const plain = cc ? cc.plain : (v) => v;
+  const pinned = cc ? cc.pinned : (v) => v;
+  const finite = cc ? cc.finite : (v) => Number.isFinite(v);
+
+  const MAX_JSON_DEPTH = 8;
+  const MAX_JSON_VALUES = 500;
+  // What JSON writes as an escape. A condition for each character of a symbolic
+  // string: one condition on the whole string costs far more to solve, since
+  // every later query then carries it for strings of every length.
+  // Lone surrogates are escaped too, but are not asked of the solver.
+  const ESCAPED_CHAR = /^["\\\u0000-\u001f]$/;
+
+  /** a string as JSON writes it */
+  function quoted(s) {
+    // where the escapes are is a condition for each character
+    const raw = plain(s);
+    if (raw.length > MAX_SCAN) throw new Unsupported("long string");
+    let out = '"';
+    let from = 0;
+    const n = s.length;
+    for (let j = 0; j < n; j++) {
+      if (!ESCAPED_CHAR.test(s.charAt(j))) {
+        const r = raw.charCodeAt(j);
+        if (r < 0xd800 || r > 0xdfff) continue;
+      }
+      const c = s.charCodeAt(j);
+      let esc;
+      if (c === 34) esc = '\\"';
+      else if (c === 92) esc = "\\\\";
+      else {
+        // a control character or a surrogate: written from the run's own value
+        const k = pinned(c);
+        if (k >= 0xd800 && k <= 0xdbff && j + 1 < n) {
+          const low = pinned(s.charCodeAt(j + 1));
+          if (low >= 0xdc00 && low <= 0xdfff) {
+            j++; // a pair is written as it is
+            continue;
+          }
+        }
+        if (k === 8) esc = "\\b";
+        else if (k === 9) esc = "\\t";
+        else if (k === 10) esc = "\\n";
+        else if (k === 12) esc = "\\f";
+        else if (k === 13) esc = "\\r";
+        else esc = "\\u" + (0x10000 + k).toString(16).slice(1);
+      }
+      out += s.slice(from, j) + esc;
+      from = j + 1;
+    }
+    return from === 0 ? '"' + s + '"' : out + s.slice(from) + '"';
+  }
+
+  /** the indentation `space` stands for */
+  function gapOf(space) {
+    const k = pinned(space);
+    if (typeof k === "number") return "          ".slice(0, Math.max(0, Math.trunc(k) || 0));
+    if (typeof k === "string") return k.slice(0, 10);
+    // (another object is ignored, as an array is)
+    if (k instanceof Number || k instanceof String) throw new Unsupported("boxed space");
+    return "";
+  }
+
+  // A replacer, a toJSON or a getter would run the target's code a second time
+  // (the native has run it already), so those are left to the native.
+  function stringify(value, replacer, space) {
+    // (any other replacer is ignored, as the index is in arr.map(JSON.stringify))
+    if (typeof replacer === "function" || Array.isArray(replacer)) return DECLINE;
+    let gap;
+    const open = []; // the objects being written, to notice a cycle
+    let count = 0;
+
+    /** the text of v, or undefined where JSON leaves it out */
+    function write(v, indent) {
+      if (++count > MAX_JSON_VALUES) throw new Unsupported("large value");
+      // (an optional input: whether it is there is a condition)
+      if (v === undefined) return undefined;
+      if (v === null) return "null";
+      switch (typeof v) {
+        case "string": return quoted(v);
+        case "number": return finite(v) ? String(v) : "null";
+        case "boolean": return String(v);
+        case "object": break;
+        case "bigint": throw new Unsupported("bigint");
+        default: return undefined; // a function or a symbol
+      }
+      const o = plain(v);
+      if (o instanceof Number || o instanceof String || o instanceof Boolean || o instanceof BigInt) {
+        throw new Unsupported("boxed value");
+      }
+      if (typeof o.toJSON === "function") throw new Unsupported("toJSON");
+      if (typeof JSON.isRawJSON === "function" && JSON.isRawJSON(o)) throw new Unsupported("raw JSON");
+      if (open.length >= MAX_JSON_DEPTH) throw new Unsupported("deep value");
+      for (let j = 0; j < open.length; j++) if (open[j] === o) throw new Unsupported("cycle");
+      open[open.length] = o;
+      const inner = indent + gap;
+      const array = Array.isArray(o);
+      let body = "";
+      let some = false;
+      const item = (text) => {
+        if (some) body += ",";
+        if (gap !== "") body += "\n" + inner;
+        body += text;
+        some = true;
+      };
+      if (array) {
+        // v.length, not o's: the length of an input array is symbolic
+        const n = v.length;
+        for (let j = 0; j < n; j++) {
+          const text = write(o[j], inner);
+          item(text === undefined ? "null" : text);
+        }
+      } else {
+        const keys = Object.keys(o);
+        for (let j = 0; j < keys.length; j++) {
+          const k = keys[j];
+          if (Object.getOwnPropertyDescriptor(o, k).get) throw new Unsupported("getter");
+          const text = write(o[k], inner);
+          if (text !== undefined) item(quoted(k) + (gap === "" ? ":" : ": ") + text);
+        }
+      }
+      open.length--;
+      if (some && gap !== "") body += "\n" + indent;
+      return array ? "[" + body + "]" : "{" + body + "}";
+    }
+
+    try {
+      gap = gapOf(space);
+      return write(value, "");
+    } catch (e) {
+      return DECLINE;
+    }
+  }
+
   const models = {
     DECLINE,
     parsePattern,
     exec, test, regexpReplace, regexpMatch, regexpSearch, regexpSplit,
     replace, replaceAll, stringMatch, stringSearch, stringSplit,
+    stringify,
   };
 
   if (cc) {
@@ -1034,6 +1172,9 @@
     cc.model(String.prototype.match, stringMatch, CHECK);
     cc.model(String.prototype.search, stringSearch, CHECK);
     cc.model(String.prototype.split, stringSplit, CHECK);
+    // REACH: run also when only something inside the value is symbolic
+    const REACH = 2;
+    cc.model(JSON.stringify, stringify, CHECK | REACH);
   }
   return models;
 })(typeof __cc === "object" && __cc !== null && typeof __cc.model === "function" ? __cc : undefined);

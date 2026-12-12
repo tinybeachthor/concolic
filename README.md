@@ -30,7 +30,7 @@ the inputs of passing tests and from validation schemas (zod and similar); see
 | `engine/sym/` | Expression store, branch trace and events (`sym.c`) |
 | `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
-| `host/models.js` | JS models of natives the engine cannot follow: `RegExp` `exec`/`test`/`replace`/`match`/`search`/`split` and the `String` methods that use them |
+| `host/models.js` | JS models of natives the engine cannot follow: `RegExp` `exec`/`test`/`replace`/`match`/`search`/`split`, the `String` methods that use them, and `JSON.stringify` |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
 | `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
@@ -50,6 +50,9 @@ optional (the shadow is its "present" variable).
 Modeled builtins: `charAt`, `charCodeAt`, `at`, `indexOf`, `lastIndexOf`,
 `includes`, `startsWith`, `endsWith`, `slice`, `substring`, `toLowerCase`,
 `toUpperCase` (ASCII), `String()`, `Number()` and `parseInt` on digit strings,
+`String.fromCharCode` (called directly, not through `apply`/`call`), `isNaN`
+of a string (as a regex on it; `isNaN` of the number `Number()` or `parseInt`
+read from one is not followed),
 `Math.floor/ceil/trunc/abs/min/max`, `RegExp.prototype.test` without the `g`/`y`
 flags (compiled to an SMT regex in `packages/core/src/regex.ts`: classes,
 groups, alternation, quantifiers, anchors at the ends; backreferences,
@@ -70,8 +73,14 @@ path the match positions are concrete, a character class is one condition (the
 engine's `RegExp.prototype.test` on one character), and flipping a condition
 asks for an input that goes the other way. A model may decline (the `u`/`v`/`d`
 flags, named groups, lookbehind, subjects over 2048 characters): the native then
-runs as it would without one. With the check flag the native also runs on the
-plain values, and where the two differ the native's answer is kept and a
+runs as it would without one. The `JSON.stringify` model writes the text out of
+the value's own strings, numbers and booleans, so it also runs when only
+something inside an object or array is symbolic; a string is one condition per
+character (does it need an escape). It leaves to the native a replacer,
+`toJSON`, getters, boxed values and BigInts, more than 8 levels or 500 values,
+and strings over 2048 characters. A number that is not an integer can be written
+but not solved for, as with `String()`. With the check flag the native also runs
+on the plain values, and where the two differ the native's answer is kept and a
 `model-divergent` event is recorded. `host/models.js` also loads in Node, where
 `packages/core/test/native-models.test.ts` compares every model with its native.
 Branches in models are recorded at the call site of the native, in a range of
@@ -398,11 +407,11 @@ Checkpoints are refused inside native callbacks (e.g. `Array.prototype.map`).
 
 Native code can lose a shadow on values it was never handed directly, so
 those are pinned too: what a native reads from inside arrays, objects, Maps,
-Sets and iterators (`join`, `JSON.stringify`, `includes`, sorting without a
-comparator), what callbacks, getters and conversions return to it (`filter`,
-a comparator, a `replace` function), stored values it hands back (`pop`,
-`reduce`, `call`), and what an object converts to under `+` or `==`. Natives
-that only move values or look at structure (`push`, `map`, `slice`,
+Sets and iterators (`join`, `includes`, sorting without a comparator, a
+`JSON.stringify` its model declines), what callbacks, getters and conversions
+return to it (`filter`, a comparator, a `replace` function), stored values it
+hands back (`pop`, `reduce`, `call`), and what an object converts to under `+`
+or `==`. Natives that only move values or look at structure (`push`, `map`, `slice`,
 `Object.keys`, `Object.assign`) pin nothing for the arrays and objects they
 are given; they are listed in `sym_native_moves` (`quickjs.c`). A native
 missing from that list only costs resumes, one wrongly in it makes them

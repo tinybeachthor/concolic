@@ -58,7 +58,7 @@ const num = (n: number) => (n === 0 ? 0 : n);
 const PAIRED = new Set<number>([SymOp.INDEXOF, SymOp.LASTINDEXOF, SymOp.SLICE, SymOp.SUBSTRING]);
 const UNARY = new Set<number>([
   SymOp.NEG, SymOp.TONUM, SymOp.LNOT, SymOp.STRLEN, SymOp.ISDIGITS, SymOp.TOSTR, SymOp.STRTOINT, SymOp.PARSEINT,
-  SymOp.FLOOR, SymOp.CEIL, SymOp.TRUNC, SymOp.ABS, SymOp.LOWER, SymOp.UPPER,
+  SymOp.FLOOR, SymOp.CEIL, SymOp.TRUNC, SymOp.ABS, SymOp.LOWER, SymOp.UPPER, SymOp.FROMCHARCODE,
 ]);
 const BINARY = new Set<number>([
   SymOp.ADD, SymOp.SUB, SymOp.MUL, SymOp.DIV, SymOp.MOD, SymOp.POW, SymOp.LT, SymOp.LE, SymOp.GT, SymOp.GE,
@@ -267,6 +267,14 @@ export class Evaluator {
         return typeof x === "string" && isIndex(y) && isIndex(z) ? x.substring(y, z) : undefined;
       case SymOp.TOSTR:
         return toStr(x!);
+      case SymOp.FROMCHARCODE: {
+        const p = toNum(x!);
+        if (p === undefined) return undefined;
+        // past the end of a string: "", as the translation's str.at
+        const read = this.#trace.nodes[a];
+        if (p === -1 && read && read[0] === SymOp.CHARCODE) return "";
+        return String.fromCharCode(p);
+      }
       case SymOp.STRTOINT:
       case SymOp.PARSEINT: {
         if (typeof x !== "string") return undefined;

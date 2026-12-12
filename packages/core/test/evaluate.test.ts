@@ -110,6 +110,34 @@ describe("evaluator against Z3", () => {
     });
   }
 
+  // (not among the random terms: the solver is slow at most of those)
+  it("agrees on String.fromCharCode", async () => {
+    for (const [sort, codes] of [["Int", [0, 81, -1, 65536 + 66, 0xd800]], ["Real", [81.75, -1.5]]] as const) {
+      for (const code of codes) {
+        const tb = new TraceBuilder();
+        const x = tb.var("x", NUM, code);
+        const s = tb.var("s", STR, "ab");
+        const env = new Map<string, Value>([["x", code], ["s", "ab"]]);
+        const tr = new SmtTranslator(tb.trace, sort);
+        const ev = new Evaluator(tb.trace, (name) => env.get(name));
+        // of a number, and of the code read from a string (also past its end;
+        // a position is an integer in Int mode only)
+        const reads = sort === "Int" ? [0, 1, 5].map((i) => tb.op(SymOp.CHARCODE, NUM, s, tb.num(i))) : [];
+        const roots = [x, ...reads];
+        for (const root of roots) {
+          const node = tb.op(SymOp.FROMCHARCODE, STR, root);
+          const value = ev.value(node) as string;
+          const term = tr.term(node).s;
+          const aux = tr.auxFor([term]);
+          const fixed = [`(= ${smtVarName("x")} ${literal(code, sort)})`, `(= ${smtVarName("s")} ${literal("ab", sort)})`];
+          const decls = [...tr.declarations().filter((d) => /^\(declare-const \|[^$]/.test(d)), ...aux.decls];
+          const res = await solver.check(decls, [...fixed, ...aux.defs, `(not (= ${term} ${literal(value, sort)}))`], []);
+          expect(res.status, `${term} is not ${JSON.stringify(value)}`).toBe("unsat");
+        }
+      }
+    }
+  });
+
   it("answers don't-know rather than guess", () => {
     const tb = new TraceBuilder();
     const x = tb.var("x", NUM, 1);

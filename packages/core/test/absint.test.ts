@@ -78,6 +78,7 @@ function sample(seed: number) {
       },
       () => tb.op(r.pick([SymOp.LOWER, SymOp.UPPER]), STR, str(d - 1)),
       () => tb.op(SymOp.TOSTR, STR, r.chance(0.6) ? num(d - 1) : bool(d - 1)),
+      () => tb.op(SymOp.FROMCHARCODE, STR, num(d - 1)),
     ])();
   };
   const bool = (d: number): number => {
