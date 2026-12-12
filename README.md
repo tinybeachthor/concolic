@@ -546,7 +546,8 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
      gets 100 ms.
   2. *core lifting* (below).
   3. the *string theory* with no bound on any string, in the full-budget pass:
-     it finds the strings longer than the tiers hold.
+     it can find strings longer than the tiers hold, but on the cookie and
+     config parsers it mostly gives up ([measured](#where-give-ups-end)).
 
   A query none of these settles is `unknown`.
 - **Core lifting**: a bit-vector unsat core includes the size bounds of its
@@ -717,6 +718,31 @@ conditions a run's own input satisfies, so known sat):
   time is slow bit-vector unsat queries.
 Revisit it only for a target whose queries stay unknown after the search.
 
+[Bitwuzla](https://bitwuzla.github.io) 0.9.1 and Lean 4's `bv_decide` (through
+[Leanwuzla](https://github.com/hargoniX/Leanwuzla), Lean 4.36.0) are not in the
+portfolio either. `bv_decide` is the part of Lean that fits here: it hands
+bit-vector goals to a SAT solver, and Lean has no solver theory of strings.
+Measured by replaying the 2,007 bit-vector queries of the 25 targets (main
+`c52482c`, resume off) one solver at a time and simulating the race; the bar was
+10% of solver time on two targets:
+- No wrong answer: no sat/unsat disagreement, and 4,013 sat models checked in
+  Z3 (85 more timed out unchecked).
+- Bitwuzla settles 1,563 within a query's budget (Yices 1,937, STP 1,845, Z3
+  1,354). Added to the race it would save 0.4% on `roundTripSetCookie` and
+  nothing elsewhere. It settles none of the 56 that Yices, Z3 and STP all miss.
+- `bv_decide` takes 0.3 s just to start, more than a query's budget in the
+  first pass, and returns no model or unsat core. With its limits lifted it took
+  1.3 to 26 s on eight unsat queries that Yices settles in under 0.1 s. Even
+  without the start-up it would save nothing.
+
+Writing the program as a lambda term and reducing it with interaction nets (HVM,
+with superposed inputs) was not built: the engine records one path as a graph of
+operators, not a term for the whole program, and enumerating inputs cannot prove
+a string branch unreachable. The part that carries over (evaluate a path
+condition on partly known inputs, and refine only what it reads) was sized
+first: the runs ended with 10 uncovered branch sides that still had deferred
+items, at most 9 on any two targets, and the bar was 10.
+
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
 `concretize`, `bv`, `optimistic`, `refine`, `refineHints`, `shapeGuidance`,
 `quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
@@ -730,6 +756,44 @@ and `--seed N` picks its sequence, `--no-resume` turns off resuming), and
 any disagreement (a bit-vector model that fails the original query, or
 bit-vector unsat where the string theory finds a model);
 `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
+
+### Where give-ups end
+
+The full-budget pass does not reach `deferred` items: on all 25 targets, run to
+the plateau, no query ran at the full budget. With
+`CONCOLIC_HARD_PATIENCE=off` on `loadPort`, `parseSetCookieTarget` and
+`roundTripSetCookie` still none did, coverage was the same, and solver time went
+from 3 to 55 s on `loadPort` and 135 to 216 s on `roundTripSetCookie`. Asking
+again at the full budget, after the run, for all 298 items left deferred on those
+three proved 68 infeasible, left 229 unknown and 1 diverged, and reached no new
+side, in 680 s (the runs themselves used about 180 s of solver time).
+
+In those retries the string theory, with no length limit, gave up on 191
+distinct queries. Given 10 s instead of 1, Z3 5.1.0 and cvc5 1.4.0 settle 31.
+The reasons differ by target:
+- `parseSetCookieTarget` (29): there is nothing to prove. Every query has an
+  input of 28 to 160 units (checked in Z3; each takes the side it was solved
+  for when run), longer than the large tier allowed it (24 to 109: what the
+  path demands plus 16). 15 need at most 8 units more, 23 at most 32 more. One
+  input covers a side the run had not: `priority === "medium"`.
+- `loadPort` (108): no input up to 160 units. A median query has 543 assertions,
+  of which 1 to 4 conflict; on the 64 where that conflict could be cut out, the
+  two solvers settle 24 of the whole queries and 57 of the conflicts alone.
+  Given 2 s instead of 100 ms, the open tail proves 58 of the 108: 2 with its 4
+  exact units, 56 only with 16 to 128 (median 167 ms).
+- `roundTripSetCookie` (54): no input found. The conflict sits after a string of
+  any length (in one, the path says the character before the first `;` is a
+  space, and it is always the last of the encoded value), so no number of exact
+  units proves it (none up to 128). cvc5 proves 36 of the 54 conflicts alone
+  and 1 of the whole queries, Z3 1 of the conflicts. Placing the `;` is the
+  hard part: with each `indexOf` in the smallest query written out as its
+  position, cvc5 answers in 27 ms instead of not at all.
+
+Not tried: a larger `bvStrSpare`, the large tier's 16 units beyond what a path
+demands. Three of the queries for `priority === "medium"` have an input within 8
+units more; bit-vector answers at 40 to 64 units took 0.1 to 1 s here, against
+a middle budget of 300 ms. The earlier test of longer strings raised the
+starting length, not this allowance, so what a larger one costs is unmeasured.
 
 ## Mutation
 
