@@ -51,8 +51,8 @@ Modeled builtins: `charAt`, `charCodeAt`, `at`, `indexOf`, `lastIndexOf`,
 `includes`, `startsWith`, `endsWith`, `slice`, `substring`, `toLowerCase`,
 `toUpperCase` (ASCII), `String()`, `Number()` and `parseInt` on digit strings,
 `String.fromCharCode` (called directly, not through `apply`/`call`), `isNaN`
-of a string (as a regex on it; `isNaN` of the number `Number()` or `parseInt`
-read from one is not followed),
+(of a string, or of the number `Number()` or `parseInt` read from one, as a
+regex on the string),
 `Math.floor/ceil/trunc/abs/min/max`, `RegExp.prototype.test` without the `g`/`y`
 flags (compiled to an SMT regex in `packages/core/src/regex.ts`: classes,
 groups, alternation, quantifiers, anchors at the ends; backreferences,

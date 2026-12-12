@@ -64,6 +64,20 @@ export function blank(s: string): string {
   return "";
 }
 
+export function parsed(s: string): string {
+  if (isNaN(parseInt(s)) && s.startsWith("0x")) throw new Error("bare 0x");
+  if (!isNaN(parseInt(s, 10)) && s.startsWith("  +")) throw new Error("signed");
+  if (!isNaN(parseInt(s, 10)) && s.endsWith("px")) throw new Error("pixels");
+  return "";
+}
+
+export function converted(s: string): string {
+  const n = Number(s);
+  if (Number.isNaN(n)) return "no";
+  if (n === 77) throw new Error("seventy-seven");
+  return "num";
+}
+
 /** an object with a toJSON is left to the native: its code is not run twice */
 export function custom(s: string): string {
   const o = { s, toJSON: () => ({ t: s + "!" }) };

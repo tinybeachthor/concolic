@@ -49,6 +49,8 @@ describe("builtins that keep symbolic values", () => {
     ["numeric", ["hex", "spaced float", "infinity"]],
     ["notNumeric", ["trailing letter"]],
     ["blank", ["empty counts as zero"]],
+    ["parsed", ["bare 0x", "signed", "pixels"]],
+    ["converted", ["seventy-seven"]],
   ] as const) {
     it(`${name}: reaches ${messages.join(", ")}`, async () => {
       const { s, found } = await explore(name);

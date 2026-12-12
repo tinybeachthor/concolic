@@ -66653,21 +66653,39 @@ static bool sym_is_finite_input(JSValueConst v)
     return op == S_VAR;
 }
 
-/* The text Number() reads as a number (StringToNumber): isNaN of a string is
-   whether the text does not match. */
+/* The text Number() reads as a number (StringToNumber), and what parseInt
+   needs at the start of one, with radix 10 and with none given ("0x" then
+   selects 16). isNaN of a string, or of the number read from one, is whether
+   the text matches. */
 #define SYM_NUMBER_TEXT \
     "^\\s*(?:[+-]?(?:Infinity|(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)" \
     "|0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+)?\\s*$"
+#define SYM_PARSEINT10_TEXT "^\\s*[+-]?\\d"
+#define SYM_PARSEINT_TEXT \
+    "^\\s*[+-]?(?:0|[1-9][\\s\\S]*|0[^xX][\\s\\S]*|0[xX][0-9a-fA-F][\\s\\S]*)$"
 
-/* isNaN(s) for a string s, as a condition on its text; 0 if it has no shadow */
-static uint32_t sym_isnan_text(JSValueConst v)
+/* isNaN(v) as a condition on the text v is, or was read from; 0 if v is no
+   such thing. Only the global isNaN converts a string. */
+static uint32_t sym_isnan_text(JSValueConst v, bool converts)
 {
-    uint32_t t;
-    if (!v.sym)
+    uint32_t s = 0, t;
+    const char *re = SYM_NUMBER_TEXT;
+    if (sym_tag_is_string(JS_VALUE_GET_TAG(v))) {
+        s = converts ? v.sym : 0;
+    } else if (v.sym && sym_is_num_or_bool(v)) {
+        int op, kind;
+        uint32_t a, b;
+        double c;
+        sym_node_info(v.sym, &op, &kind, &a, &b, &c);
+        if (op == S_STRTOINT || op == S_PARSEINT)
+            s = a;
+        if (op == S_PARSEINT)
+            re = b ? SYM_PARSEINT_TEXT : SYM_PARSEINT10_TEXT;
+    }
+    if (!s)
         return 0;
-    t = sym_node(S_RETEST, SK_BOOL, v.sym,
-                 sym_node(S_PAIR, SK_NUM, sym_str(SYM_NUMBER_TEXT, strlen(SYM_NUMBER_TEXT)),
-                          sym_num(0)));
+    t = sym_node(S_RETEST, SK_BOOL, s,
+                 sym_node(S_PAIR, SK_NUM, sym_str(re, strlen(re)), sym_num(0)));
     return t ? sym_node(S_LNOT, SK_BOOL, t, 0) : 0;
 }
 
@@ -66738,15 +66756,15 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
     }
 
     if (((void *)f.generic == (void *)js_global_isNaN ||
-         (void *)f.generic == (void *)js_number_isNaN) && argc >= 1 && ret_bool &&
-        sym_tag_is_string(JS_VALUE_GET_TAG(argv[0]))) {
-        if ((void *)f.generic == (void *)js_number_isNaN) {
-            /* false for every string */
+         (void *)f.generic == (void *)js_number_isNaN) && argc >= 1 && ret_bool) {
+        bool converts = (void *)f.generic == (void *)js_global_isNaN;
+        if (!converts && sym_tag_is_string(JS_VALUE_GET_TAG(argv[0]))) {
+            /* Number.isNaN is false for every string */
             *modeled = true;
             sym_model_nopin = true;
             return 0;
         }
-        uint32_t node = sym_isnan_text(argv[0]);
+        uint32_t node = sym_isnan_text(argv[0], converts);
         if (node) {
             *modeled = true;
             return node;
@@ -66876,7 +66894,9 @@ static uint32_t sym_model_native(JSContext *ctx, JSObject *p,
             (JS_VALUE_GET_TAG(argv[1]) == JS_TAG_INT && JS_VALUE_GET_INT(argv[1]) == 10);
         if (sym_tag_is_string(JS_VALUE_GET_TAG(argv[0])) && argv[0].sym && radix_ok && ret_num) {
             *modeled = true;
-            return sym_node(is_parse ? S_PARSEINT : S_STRTOINT, SK_NUM, argv[0].sym, 0);
+            /* b of S_PARSEINT: set if no radix was given */
+            return sym_node(is_parse ? S_PARSEINT : S_STRTOINT, SK_NUM, argv[0].sym,
+                            is_parse && argc < 2 ? sym_num(1) : 0);
         }
         if ((void *)f.constructor_or_func == (void *)js_number_constructor &&
             sym_is_num_or_bool(argv[0])) {
@@ -67528,7 +67548,7 @@ static JSValue sym_eval_op(SymEval *ev, int op, uint32_t a, uint32_t b, double c
     case S_FROMCHARCODE: r = js_string_fromCharCode(ctx, JS_UNDEFINED, 1, &A); break;
     case S_STRTOINT: r = JS_ToNumber(ctx, A); break;
     case S_PARSEINT: {
-        JSValue pargs[2] = { A, js_int32(10) };
+        JSValue pargs[2] = { A, b ? JS_UNDEFINED : js_int32(10) };
         r = js_parseInt(ctx, JS_UNDEFINED, 2, pargs);
         break;
     }
