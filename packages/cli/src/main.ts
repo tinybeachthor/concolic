@@ -2,9 +2,11 @@
 // concolic ci [--config concolic.config.json] [--base origin/main] [--budget seconds]
 //             [--junit file.xml] [--metrics file.prom] [--workers n|auto] [--no-mutate]
 //             [--no-compare]
+// concolic lint [--config concolic.config.json] [--base origin/main]
 import { appendFileSync, writeFileSync } from "node:fs";
 import { configPath, loadConfig, runCi } from "./ci.ts";
 import { junit, markdown } from "./report.ts";
+import { runLint } from "./lint.ts";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const flag = (name: string) => {
@@ -12,14 +14,19 @@ const flag = (name: string) => {
   return i >= 0 ? rest[i + 1] : undefined;
 };
 
-if (cmd !== "ci") {
-  console.error("usage: concolic ci [--config file] [--base ref] [--budget seconds] [--junit file] [--metrics file] [--workers n|auto] [--no-mutate] [--no-compare]");
+if (cmd !== "ci" && cmd !== "lint") {
+  console.error("usage: concolic ci [--config file] [--base ref] [--budget seconds] [--junit file] [--metrics file] [--workers n|auto] [--no-mutate] [--no-compare]\n       concolic lint [--config file] [--base ref]");
   process.exit(2);
 }
 
 try {
   const root = process.cwd();
   const config = loadConfig(configPath(root, flag("--config")));
+  if (cmd === "lint") {
+    const r = await runLint({ config, root, base: flag("--base"), log: (l) => console.error(l) });
+    process.stdout.write(r.text);
+    process.exit(r.failed ? 1 : 0);
+  }
   const workers = flag("--workers");
   if (workers) config.workers = workers === "auto" ? "auto" : Number(workers);
   if (rest.includes("--no-mutate")) config.mutate = false;

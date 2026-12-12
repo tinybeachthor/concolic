@@ -447,12 +447,18 @@ export class SmtTranslator {
   }
 
   /** SMT boolean for "branch condition `node` evaluated to `taken`", or null */
+  /** why the last `branch` returned null */
+  lastUnsupported?: string;
+
   branch(node: number, taken: boolean): string | null {
     try {
       const b = this.toBool(this.term(node));
       return taken ? b : `(not ${b})`;
     } catch (e) {
-      if (e instanceof Unsupported) return null;
+      if (e instanceof Unsupported) {
+        this.lastUnsupported = e.message;
+        return null;
+      }
       throw e;
     }
   }

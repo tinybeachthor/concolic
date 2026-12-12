@@ -34,7 +34,7 @@ the inputs of passing tests and from validation schemas (zod and similar); see
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
 | `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
-| `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, and comparison with the base revision, for CI |
+| `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, and comparison with the base revision, for CI; `concolic lint` |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles, `examples/real/jsonc-parser` microsoft/node-jsonc-parser (MIT) likewise |
 
 ## How it works
@@ -887,6 +887,69 @@ concretized inputs of open sessions. `metricsFile` (or
 serves them with `--metrics-port`; `concolic ci` pushes them to a
 Pushgateway when `CONCOLIC_PUSHGATEWAY` is set.
 
+## What makes code hard to explore
+
+Some code cannot be followed, or only in part, and a codebase can say which of
+it a change may not add. Each rule below is found either in the sources and
+types (`static`) or in what runs report about data that was an input at that
+line (`run`); code input never reaches is not flagged by a run rule.
+
+| Rule | Found by | What happens | Instead |
+| --- | --- | --- | --- |
+| `unmodeled-call` | run | a native outside the modeled ones (`trim`, `decodeURIComponent`, `String.fromCharCode`, `JSON.stringify`, ...) returns a plain value | a modeled operation, or code the engine can trace |
+| `symbolic-key` | run | `obj[input]`, `arr[input]`: not followed | `map.get(input)` (up to 32 keys) |
+| `unsupported-operand` | run | an object coerced by `+` or `==` | `String()`, `Number()`, `===` |
+| `bitwise-mix` | run | `\| 0`, `>>> 0`, `&` on input puts the query in bit-vectors, which have no string length, division or fractions: those conditions are left out | `Math.trunc`, `%`, `/` |
+| `untranslatable` | run | a condition with no SMT form (`2 ** n`, a backreference in `test`) is left out | an operation the solver has |
+| `checkpoint-refused` | run | a branch inside a native callback cannot be resumed from | `for...of` on hot paths |
+| `unmodeled-type` | static | no input is generated for `any`, `unknown`, `object`, classes, `bigint` | a type that says what it holds |
+| `eval` | static | `eval`, `Function(...)` | code |
+| `regex-unsupported` | static | lookbehind, named groups, `u`/`v`/`d` flags; in `test()` also backreferences, lookaround, `\b` | string methods |
+| `node-builtin` | static | a module without a shim (`crypto`, `http`): using it throws | a dependency that can be mocked |
+
+```bash
+node packages/cli/src/main.ts lint --base origin/main
+```
+
+`lint` runs the static rules on each target in `concolic.config.json` without
+exploring. `ci` adds the run rules. Both report every hit on lines changed since
+the merge base and count the others by rule. Nothing fails unless the config
+lists it:
+
+```json
+{ "features": { "fail": ["symbolic-key", "unmodeled-call:decodeURIComponent"], "ignore": ["checkpoint-refused"] } }
+```
+
+Only hits on changed lines fail, so turning a rule on does not fail on code
+already there. A comment on the line, or the one above, allows one and puts the
+reason in the report:
+
+```ts
+// concolic-allow symbolic-key: two entries, both tested
+```
+
+Limits: an `unmodeled-type` sits at the target's parameter list, so a change to
+an imported type alone does not count as new; a run rule only sees what a run
+executed; natives that only store or hand on values (`push`, `isArray`,
+`Object.assign`) are not listed.
+
+Not rules, because they are followed and only slow: per-character scanners over
+one long string and strings built one character at a time, where most solver
+time ends in "unknown". `ci` names the line that took most of it when that is
+over a second.
+
+**Measured** on the 25 benchmark targets (the 16 of `bench-explore` and
+jsonc-parser; Z3 only, no resume, to the plateau, one run): 13 had a hit, 65
+`unmodeled-call` (`String.fromCharCode` 40, `JSON.stringify` 8, `isNaN` 6) and 3
+`symbolic-key`, no static one. Almost no solver time went to the lines hit
+(0.06 of 56 s): where data is lost there is nothing left to ask the solver, so
+these features show as code not explored. Those three natives are the candidates
+for `host/models.js`. On the pairs in `examples/features.ts`, the `trim`,
+object key, coercion and `any` versions have no branch on the input at all
+(mutation still finds the `trim` bug), and their twins cover every side. The
+bit-vector pair covers the same sides both ways: the condition left out did not
+matter there.
+
 ## CI
 
 ```bash
@@ -912,6 +975,10 @@ assert do not fail the job. A test run that fails is logged and the job goes on.
 
 `"mutate": false`, or `--no-mutate` on the command line, leaves out
 [mutation](#mutation): targets stop sooner and keep smaller corpora.
+
+`"features"` sets which of the
+[features that limit exploration](#what-makes-code-hard-to-explore) fail the
+job when a change adds them.
 
 For targets with changed code the job also [compares](#comparing-versions)
 their results with the base revision's. `"compare": false` or `--no-compare`
