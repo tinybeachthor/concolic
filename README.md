@@ -50,7 +50,7 @@ optional (the shadow is its "present" variable).
 Modeled builtins: `charAt`, `charCodeAt`, `at`, `indexOf`, `lastIndexOf`,
 `includes`, `startsWith`, `endsWith`, `slice`, `substring`, `toLowerCase`,
 `toUpperCase` (ASCII), `String()`, `Number()` and `parseInt` on digit strings,
-`String.fromCharCode` (called directly, not through `apply`/`call`), `isNaN`
+`String.fromCharCode`, `isNaN`
 (of a string, or of the number `Number()` or `parseInt` read from one, as a
 regex on the string),
 `Math.floor/ceil/trunc/abs/min/max`, `RegExp.prototype.test` without the `g`/`y`
@@ -61,7 +61,10 @@ exit is a condition on the length), and `Date`, `Map` and `Set` (see
 "Parameter types"). Other native
 calls with symbolic arguments return concrete results and are reported as
 `unmodeled-call` events; symbolic object keys and array indexes are reported as
-`symbolic-key` / `symbolic-index` events.
+`symbolic-key` / `symbolic-index` events. A call through `apply`, `call`,
+`Reflect.apply` or a bound function is the call itself: the callee's result
+keeps its shadow, and only the `length` of an array-like that is applied is
+pinned.
 
 **Models.** A native that is not modeled in C can have a model in JS
 (`host/models.js`, registered with `__cc.model(native, fn, flags)`). When the

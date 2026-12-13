@@ -63,6 +63,23 @@ export const iteratorJoined = (a: string, n: number): number =>
     return (values() as unknown as { join(sep: string): string }).join(",");
   }, a === "qq", n);
 
+// bound values are kept in the bound function, and read only when it is called
+export const boundArg = (a: string, n: number): number => {
+  const f = ((x: string) => x).bind(null, a);
+  return twice(() => f(), a === "qq", n);
+};
+export const boundReceiver = (a: string, n: number): number => {
+  const f = "".slice.bind(a, 0);
+  return twice(() => f(), a === "qq", n);
+};
+export const forwarded = (a: string, n: number): number =>
+  twice(() => "".slice.call(a, 0) + "".slice.apply(a, [1]) + Reflect.apply("".slice, a, [0, 1]), a === "qq", n);
+export const appliedArrayLike = (a: number, n: number): number => {
+  if (a < 0 || a > 20) return -1;
+  const count = (...xs: unknown[]) => xs.length;
+  return twice(() => count.apply(null, { length: a } as unknown as unknown[]), a === 9, n);
+};
+
 /**
  * Natives that only move values, given arrays and objects: nothing is pinned,
  * so a state can be resumed with any `a`.

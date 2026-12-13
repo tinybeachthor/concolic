@@ -18277,6 +18277,8 @@ static void sym_checkpoint(JSContext *ctx, JSFunctionBytecode *b,
 
 /* the same for every value native code can read out of v */
 static void sym_pin_reachable(JSContext *ctx, JSValueConst v);
+/* apply, call, Reflect.apply and bind */
+static bool sym_native_forwards(JSObject *p);
 /* natives that leave what they are given symbolic: nothing to pin */
 static bool sym_native_moves(JSContext *ctx, JSObject *p,
                              JSValueConst this_obj, int argc,
@@ -18757,7 +18759,7 @@ static no_inline JSValue sym_call_native(JSContext *ctx, JSClassCall *call_func,
         ret = call_func(ctx, func_obj, this_obj, argc, argv, flags);
     }
     if (is_c) {
-        if (sym_keep_ret) {
+        if (sym_keep_ret || sym_native_forwards(p)) {
             sym_keep_ret = false;
         } else {
             bool failed = JS_IsException(ret);
@@ -43807,14 +43809,21 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                                JSValueConst array_arg)
 {
     uint32_t len, i;
-    JSValue *tab, ret;
+    JSValue *tab, ret, len_val;
     JSObject *p;
 
     if (JS_VALUE_GET_TAG(array_arg) != JS_TAG_OBJECT) {
         JS_ThrowTypeError(ctx, "not a object");
         return NULL;
     }
-    if (js_get_length32(ctx, &len, array_arg))
+    len_val = JS_GetProperty(ctx, array_arg, JS_ATOM_length);
+    if (JS_IsException(len_val))
+        return NULL;
+    /* CONCOLIC: how many arguments are passed depends on an array-like's
+       length, which is read concretely */
+    if (unlikely(len_val.sym))
+        sym_pin_value(ctx, len_val);
+    if (JS_ToUint32Free(ctx, &len, len_val))
         return NULL;
     if (len > JS_MAX_LOCAL_VARS) {
         // XXX: check for stack overflow?
@@ -67155,6 +67164,20 @@ static bool sym_is_plain_object(JSValueConst v)
            JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_OBJECT;
 }
 
+/* These hand what they are given on, to a function or into a bound one, and
+   the function's result back: the callee reads the values, they do not. So
+   the result keeps the callee's shadow and nothing is pinned (but an
+   array-like's length, in build_arg_list). */
+static bool sym_native_forwards(JSObject *p)
+{
+    void *fn;
+    if (p->class_id != JS_CLASS_C_FUNCTION)
+        return false;
+    fn = (void *)p->u.cfunc.c_function.generic;
+    return fn == (void *)js_function_apply || fn == (void *)js_function_call ||
+           fn == (void *)js_reflect_apply || fn == (void *)js_function_bind;
+}
+
 /* Natives that store, copy or hand over values without reading them, or only
    look at an object's structure, so what they are given keeps its shadow and
    nothing needs pinning. What a callback tells them is pinned when it
@@ -67179,7 +67202,6 @@ static bool sym_native_moves(JSContext *ctx, JSObject *p,
         (void *)js_object_hasOwn, (void *)js_object_hasOwnProperty,
         (void *)js_object_isPrototypeOf, (void *)js_object_propertyIsEnumerable,
         (void *)js_object_toString, (void *)js_object_valueOf,
-        (void *)js_function_call, (void *)js_function_bind,
         (void *)js_reflect_get, (void *)js_reflect_set, (void *)js_reflect_has,
         (void *)js_reflect_ownKeys, (void *)js_reflect_deleteProperty,
         (void *)js_reflect_setPrototypeOf,
@@ -67201,10 +67223,6 @@ static bool sym_native_moves(JSContext *ctx, JSObject *p,
         return !sym_is_plain_object(this_obj);
     if (fn == (void *)js_array_from)
         return argc < 1 || !sym_is_plain_object(argv[0]);
-    if (fn == (void *)js_function_apply)
-        return argc < 2 || !sym_is_plain_object(argv[1]);
-    if (fn == (void *)js_reflect_apply)
-        return argc < 3 || !sym_is_plain_object(argv[2]);
     if (fn == (void *)js_reflect_construct)
         return argc < 2 || !sym_is_plain_object(argv[1]);
     /* a comparator is asked about the values, and its answers are pinned */
@@ -67250,7 +67268,9 @@ static void sym_pin_returned(JSContext *ctx, JSStackFrame *caller,
         fn == (void *)js_map_getOrInsert || fn == (void *)js_map_constructor ||
         fn == (void *)js_generator_next || fn == (void *)js_promise_all ||
         fn == (void *)js_promise_race || fn == (void *)js_promise_try ||
-        fn == (void *)js_date_Symbol_toPrimitive)
+        fn == (void *)js_date_Symbol_toPrimitive ||
+        fn == (void *)js_function_apply || fn == (void *)js_function_call ||
+        fn == (void *)js_reflect_apply)
         return;
     if (fn == (void *)js_array_every &&
         (p->u.cfunc.magic == special_map || p->u.cfunc.magic == special_forEach))
@@ -67352,6 +67372,14 @@ static void sym_collect_slots(JSContext *ctx, SymSlots *ss)
             case JS_CLASS_DATE:
                 sym_slot(ss, &p->u.object_data);
                 break;
+            case JS_CLASS_BOUND_FUNCTION: {
+                JSBoundFunction *bf = p->u.bound_function;
+                if (bf) {
+                    sym_slot(ss, &bf->this_val);
+                    sym_slots_range(ss, bf->argv, bf->argv + bf->argc);
+                }
+                break;
+            }
             case JS_CLASS_MAP:
             case JS_CLASS_SET: {
                 JSMapState *ms = p->u.map_state;
