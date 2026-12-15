@@ -116,7 +116,7 @@ export function checkRulePatterns(patterns: readonly string[]): void {
  */
 const ONLY_MOVES = new Set([
   "push", "unshift", "isArray", "assign", "create", "defineProperty", "defineProperties",
-  "getPrototypeOf", "setPrototypeOf", "freeze", "seal", "preventExtensions", "bind",
+  "getPrototypeOf", "setPrototypeOf", "freeze", "seal", "preventExtensions",
 ]);
 
 /** the rule an event of `Session.unmodeled()` falls under, if any */

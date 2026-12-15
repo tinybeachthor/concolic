@@ -326,6 +326,16 @@ export function sourceOf(ev: Evaluator, trace: SymTrace, id: number): Seg[] | un
     case SymOp.LOWER:
     case SymOp.UPPER:
       return sourceOf(ev, trace, a);
+    case SymOp.FROMCHARCODE: {
+      // of a character read from a string: that character
+      const read = trace.nodes[a];
+      if (!read || read[0] !== SymOp.CHARCODE) return undefined;
+      const i = ev.value(read[3]);
+      const whole = ev.value(read[2]);
+      const inner = sourceOf(ev, trace, read[2]);
+      if (!inner || typeof whole !== "string" || typeof i !== "number" || i < 0 || i >= whole.length) return undefined;
+      return cut(inner, i, i + 1);
+    }
     case SymOp.SLICE:
     case SymOp.SUBSTRING: {
       const pair = trace.nodes[b];

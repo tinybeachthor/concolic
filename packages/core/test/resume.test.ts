@@ -56,8 +56,9 @@ describe("host checkpoints", () => {
 // see examples/resume-natives.ts: a finding or a mismatch is a stale value
 describe("resume past native code", () => {
   const strings = ["arrayJoin", "objectPlus", "looseEquals", "objectKey", "defaultSort", "predicate", "replacer", "popped",
-    "called", "mapValues", "boxed", "compiled", "threw", "errorText", "yieldedKeys", "iteratorJoined"];
-  const numbers = ["comparator", "reduced", "applied", "arrayLike"];
+    "called", "mapValues", "boxed", "compiled", "threw", "errorText", "yieldedKeys", "iteratorJoined", "boundArg",
+    "boundReceiver", "forwarded"];
+  const numbers = ["comparator", "reduced", "applied", "arrayLike", "appliedArrayLike"];
 
   for (const name of [...strings, ...numbers]) {
     it(`never keeps a stale value: ${name}`, async () => {
