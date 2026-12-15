@@ -80,6 +80,12 @@ export const appliedArrayLike = (a: number, n: number): number => {
   return twice(() => count.apply(null, { length: a } as unknown as unknown[]), a === 9, n);
 };
 
+// an input array passed one argument per element
+export const spreadArray = (a: number[], n: number): number =>
+  twice(() => String.fromCharCode(...a), a[0] === 9, n);
+export const appliedArray = (a: number[], n: number): number =>
+  twice(() => String.fromCharCode.apply(null, a), a[0] === 9, n);
+
 /**
  * Natives that only move values, given arrays and objects: nothing is pinned,
  * so a state can be resumed with any `a`.
