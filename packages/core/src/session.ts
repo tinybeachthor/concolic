@@ -105,6 +105,7 @@ import {
   smtVarName,
   strLit,
   SymKind,
+  type SymBranch,
   SymOp,
   toNumber,
   usesBitwise,
@@ -891,6 +892,7 @@ export class Session {
   /** items the quick budget gave up on, by id (to see what their retries cost and found) */
   readonly everDeferred = new Set<number>();
   readonly itemCosts = new Map<number, { ms: number; calls: number }>();
+  readonly #untranslatable = new Set<string>();
   /** the item being planned, for whichever async chain asks */
   readonly #charge = new AsyncLocalStorage<FrontierItem>();
   readonly sites = new Map<string, SiteInfo>();
@@ -1937,6 +1939,31 @@ export class Session {
     else this.events.set(key, { kind, detail, source, count });
   }
 
+  /** a condition left out of queries, listed once per place and reason */
+  #noteUntranslatable(tr: SmtTranslator, [line, col]: SymBranch): void {
+    const why = tr.lastUnsupported ?? "no SMT form";
+    const key = `${line}:${col}|${why}`;
+    if (this.#untranslatable.has(key)) return;
+    this.#untranslatable.add(key);
+    this.#noteEvent("untranslatable", why, line, col, 1);
+  }
+
+  /** solver time per source position of the branches asked for, most first */
+  siteCosts(): { source: SourceLoc; ms: number; calls: number }[] {
+    const by = new Map<string, { source: SourceLoc; ms: number; calls: number }>();
+    for (const it of this.items) {
+      const c = this.itemCosts.get(it.id);
+      const source = c && Session.#siteSource(it.site);
+      if (!source) continue;
+      const key = `${source.file}:${source.line}:${source.column}`;
+      const e = by.get(key) ?? { source, ms: 0, calls: 0 };
+      e.ms += c.ms;
+      e.calls += c.calls;
+      by.set(key, e);
+    }
+    return [...by.values()].sort((a, b) => b.ms - a.ms);
+  }
+
   /** the node for `site` at `node`'s prefix (created as a sibling if needed) */
   #at(node: TreeNode, site: string): TreeNode {
     if (node.site === undefined || node.site === site) {
@@ -2575,6 +2602,7 @@ export class Session {
 
     const target = tr.branch(sym.trace[item.depth]![3], item.dir);
     if (!target) {
+      this.#noteUntranslatable(tr, sym.trace[item.depth]!);
       item.status = "unsupported";
       return null;
     }
@@ -2583,6 +2611,7 @@ export class Session {
       const [, , , node, taken] = sym.trace[i]!;
       const c = tr.branch(node, taken === 1);
       if (c) all.push({ c, vars: tr.varsOf(node), node, taken: taken === 1 });
+      else this.#noteUntranslatable(tr, sym.trace[i]!);
     }
     const targetNode = sym.trace[item.depth]![3];
     const targetVars = tr.varsOf(targetNode);

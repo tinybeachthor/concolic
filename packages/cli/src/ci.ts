@@ -4,6 +4,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import {
+  checkRulePatterns,
   captureTests,
   compareVersions,
   keptInputs,
@@ -19,6 +20,7 @@ import {
 } from "../../core/src/index.ts";
 import { corpusFile, loadCorpus, minimizeCorpus, saveCorpus } from "./corpus.ts";
 import { changedLines, mergeRanges, type ChangedLines } from "./diff.ts";
+import { describeHit, featureHits, featureReport, type FeatureConfig, type FeatureReport } from "./features.ts";
 
 export interface CiConfig {
   /** "file#export" or { file, export } (paths relative to the config) */
@@ -42,6 +44,11 @@ export interface CiConfig {
    * where they differ, which finds more and takes most of the time given.
    */
   compare?: boolean | { fail?: boolean; search?: boolean };
+  /**
+   * language features that limit exploration (see "What makes code hard to
+   * explore"): those on changed lines are reported, and the listed rules fail
+   */
+  features?: FeatureConfig;
   /** V8 verdicts that fail the job (default confirmed, message-differs) */
   failOn?: V8Verdict[];
   /**
@@ -84,6 +91,10 @@ export interface TargetReport {
   seeds?: string;
   /** results compared with the base revision's, for targets with changed code */
   changes?: CompareReport;
+  /** language features in the target's code that limit exploration */
+  features?: FeatureReport;
+  /** where most solver time went, if it was over a second */
+  slowest?: string;
 }
 
 export interface CiReport {
@@ -92,15 +103,18 @@ export interface CiReport {
   failed: boolean;
   /** the job fails on any difference from the base (config `compare.fail`) */
   failOnChange?: boolean;
+  /** the directory paths are reported relative to */
+  root?: string;
 }
 
 export function loadConfig(file: string): CiConfig {
   const cfg = JSON.parse(readFileSync(file, "utf8")) as CiConfig;
   if (!Array.isArray(cfg.targets) || !cfg.targets.length) throw new Error(`${file}: "targets" must be a non-empty array`);
+  checkRulePatterns([...(cfg.features?.fail ?? []), ...(cfg.features?.ignore ?? [])]);
   return cfg;
 }
 
-function parseTarget(t: CiConfig["targets"][number], root: string): { file: string; exportName: string } {
+export function parseTarget(t: CiConfig["targets"][number], root: string): { file: string; exportName: string } {
   if (typeof t === "string") {
     const i = t.lastIndexOf("#");
     if (i < 0) throw new Error(`target ${t}: expected file#export`);
@@ -146,7 +160,13 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
       log(`tests: ${(e as Error).message}; going on without them`);
     }
   }
-  const work: { s?: Session; report: TargetReport; ranges: { file: string; startLine: number; endLine: number }[]; corpus: string }[] = [];
+  const work: {
+    s?: Session;
+    target?: { file: string; exportName: string };
+    report: TargetReport;
+    ranges: { file: string; startLine: number; endLine: number }[];
+    corpus: string;
+  }[] = [];
   for (const t of targets) {
     const name = `${path.relative(o.root, t.file)}#${t.exportName}`;
     const corpus = corpusFile(path.join(dot, "corpus"), name);
@@ -190,7 +210,7 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
       const known = inputs.length > 0 || (!!capture && existsSync(corpus));
       report.mode = !known || !changed ? "new" : ranges.length ? "changed" : "unchanged";
       report.focus = ranges.map((r) => `${path.relative(o.root, r.file)}:${r.startLine}-${r.endLine}`);
-      work.push({ s, report, ranges, corpus });
+      work.push({ s, target: t, report, ranges, corpus });
     } catch (e) {
       report.error = (e as Error).message;
       work.push({ report, ranges: [], corpus });
@@ -243,6 +263,15 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
           }
         }
       } else log(`${w.report.target}: unchanged, corpus replayed`);
+      // a focused exploration runs the inputs no focused branch depends on
+      // untraced: run the kept ones again, traced, for what they report
+      if (w.report.mode === "changed") for (const inp of minimizeCorpus(s)) await s.runInput(inp);
+      w.report.features = featureReport(featureHits(s, w.target!), changed, o.config.features);
+      for (const h of w.report.features.failing) log(`${w.report.target}: ${describeHit(h, o.root)}`);
+      const top = s.siteCosts()[0];
+      if (top && top.ms > 1000) {
+        w.report.slowest = `most solver time at ${path.relative(o.root, top.source.file)}:${top.source.line} (${(top.ms / 1000).toFixed(1)} s, ${top.calls} checks)`;
+      }
       // findings hit only by corpus replay have not been checked on V8 yet
       for (const f of s.findings()) if (f.firstRun >= 0 && !f.v8 && s.opts.replayOnV8) await s.replayFinding(f.id);
       const hit = s.findings().filter((f) => f.firstRun >= 0);
@@ -288,7 +317,10 @@ export async function runCi(opts: CiOptions): Promise<CiReport> {
     targets: reports,
     elapsedMs: performance.now() - t0,
     failOnChange,
-    failed: reports.some((r) => r.failing.length || r.error || (failOnChange && r.changes?.differences.length)),
+    root: o.root,
+    failed: reports.some(
+      (r) => r.failing.length || r.error || r.features?.failing.length || (failOnChange && r.changes?.differences.length),
+    ),
   };
 }
 

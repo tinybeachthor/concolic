@@ -1,6 +1,10 @@
-// The evaluator must agree with the solver about every term it claims to know.
+// The evaluator must agree with the solver about every term it claims to know,
+// and with the run about every condition it recorded.
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { Evaluator, SmtTranslator, smtVarName, Solver, SymKind, SymOp, type NumberSort, type Value } from "../src/index.ts";
+import { Evaluator, Session, SmtTranslator, smtVarName, Solver, SymKind, SymOp, type NumberSort, type Value } from "../src/index.ts";
 import { literal, random, TraceBuilder } from "./traces.ts";
 
 const { NUM, BOOL, STR } = SymKind;
@@ -155,5 +159,44 @@ describe("evaluator against Z3", () => {
     const one = tb.num(1);
     for (let i = 0; i < 50_000; i++) n = tb.op(SymOp.ADD, NUM, n, one);
     expect(new Evaluator(tb.trace, () => 2).value(n)).toBe(50_002);
+  });
+});
+
+describe("evaluator against the run", () => {
+  // every one of these literals reaches the trace's string table
+  const SURROGATES = String.raw`
+export function f(s: string, t: string): number {
+  let n = 0;
+  if (s === "\ud800") n++;
+  if (s.length === 1) n++;
+  if (s.charCodeAt(0) === 0xd800) n++;
+  if (s + "\udfff" === "𐏿") n++;
+  if (t.includes("\udfff\ud800")) n++;
+  if (t.slice(0, 1) === "\ud83d") n++;
+  if (t.endsWith("퟿")) n++;
+  return n;
+}
+`;
+
+  it("reads lone surrogates as the run did", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "concolic-"));
+    const file = path.join(dir, "surrogates.ts");
+    writeFileSync(file, SURROGATES);
+    const s = await Session.create({ file, exportName: "f", ledgerDir: dir, replayOnV8: false });
+    try {
+      // a pair, two lone halves in the wrong order, and the neighbors of the surrogate range
+      const args = ["\ud800", "\u{1f600} \udfff\ud800 ퟿"];
+      const run = await s.runInput(args);
+      expect(run.status).toBe("return");
+      expect(run.value).toBe(7);
+      const sym = run.sym!;
+      expect(sym.vars.map((v) => v.concrete)).toEqual(args);
+      expect(sym.strs).toContain("\ud800");
+      const ev = new Evaluator(sym, (name) => sym.vars.find((v) => v.name === name)!.concrete as Value);
+      expect(sym.trace.length).toBeGreaterThanOrEqual(7);
+      for (const [line, col, , node, taken] of sym.trace) expect(ev.value(node), `${line}:${col}`).toBe(taken === 1);
+    } finally {
+      await s.close();
+    }
   });
 });

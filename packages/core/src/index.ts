@@ -12,6 +12,7 @@ export * from "./validators.ts";
 export * from "./jsonschema.ts";
 export * from "./replay.ts";
 export * from "./regex.ts";
+export * from "./features.ts";
 export * from "./metrics.ts";
 export * from "./qcache.ts";
 export * from "./bvenc.ts";
