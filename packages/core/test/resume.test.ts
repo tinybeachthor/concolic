@@ -58,7 +58,7 @@ describe("resume past native code", () => {
   const strings = ["arrayJoin", "objectPlus", "looseEquals", "objectKey", "defaultSort", "predicate", "replacer", "popped",
     "called", "mapValues", "boxed", "compiled", "threw", "errorText", "yieldedKeys", "iteratorJoined", "boundArg",
     "boundReceiver", "forwarded"];
-  const numbers = ["comparator", "reduced", "applied", "arrayLike", "appliedArrayLike"];
+  const numbers = ["comparator", "reduced", "applied", "arrayLike", "appliedArrayLike", "spreadArray", "appliedArray"];
 
   for (const name of [...strings, ...numbers]) {
     it(`never keeps a stale value: ${name}`, async () => {
