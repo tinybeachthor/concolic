@@ -413,7 +413,7 @@ those are pinned too: what a native reads from inside arrays, objects, Maps,
 Sets and iterators (`join`, `includes`, sorting without a comparator, a
 `JSON.stringify` its model declines), what callbacks, getters and conversions
 return to it (`filter`, a comparator, a `replace` function), stored values it
-hands back (`pop`, `reduce`, `call`), and what an object converts to under `+`
+hands back (`pop`, `reduce`), and what an object converts to under `+`
 or `==`. Natives that only move values or look at structure (`push`, `map`, `slice`,
 `Object.keys`, `Object.assign`) pin nothing for the arrays and objects they
 are given; they are listed in `sym_native_moves` (`quickjs.c`). A native
@@ -972,7 +972,7 @@ line (`run`); code input never reaches is not flagged by a run rule.
 
 | Rule | Found by | What happens | Instead |
 | --- | --- | --- | --- |
-| `unmodeled-call` | run | a native outside the modeled ones (`trim`, `decodeURIComponent`, `String.fromCharCode`, `JSON.stringify`, ...) returns a plain value | a modeled operation, or code the engine can trace |
+| `unmodeled-call` | run | a native outside the modeled ones (`trim`, `decodeURIComponent`, `concat`, `padStart`, ...) returns a plain value | a modeled operation, or code the engine can trace |
 | `symbolic-key` | run | `obj[input]`, `arr[input]`: not followed | `map.get(input)` (up to 32 keys) |
 | `unsupported-operand` | run | an object coerced by `+` or `==` | `String()`, `Number()`, `===` |
 | `bitwise-mix` | run | `\| 0`, `>>> 0`, `&` on input puts the query in bit-vectors, which have no string length, division or fractions: those conditions are left out | `Math.trunc`, `%`, `/` |
@@ -1019,8 +1019,8 @@ jsonc-parser; Z3 only, no resume, to the plateau, one run): 13 had a hit, 65
 `unmodeled-call` (`String.fromCharCode` 40, `JSON.stringify` 8, `isNaN` 6) and 3
 `symbolic-key`, no static one. Almost no solver time went to the lines hit
 (0.06 of 56 s): where data is lost there is nothing left to ask the solver, so
-these features show as code not explored. Those three natives are the candidates
-for `host/models.js`. On the pairs in `examples/features.ts`, the `trim`,
+these features show as code not explored. Those three natives have been followed
+since. On the pairs in `examples/features.ts`, the `trim`,
 object key, coercion and `any` versions have no branch on the input at all
 (mutation still finds the `trim` bug), and their twins cover every side. The
 bit-vector pair covers the same sides both ways: the condition left out did not
