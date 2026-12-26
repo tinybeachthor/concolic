@@ -14,9 +14,11 @@
 //
 // AbsEval runs forwards. Narrow runs backwards: from "this condition is
 // taken" to what every variable must then be, which are necessary conditions
-// only (the condition itself stays in the query).
+// only (the condition itself stays in the query). Narrow also keeps what
+// conditions say about the characters of any string term, built ones included:
+// a scanner reads a string character by character and then cuts out a token.
 import { ALL_CHARS, DIGITS, equal, has, intersect, intersects, only, shift, single, subset, subtract, unite, type Ranges } from "./charset.ts";
-import { regexShape } from "./regex.ts";
+import { regexMatchesAll, regexShape } from "./regex.ts";
 import { SymKind, SymOp, toNumber, type SymNode, type SymNumber, type SymTrace } from "./sym.ts";
 
 export interface Num {
@@ -49,6 +51,8 @@ export const HEAD = 32;
 const MAX_PARTS = 24;
 /** adjacent fixed parts are joined up to this length */
 const MAX_FIXED = 128;
+/** recursion limit: loops build long concatenations */
+const MAX_DEPTH = 64;
 /** past this magnitude bounds are dropped, so arithmetic on them stays exact */
 const BIG = 2 ** 50;
 const MAX_MOD = 2 ** 30;
@@ -527,6 +531,9 @@ function regexTruth(s: Str, source: string, flags: number): boolean | undefined 
 
 // ---- forward ---------------------------------------------------------------
 
+/** string term -> position -> the codes conditions leave the character there */
+export type CharFacts = ReadonlyMap<number, ReadonlyMap<number, Ranges>>;
+
 const bool = (v: boolean | undefined): Abs => ({ k: "bool", v });
 const num = (n: Num): Abs => ({ k: "num", n });
 const str = (s: Str): Abs => ({ k: "str", s });
@@ -583,10 +590,12 @@ export class AbsEval {
   #memo = new Map<number, Abs | undefined>();
   readonly trace: SymTrace;
   readonly env: (name: string) => Abs | undefined;
+  readonly known: CharFacts | undefined;
 
-  constructor(trace: SymTrace, env: (name: string) => Abs | undefined) {
+  constructor(trace: SymTrace, env: (name: string) => Abs | undefined, known?: CharFacts) {
     this.trace = trace;
     this.env = env;
+    this.known = known;
   }
 
   value(id: number): Abs | undefined {
@@ -769,7 +778,8 @@ export class AbsEval {
         const s = strOnly(x);
         const pat = y?.k === "str" ? exactStr(y.s) : undefined;
         const flags = z?.k === "num" ? exactNum(z.n) : undefined;
-        return bool(s && pat !== undefined && flags !== undefined ? regexTruth(s, pat, flags) : undefined);
+        if (!s || pat === undefined || flags === undefined) return bool(undefined);
+        return bool(regexTruth(s, pat, flags) ?? (this.#matches(a, pat, flags) ? true : undefined));
       }
       case SymOp.INDEXOF: {
         const from = asNum(z) ?? interval(0, Infinity);
@@ -833,6 +843,101 @@ export class AbsEval {
       default:
         return undefined;
     }
+  }
+
+  /** whether the pattern matches whatever string term `id` turns out to be */
+  #matches(id: number, source: string, flags: number): boolean {
+    const n = this.#width(id, 0);
+    return n !== undefined && n <= MAX_FIXED && regexMatchesAll(source, flags, this.#sets(id, 0, n, 0)) === true;
+  }
+
+  /** where a slice/substring starts in the string it cuts, if that is one place */
+  #offset(node: SymNode): { start: number; end: number | undefined } | undefined {
+    const pair = this.trace.nodes[node[3]];
+    if (!pair) return undefined;
+    const x = asNum(this.value(pair[2]));
+    const y = asNum(this.value(pair[3]));
+    const start = x && exactNum(x);
+    if (start === undefined || start < 0) return undefined;
+    // substring swaps ends that are out of order
+    const rest = this.trace.nodes[pair[3]];
+    const toEnd = !!rest && rest[0] === SymOp.STRLEN && rest[2] === node[2];
+    if (node[0] === SymOp.SUBSTRING && !toEnd && !(y && y.lo >= start)) return undefined;
+    return { start, end: y && exactNum(y) };
+  }
+
+  /** the string and position a one-character term reads, if it is one place */
+  #read(node: SymNode): { of: number; at: number } | undefined {
+    const [op, , a] = node;
+    const code = op === SymOp.FROMCHARCODE ? this.trace.nodes[a] : undefined;
+    const read = op === SymOp.STRAT || op === SymOp.STRIDX ? node : code && code[0] === SymOp.CHARCODE ? code : undefined;
+    if (!read) return undefined;
+    const i = asNum(this.value(read[3]));
+    const at = i && exactNum(i);
+    return at !== undefined && at >= 0 ? { of: read[2], at } : undefined;
+  }
+
+  /** string term `id` has at least `n` characters: a condition on the last says so */
+  #reaches(id: number, n: number): boolean {
+    const s = strOnly(this.value(id));
+    return n === 0 || (!!s && lenOf(s).lo >= n) || !!this.known?.get(id)?.has(n - 1);
+  }
+
+  /** the length of string term `id`, if it has only one */
+  #width(id: number, depth: number): number | undefined {
+    const value = this.value(id);
+    const s = asStr(value);
+    const n = s && exactNum(lenOf(s));
+    if (n !== undefined) return n;
+    const node = this.trace.nodes[id];
+    if (!node || depth >= MAX_DEPTH || value?.k !== "str") return undefined;
+    const [op, , a, b] = node;
+    if (op === SymOp.ADD) {
+      const x = this.#width(a, depth + 1);
+      const y = x === undefined ? undefined : this.#width(b, depth + 1);
+      return x === undefined || y === undefined ? undefined : x + y;
+    }
+    if (op === SymOp.SLICE || op === SymOp.SUBSTRING) {
+      const cut = this.#offset(node);
+      if (cut?.end === undefined || cut.end < cut.start) return undefined;
+      return cut.end === cut.start || this.#reaches(a, cut.end) ? cut.end - cut.start : undefined;
+    }
+    const read = this.#read(node);
+    return read && this.#reaches(read.of, read.at + 1) ? 1 : undefined;
+  }
+
+  /**
+   * What may stand at each position from `from` up to `to` of string term `id`,
+   * which has them: looked for through concatenations and cuts, down to the
+   * term a condition read.
+   */
+  #sets(id: number, from: number, to: number, depth: number): Ranges[] {
+    const node = this.trace.nodes[id];
+    let sets: Ranges[] | undefined;
+    if (node && depth < MAX_DEPTH && this.value(id)?.k === "str") {
+      const [op, , a, b] = node;
+      if (op === SymOp.ADD) {
+        const n = this.#width(a, depth + 1);
+        if (n !== undefined) {
+          sets = [
+            ...(from < n ? this.#sets(a, from, Math.min(to, n), depth + 1) : []),
+            ...(to > n ? this.#sets(b, Math.max(from - n, 0), to - n, depth + 1) : []),
+          ];
+        }
+      } else if (op === SymOp.SLICE || op === SymOp.SUBSTRING) {
+        const cut = this.#offset(node);
+        if (cut) sets = this.#sets(a, cut.start + from, cut.start + to, depth + 1);
+      } else {
+        const read = this.#read(node);
+        if (read) sets = this.#sets(read.of, read.at + from, read.at + to, depth + 1);
+      }
+    }
+    if (!sets) {
+      const s = asStr(this.value(id)) ?? topStr;
+      sets = Array.from({ length: to - from }, (_, i) => charsAt(s, from + i));
+    }
+    const known = this.known?.get(id);
+    return known ? sets.map((set, i) => (known.has(from + i) ? intersect(set, known.get(from + i)!) : set)) : sets;
   }
 
   /** slice/substring arguments as the start and end SmtTranslator computes */
@@ -936,9 +1041,6 @@ export function member(a: Abs, v: number | boolean | string): boolean {
 
 // ---- backwards ---------------------------------------------------------------
 
-/** recursion limit: loops build long concatenations */
-const MAX_DEPTH = 64;
-
 /** thrown when the conditions assumed so far cannot all hold */
 class Empty {}
 
@@ -951,6 +1053,10 @@ export class Narrow {
   readonly vars: Map<string, Abs>;
   /** variables narrowed by the last assume() */
   touched = new Set<string>();
+  /** whether the last assume() learned something new about a character */
+  noted = false;
+  /** what the conditions assumed say about characters (see CharFacts) */
+  #chars = new Map<number, Map<number, Ranges>>();
   #eval: AbsEval;
 
   constructor(trace: SymTrace, vars: Map<string, Abs>) {
@@ -960,7 +1066,7 @@ export class Narrow {
   }
 
   fresh(): AbsEval {
-    return new AbsEval(this.trace, (name) => this.vars.get(name));
+    return new AbsEval(this.trace, (name) => this.vars.get(name), this.#chars);
   }
 
   /**
@@ -974,6 +1080,7 @@ export class Narrow {
   /** condition `node` is `want`; false if that contradicts what is known */
   assume(node: number, want: boolean): boolean {
     this.touched = new Set();
+    this.noted = false;
     try {
       const t = this.#eval.truth(node);
       if (t !== undefined && t !== want) return false;
@@ -986,7 +1093,29 @@ export class Narrow {
   }
 
   #value(id: number): Abs | undefined {
-    return this.#eval.value(id);
+    const value = this.#eval.value(id);
+    // a range on a character is two conditions, and the second must see what
+    // the first left
+    const n = this.#node(id);
+    if (n?.[0] !== SymOp.CHARCODE || value?.k !== "num") return value;
+    const at = this.#node(n[3]);
+    const set = at?.[0] === SymOp.NUM ? this.#chars.get(n[2])?.get(toNumber(at[4])) : undefined;
+    if (!set) return value;
+    const narrowed = meetNum(value.n, { ...TOP_NUM, set });
+    if (!narrowed) throw new Empty();
+    return num(narrowed);
+  }
+
+  /** the character at `at` of string term `of` has one of `codes` */
+  #note(of: number, at: number, codes: Ranges): void {
+    let known = this.#chars.get(of);
+    if (!known) this.#chars.set(of, (known = new Map()));
+    const old = known.get(at);
+    const both = old ? intersect(old, codes) : codes;
+    if (!both.length) throw new Empty();
+    if (old && equal(old, both)) return;
+    known.set(at, both);
+    this.noted = true;
   }
 
   #node(id: number): SymNode | undefined {
@@ -1238,6 +1367,7 @@ export class Narrow {
         if (m.hi < 0) return this.#length(a, 0, at, d);
         if (containsNum(m, -1)) return;
         const codes = intersect(m.set ?? [[m.lo, m.hi]], [[Math.max(0, m.lo), Math.min(ALL_CHARS[0]![1], m.hi)]]);
+        this.#note(a, at, codes);
         return this.#char(a, at, codes, d);
       }
       case SymOp.INDEXOF:

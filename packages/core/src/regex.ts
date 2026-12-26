@@ -585,3 +585,153 @@ export function regexTestTerm(subject: string, source: string, flags: number): s
   });
   return `(str.in_re ${subject} ${union(parts)})`;
 }
+
+// ---- all strings of a shape ------------------------------------------------------
+
+/** an NFA state: moves without a character, and moves on one of a set */
+interface State {
+  eps: number[];
+  edges: [Ranges, number][];
+}
+
+/** repetitions written out, and the states they may make */
+const MAX_COPIES = 64;
+const MAX_STATES = 1000;
+/** distinct sets of NFA states followed at one position */
+const MAX_FAMILY = 64;
+
+interface Nfa {
+  states: State[];
+  start: number;
+  accept: number;
+}
+
+const nfas = new Map<string, Nfa | null>();
+
+/** the pattern as an NFA of whole strings, if both its ends are anchored */
+function wholeNfa(source: string, flags: number): Nfa | undefined {
+  if (flags & (LRE_FLAG.GLOBAL | LRE_FLAG.STICKY | LRE_FLAG.MULTILINE)) return undefined;
+  const states: State[] = [];
+  const state = (): number => {
+    if (states.length >= MAX_STATES) throw new RegexUnsupported("too many states");
+    return states.push({ eps: [], edges: [] }) - 1;
+  };
+  const em = new Emitter(flags);
+  /** adds the states that read `n` after `from`; returns the one reached */
+  const build = (n: RNode, from: number): number => {
+    switch (n.t) {
+      case "set": {
+        const to = state();
+        states[from]!.edges.push([em.ranges(n), to]);
+        return to;
+      }
+      case "cat":
+        return n.items.reduce((at, x) => build(x, at), from);
+      case "alt": {
+        const end = state();
+        for (const a of n.alts) {
+          const s = state();
+          states[from]!.eps.push(s);
+          states[build(a, s)]!.eps.push(end);
+        }
+        return end;
+      }
+      case "rep": {
+        const { min, max } = n;
+        if (min > MAX_COPIES || max < min || (max !== Infinity && max > MAX_COPIES)) throw new RegexUnsupported("repetition");
+        let at = from;
+        for (let i = 0; i < min; i++) at = build(n.node, at);
+        if (max === Infinity) {
+          const loop = state();
+          states[at]!.eps.push(loop);
+          states[build(n.node, loop)]!.eps.push(loop);
+          return loop;
+        }
+        const end = state();
+        for (let i = min; i < max; i++) {
+          states[at]!.eps.push(end);
+          at = build(n.node, at);
+        }
+        states[at]!.eps.push(end);
+        return end;
+      }
+      default:
+        throw new RegexUnsupported("anchor inside the pattern");
+    }
+  };
+  try {
+    const root = new Parser(source, flags).parse();
+    const start = state();
+    const accept = state();
+    for (const a of root.t === "alt" ? root.alts : [root]) {
+      const items = a.t === "cat" ? [...a.items] : [a];
+      let bol = false;
+      let eol = false;
+      while (items[0]?.t === "bol") {
+        items.shift();
+        bol = true;
+      }
+      while (items[items.length - 1]?.t === "eol") {
+        items.pop();
+        eol = true;
+      }
+      if (!bol || !eol) return undefined;
+      const s = state();
+      states[start]!.eps.push(s);
+      states[build({ t: "cat", items }, s)]!.eps.push(accept);
+    }
+    return { states, start, accept };
+  } catch (e) {
+    if (e instanceof RegexUnsupported) return undefined;
+    throw e;
+  }
+}
+
+/**
+ * Whether every string made of one member of each of `sets`, in order, matches
+ * the pattern; undefined if that was not decided (the pattern is not anchored
+ * at both ends, or is too large).
+ */
+export function regexMatchesAll(
+  source: string,
+  flags: number,
+  sets: readonly (readonly (readonly [number, number])[])[],
+): boolean | undefined {
+  const key = `${flags}/${source}`;
+  let nfa = nfas.get(key);
+  if (nfa === undefined) nfas.set(key, (nfa = wholeNfa(source, flags) ?? null));
+  if (!nfa) return undefined;
+  const { states, start, accept } = nfa;
+  const closure = (from: number[]): number[] => {
+    const seen = new Set(from);
+    for (const s of seen) for (const t of states[s]!.eps) seen.add(t);
+    return [...seen].sort((a, b) => a - b);
+  };
+  // the sets of states the strings read so far can have led to
+  let family = [closure([start])];
+  for (const set of sets) {
+    // no character at all: the caller's mistake, not every string's match
+    if (!set.length) return undefined;
+    const next = new Map<string, number[]>();
+    const moves = new Map<string, number[]>();
+    for (const from of family) {
+      const edges = from.flatMap((s) => states[s]!.edges);
+      // between two cuts, every character moves the same way
+      const cuts = [...new Set(edges.flatMap(([r]) => r.flatMap(([a, b]) => [a, b + 1])))].sort((a, b) => a - b);
+      for (const [lo, hi] of set) {
+        for (const c of [lo, ...cuts.filter((x) => x > lo && x <= hi)]) {
+          const to = edges.filter(([r]) => r.some(([a, b]) => a <= c && c <= b)).map(([, t]) => t);
+          // a string that leaves no state does not match, whatever follows
+          if (!to.length) return false;
+          const id = to.join();
+          let into = moves.get(id);
+          if (!into) moves.set(id, (into = closure(to)));
+          next.set(into.join(), into);
+        }
+      }
+    }
+    if (next.size > MAX_FAMILY) return undefined;
+    family = [...next.values()];
+  }
+  return family.every((s) => s.includes(accept));
+}
