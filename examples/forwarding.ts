@@ -23,8 +23,45 @@ export function bound(a: number, b: number): string {
   return "no";
 }
 
+// An input array passed one argument per element: nothing here asks how long it
+// is, yet only an array of two reaches the error.
+
 export function fromArray(codes: number[]): string {
-  if (codes.length === 2 && String.fromCharCode.apply(null, codes) === "ok") throw new Error("from an array");
+  if (String.fromCharCode.apply(null, codes) === "ok") throw new Error("from an array");
+  return "no";
+}
+
+export function fromSpread(codes: number[]): string {
+  if (String.fromCharCode(...codes) === "ok") throw new Error("spread");
+  return "no";
+}
+
+export function fromReflect(codes: number[]): string {
+  if (Reflect.apply(String.fromCharCode, null, codes) === "ok") throw new Error("reflected array");
+  return "no";
+}
+
+export function fromRest(...codes: number[]): string {
+  if (String.fromCharCode(...codes) === "ok") throw new Error("spread rest");
+  return "no";
+}
+
+export function intoArray(codes: number[]): string {
+  const all = [107, ...codes, ...codes.keys()];
+  if (all[1] === 111 && all.length === 5) throw new Error("into an array");
+  return "no";
+}
+
+/** one that grew or shrank: its length is still the input's, give or take */
+export function pushedThenSpread(codes: number[]): string {
+  codes.push(107);
+  if (String.fromCharCode(...codes) === "ok") throw new Error("pushed");
+  return "no";
+}
+
+export function poppedThenApplied(codes: number[]): string {
+  codes.pop();
+  if (String.fromCharCode.apply(null, codes) === "ok") throw new Error("popped");
   return "no";
 }
 

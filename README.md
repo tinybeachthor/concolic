@@ -57,8 +57,8 @@ regex on the string),
 flags (compiled to an SMT regex in `packages/core/src/regex.ts`: classes,
 groups, alternation, quantifiers, anchors at the ends; backreferences,
 lookaround and `\b` stay unsupported), `for...of` over arrays (the loop
-exit is a condition on the length), and `Date`, `Map` and `Set` (see
-"Parameter types"). Other native
+exit is a condition on the length), the same for an input array that is spread
+or applied, and `Date`, `Map` and `Set` (see "Parameter types"). Other native
 calls with symbolic arguments return concrete results and are reported as
 `unmodeled-call` events; symbolic object keys and array indexes are reported as
 `symbolic-key` / `symbolic-index` events. A call through `apply`, `call`,

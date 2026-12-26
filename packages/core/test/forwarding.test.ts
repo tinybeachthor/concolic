@@ -34,6 +34,10 @@ describe("results through apply, call and bind", () => {
     ["reflected", ["reflected"]],
     ["bound", ["bound"]],
     ["fromArray", ["from an array"]],
+    ["fromSpread", ["spread"]],
+    ["fromReflect", ["reflected array"]],
+    ["fromRest", ["spread rest"]],
+    ["intoArray", ["into an array"]],
     ["borrowed", ["borrowed", "reflected method"]],
     ["boundThis", ["bound this"]],
     ["modeled", ["replaced", "quoted"]],
@@ -50,6 +54,23 @@ describe("results through apply, call and bind", () => {
         const rep = await s.explore({ maxRuns: 400, timeMs: 60_000, stopWhen: "plateau" });
         expect(rep.newFindings.map((f) => f.message)).toEqual(expect.arrayContaining([...messages]));
         expect(s.unmodeled()).toEqual([]);
+        expect(checkConditions(s)).toBeGreaterThan(0);
+      } finally {
+        await s.close();
+      }
+    });
+  }
+
+  // push and pop are not modeled, so the names are not checked here
+  for (const [name, message] of [
+    ["pushedThenSpread", "pushed"],
+    ["poppedThenApplied", "popped"],
+  ] as const) {
+    it(`${name}: follows the length of an array that changed`, async () => {
+      const s = await Session.create({ file, exportName: name, resume: false, mutate: false });
+      try {
+        const rep = await s.explore({ maxRuns: 400, timeMs: 60_000, stopWhen: "plateau" });
+        expect(rep.newFindings.map((f) => f.message)).toContain(message);
         expect(checkConditions(s)).toBeGreaterThan(0);
       } finally {
         await s.close();

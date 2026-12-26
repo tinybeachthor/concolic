@@ -17191,6 +17191,33 @@ static __exception int js_for_of_start(JSContext *ctx, JSValue *sp,
 /* shadow for the `done` flag of the last js_array_iterator_next call */
 static uint32_t sym_iter_done;
 
+/* the sym_native_branch tag of the conditions on a spread or applied length */
+#define SYM_LENGTH_TAG 34
+
+static no_inline void sym_native_branch(JSContext *ctx, uint32_t node,
+                                        int taken, uint32_t tag);
+
+/* a handle on an input array, whose shadow is the length it was given */
+static bool sym_is_input_array(JSValueConst v)
+{
+    return v.sym && sym_kind(v.sym) == SK_NUM;
+}
+
+/* The condition `idx >= length` on such an array, which has `len` elements
+   now, or 0 if it holds for no input length. An array that has since grown or
+   shrunk by k is past idx when the input's length is at most idx - k. */
+static uint32_t sym_length_done(JSValueConst v, uint32_t idx, uint32_t len)
+{
+    int op, kind;
+    uint32_t a, b;
+    double made_with, at;
+    if (!sym_is_input_array(v))
+        return 0;
+    sym_node_info(v.sym, &op, &kind, &a, &b, &made_with);
+    at = idx - (len - made_with);
+    return at >= 0 ? sym_node(S_GE, SK_BOOL, sym_num(at), v.sym) : 0;
+}
+
 static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
 {
     JSValue value = JS_UNDEFINED;
@@ -17428,7 +17455,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     JSCFunctionType ft2 = { .iterator_next = js_array_iterator_next };
     if (is_array_iterator
             &&  JS_IsCFunction(ctx, method, ft2.generic, 0)
-            &&  js_get_fast_array(ctx, sp[-1], &arrp, &count32)) {
+            &&  js_get_fast_array(ctx, sp[-1], &arrp, &count32)
+            /* CONCOLIC: an input array takes the general case, which
+               records how long it is */
+            &&  !(unlikely(sym_active) && sym_is_input_array(sp[-1]))) {
         uint32_t len;
         if (js_get_length32(ctx, &len, sp[-1]))
             goto exception;
@@ -17443,12 +17473,19 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                 goto exception;
         }
     } else {
-    general_case:
+    general_case:;
+        /* CONCOLIC: the array iterator says when `done` depends on a length */
+        bool lengths = unlikely(sym_active) &&
+            JS_IsCFunction(ctx, method, ft2.generic, 0);
         for (;;) {
             int done;
+            sym_iter_done = 0;
             value = JS_IteratorNext(ctx, enumobj, method, 0, NULL, &done);
             if (JS_IsException(value))
                 goto exception;
+            if (lengths && sym_iter_done)
+                sym_native_branch(ctx, sym_iter_done, done, SYM_LENGTH_TAG);
+            sym_iter_done = 0;
             if (done) {
                 /* value is JS_UNDEFINED */
                 break;
@@ -43831,6 +43868,13 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                            JS_MAX_LOCAL_VARS);
         return NULL;
     }
+    /* CONCOLIC: an input array passes one argument per element. These are the
+       conditions of a loop over it, so that longer ones get tried. */
+    if (unlikely(sym_active) && sym_is_input_array(array_arg)) {
+        for (i = 0; i <= len; i++)
+            sym_native_branch(ctx, sym_length_done(array_arg, i, len),
+                              i == len, SYM_LENGTH_TAG);
+    }
     /* avoid allocating 0 bytes */
     tab = js_mallocz(ctx, sizeof(tab[0]) * max_uint32(1, len));
     if (!tab)
@@ -46355,8 +46399,8 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
     idx = it->idx;
     if (idx >= len) {
         /* CONCOLIC: done is `idx >= length` on a symbolic-length array */
-        if (unlikely(sym_active) && it->obj.sym && sym_kind(it->obj.sym) == SK_NUM)
-            sym_iter_done = sym_node(S_GE, SK_BOOL, sym_num(idx), it->obj.sym);
+        if (unlikely(sym_active) && sym_is_input_array(it->obj))
+            sym_iter_done = sym_length_done(it->obj, idx, len);
         JS_FreeValue(ctx, it->obj);
         it->obj = JS_UNDEFINED;
     done:
@@ -46366,15 +46410,15 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
     it->idx = idx + 1;
     *pdone = false;
     if (it->kind == JS_ITERATOR_KIND_KEY) {
-        if (unlikely(sym_active) && it->obj.sym && sym_kind(it->obj.sym) == SK_NUM)
-            sym_iter_done = sym_node(S_GE, SK_BOOL, sym_num(idx), it->obj.sym);
+        if (unlikely(sym_active) && sym_is_input_array(it->obj))
+            sym_iter_done = sym_length_done(it->obj, idx, len);
         return js_uint32(idx);
     } else {
         val = JS_GetPropertyUint32(ctx, it->obj, idx);
         if (JS_IsException(val))
             return JS_EXCEPTION;
-        if (unlikely(sym_active) && it->obj.sym && sym_kind(it->obj.sym) == SK_NUM)
-            sym_iter_done = sym_node(S_GE, SK_BOOL, sym_num(idx), it->obj.sym);
+        if (unlikely(sym_active) && sym_is_input_array(it->obj))
+            sym_iter_done = sym_length_done(it->obj, idx, len);
         if (it->kind == JS_ITERATOR_KIND_VALUE) {
             return val;
         } else {
