@@ -65,6 +65,48 @@ export function poppedThenApplied(codes: number[]): string {
   return "no";
 }
 
+/** a length read after the array grew or shrank is the input's, moved by as much */
+export function lengthAfterPush(codes: number[]): string {
+  codes.push(1);
+  if (codes.length === 3) throw new Error("three long");
+  return "no";
+}
+
+export function lengthAfterPop(codes: number[]): string {
+  codes.pop();
+  if (codes.length === 2) throw new Error("two left");
+  return "no";
+}
+
+export function lengthAfterMany(codes: number[]): string {
+  codes.push(1);
+  codes.push(2);
+  codes.pop();
+  codes.unshift(3);
+  codes.shift();
+  codes.shift();
+  codes.push(4);
+  if (codes.length === 3) throw new Error("three after many");
+  return "no";
+}
+
+/** an input Set or Map that is spread is as large as the copy says */
+export function spreadSet(members: Set<number>): string {
+  if ([...members].length === 2) throw new Error("two members");
+  return "no";
+}
+
+export function spreadMap(entries: Map<string, number>): string {
+  if ([...entries].length === 2) throw new Error("two entries");
+  if ([...entries.keys()].length === 3) throw new Error("three keys");
+  return "no";
+}
+
+export function spreadSetIntoCall(members: Set<number>): string {
+  if (String.fromCharCode(...members) === "ok") throw new Error("codes of a set");
+  return "no";
+}
+
 /** a method borrowed for a symbolic receiver */
 export function borrowed(s: string): string {
   if ("".charAt.call(s, 1) === "k" && "".charAt.apply(s, [2]) === "q") throw new Error("borrowed");
