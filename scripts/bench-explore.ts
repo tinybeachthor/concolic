@@ -79,6 +79,8 @@ export interface TargetResult {
   plateauMs: number;
   /** finding key -> elapsed ms when first seen */
   findings: Record<string, number>;
+  /** the finding first seen last: when, and the solver time spent until then */
+  lastFinding?: { t: number; solverMs: number };
   /** [elapsed ms, sides covered] whenever coverage grew */
   curve: [number, number][];
   solver: SolverStats;
@@ -98,6 +100,9 @@ export interface Phase0 {
   /** charged ms on sides no run took by the end, and on sides some run took */
   uncoveredMs: number;
   coveredMs: number;
+  /** of those, the checks that gave no model (absent in older results) */
+  noUncoveredMs?: number;
+  noCoveredMs?: number;
   /** items and charged ms by the status each ended in */
   byStatus: Record<string, { items: number; ms: number }>;
   /** the costliest sides that stayed uncovered */
@@ -123,6 +128,7 @@ function parseFocus(spec: string): { file: string; startLine: number; endLine: n
 function phase0(s: Session): Phase0 {
   const sides = s.sideCosts();
   const sum = (f: (c: SideCost) => boolean) => sides.filter(f).reduce((n, c) => n + c.ms, 0);
+  const sumNo = (covered: boolean) => sides.filter((c) => c.covered === covered).reduce((n, c) => n + c.noMs, 0);
   const byStatus: Phase0["byStatus"] = {};
   for (const it of s.items) {
     const e = (byStatus[it.status] ??= { items: 0, ms: 0 });
@@ -134,6 +140,8 @@ function phase0(s: Session): Phase0 {
     chargedMs: sum(() => true),
     uncoveredMs: sum((c) => !c.covered),
     coveredMs: sum((c) => c.covered),
+    noUncoveredMs: sumNo(false),
+    noCoveredMs: sumNo(true),
     byStatus,
     topUncovered: sides
       .filter((c) => !c.covered)
@@ -212,7 +220,10 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
       if (covered.size > n) curve.push([Math.round(r.t), covered.size]);
     }
     const findings: Record<string, number> = {};
+    let lastFinding: TargetResult["lastFinding"];
     for (const f of s.findings()) {
+      const run = s.runs[f.firstRun];
+      if (run && run.t >= (lastFinding?.t ?? 0)) lastFinding = { t: Math.round(run.t), solverMs: Math.round(run.solverMs) };
       const key = `${f.kind}: ${f.message?.replace(/"[^"]*"/g, '"…"').slice(0, 80)}`;
       findings[key] = Math.round(s.runs[f.firstRun]?.t ?? rep.elapsedMs);
     }
@@ -227,6 +238,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
       ...(rep.mutation ? { mutation: { run: rep.mutation.run, kept: rep.mutation.kept } } : {}),
       plateauMs: curve.at(-1)?.[0] ?? 0,
       findings,
+      lastFinding,
       curve,
       solver: s.solverStats,
       frontier: rep.frontier,
@@ -336,6 +348,38 @@ function phase0Lines(r: TargetResult): string[] {
   return lines;
 }
 
+/** checks made only to turn "no model found" into a proof */
+const PROOF_TIERS = ["prove", "lift", "unbounded"];
+
+function byTier(tiers: SolverStats["byTier"]): string {
+  return Object.entries(tiers)
+    .sort((a, b) => b[1].ms - a[1].ms)
+    .map(([k, v]) => `${k} ${fmtMs(Math.round(v.ms))} (${v.sat}/${v.n} sat)`)
+    .join(", ");
+}
+
+/** what exactness costs: the solver time that answers nothing with a model */
+function exactness(results: TargetResult[]): string {
+  const rs = results.filter((r) => r.solver.byTier);
+  if (!rs.length) return "";
+  const sum = (f: (r: TargetResult) => number) => rs.reduce((n, r) => n + f(r), 0);
+  const solver = sum((r) => r.solver.ms);
+  const elapsed = sum((r) => r.elapsedMs);
+  const plateau = sum((r) => r.plateauMs);
+  const proofs = sum((r) => PROOF_TIERS.reduce((n, k) => n + (r.solver.byTier[k]?.ms ?? 0), 0));
+  const un = sum((r) => r.phase0?.noUncoveredMs ?? 0);
+  const cov = sum((r) => r.phase0?.noCoveredMs ?? 0);
+  const pct = (a: number, b: number) => `${Math.round((100 * a) / Math.max(1, b))}%`;
+  const last = rs.filter((r) => r.lastFinding);
+  return [
+    `no model: ${fmtMs(Math.round(un))} on never-covered sides (${pct(un, elapsed)} of elapsed, ${pct(un, plateau)} of time to plateau), ` +
+      `${fmtMs(Math.round(cov))} on covered ones`,
+    `proof-only checks ${fmtMs(Math.round(proofs))} = ${pct(proofs, solver)} of solver, ${pct(proofs, elapsed)} of elapsed`,
+    `solver before the last finding ${fmtMs(Math.round(last.reduce((n, r) => n + r.lastFinding!.solverMs, 0)))} of ` +
+      `${fmtMs(Math.round(last.reduce((n, r) => n + r.solver.ms, 0)))} (${last.length} targets with findings)`,
+  ].join("; ");
+}
+
 /** totals over targets, and the "?" ops that would pay most to model */
 function totals(results: TargetResult[]): string {
   const sum = (f: (r: TargetResult) => number) => results.reduce((n, r) => n + f(r), 0);
@@ -396,6 +440,25 @@ function totals(results: TargetResult[]): string {
       );
     }
   }
+  const tiers: SolverStats["byTier"] = {};
+  for (const r of results) {
+    for (const [k, v] of Object.entries(r.solver.byTier ?? {})) {
+      const t = (tiers[k] ??= { n: 0, ms: 0, sat: 0 });
+      t.n += v.n;
+      t.ms += v.ms;
+      t.sat += v.sat;
+    }
+  }
+  if (Object.keys(tiers).length) {
+    lines.push(`by tier: ${byTier(tiers)}`);
+    lines.push(`all: ${exactness(results)}`);
+    // a target stopped by the time budget has no time to plateau to compare with
+    const bound = results.filter((r) => r.stopped === "time");
+    if (bound.length) {
+      lines.push(`finished (${results.length - bound.length}): ${exactness(results.filter((r) => r.stopped !== "time"))}`);
+      lines.push(`budget-bound (${bound.map((r) => r.target.split("#")[1]).join(", ")}): ${exactness(bound)}`);
+    }
+  }
   return lines.join("\n");
 }
 
@@ -441,6 +504,8 @@ for (const t of chosen) {
   if (searched(r)) console.log(searched(r));
   if (loops(r.solver.loopFree)) console.log(" ".repeat(4) + loops(r.solver.loopFree));
   for (const l of phase0Lines(r)) console.log(l);
+  if (r.solver.calls) console.log(" ".repeat(4) + `by tier: ${byTier(r.solver.byTier)}`);
+  if (r.solver.calls) console.log(" ".repeat(4) + exactness([r]));
   if (r.deferred && Object.keys(r.deferred).length) {
     console.log(" ".repeat(4) + "deferred, then: " + Object.entries(r.deferred).map(([k, v]) => `${k} ${v.items} (${fmtMs(Math.round(v.ms))})`).join(", "));
   }

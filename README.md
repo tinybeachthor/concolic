@@ -696,6 +696,21 @@ in total than bit-blasting, which solved all of them; 32 sampled queries that
 had given up turned out unsat given 30 s; and `smt.sls.enable` changed
 nothing measurable.
 
+**Giving up proofs** (tried, removed): guidance does not need to know that a
+side is unreachable, so an option skipped the checks made only for that (the
+open-tail proofs, core lifting and the query without string bounds). Those
+checks are 28% of solver time on the 16 `bench-explore` targets (Z3 only, no
+resume, to the plateau), but the time did not come back: the items they would
+have closed were retried on the large tier, and total solver time went from
+139 and 144 s to 144 and 150 s in two runs each way. All runs covered the
+same 437 sides with the same 20 findings. Time to plateau on the targets that
+finish fell 15% on those 16 (5.3 to 4.5 s), but the jsonc-parser targets take
+36 s to plateau and spend 0.1 s on proofs, so over all 25 it could gain about
+2%. On the finishing targets all but 1 of 21 s of solver time comes after the
+last finding, so a faster solver would not show those bugs sooner. Turning
+the retries off too (`--no-hard-pass`) halves solver time (144 to 71 s, one
+run) but loses the planted finding in `parseFlag` and 3 branch sides.
+
 [Z3-Noodler](https://github.com/VeriFIT/z3-noodler) 1.8.2 (a string solver
 built on Z3 5.1.0) is not in the portfolio: it would not pay. Measured by
 replaying 8,778 distinct queries logged from main `f972f93` on all 25
@@ -721,7 +736,8 @@ Revisit it only for a target whose queries stay unknown after the search.
 `concretize`, `bv`, `optimistic`, `refine`, `refineHints`, `shapeGuidance`,
 `quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
 `scripts/bench-explore.ts` measures time to coverage plateau and to findings
-on the examples and jshttp/cookie (`--loop-free` turns that attempt on,
+on the examples and jshttp/cookie, with solver time by tier and the part that
+gave no model (`--loop-free` turns that attempt on,
 `--tests` seeds from `examples/targets.test.ts`, `--no-mutate` turns off mutation
 and `--seed N` picks its sequence, `--no-resume` turns off resuming), and
 `--compare` prints the difference to an earlier run. `scripts/bench-queries.ts` replays logged queries
