@@ -311,6 +311,8 @@ export interface SolverStats {
   calls: number;
   ms: number;
   byOutcome: Record<SolveOutcome, { n: number; ms: number }>;
+  /** checks by what was asked: a tier, "unbounded", "prove" or "lift" */
+  byTier: Record<string, { n: number; ms: number; sat: number }>;
   /** queries answered without a solver (lift: a core already known not to lift) */
   cacheHits: { exact: number; core: number; lift: number };
   /** checks of bit-vector cores without size bounds (also counted in calls) */
@@ -339,6 +341,7 @@ function emptySolverStats(): SolverStats {
     calls: 0,
     ms: 0,
     byOutcome: { sat: { n: 0, ms: 0 }, unsat: { n: 0, ms: 0 }, unknown: { n: 0, ms: 0 }, error: { n: 0, ms: 0 } },
+    byTier: {},
     cacheHits: { exact: 0, core: 0, lift: 0 },
     lifts: { n: 0, proven: 0, ms: 0 },
     proofs: { n: 0, proven: 0, ms: 0 },
@@ -361,6 +364,10 @@ function statsDelta(a: SolverStats, b: SolverStats): SolverStats {
   out.ms = a.ms - b.ms;
   for (const k of Object.keys(out.byOutcome) as SolveOutcome[]) {
     out.byOutcome[k] = { n: a.byOutcome[k].n - b.byOutcome[k].n, ms: a.byOutcome[k].ms - b.byOutcome[k].ms };
+  }
+  for (const [k, v] of Object.entries(a.byTier)) {
+    const w = b.byTier[k] ?? { n: 0, ms: 0, sat: 0 };
+    if (v.n !== w.n) out.byTier[k] = { n: v.n - w.n, ms: v.ms - w.ms, sat: v.sat - w.sat };
   }
   out.cacheHits = {
     exact: a.cacheHits.exact - b.cacheHits.exact,
@@ -512,6 +519,8 @@ export interface RunRecord {
   ms: number;
   /** when the run finished, in ms since the session was created */
   t: number;
+  /** solver time of the session's checks until then, in ms */
+  solverMs: number;
   /** SMT translators by number encoding, created on demand */
   translators: Map<NumberSort, SmtTranslator>;
   sym?: SymTrace;
@@ -659,6 +668,8 @@ export interface SideCost {
   statuses: Partial<Record<SideStatus, number>>;
   ms: number;
   calls: number;
+  /** the part of ms that gave no model: unsat, unknown, errors, proofs, lifts */
+  noMs: number;
 }
 
 export interface FocusReport {
@@ -891,7 +902,7 @@ export class Session {
   hardPassStopped = 0;
   /** items the quick budget gave up on, by id (to see what their retries cost and found) */
   readonly everDeferred = new Set<number>();
-  readonly itemCosts = new Map<number, { ms: number; calls: number }>();
+  readonly itemCosts = new Map<number, { ms: number; calls: number; noMs: number }>();
   readonly #untranslatable = new Set<string>();
   /** the item being planned, for whichever async chain asks */
   readonly #charge = new AsyncLocalStorage<FrontierItem>();
@@ -1336,6 +1347,7 @@ export class Session {
       notes: r.notes,
       ms: r.ms,
       t: performance.now() - this.#created,
+      solverMs: this.solverStats.ms,
       sym,
       translators: new Map(),
       shapeDistance: newShape ? 0 : Math.min(MAX_SHAPE_DISTANCE, (parent?.shapeDistance ?? MAX_SHAPE_DISTANCE) + 1),
@@ -2469,10 +2481,16 @@ export class Session {
     st.ms += ms;
     st.byOutcome[outcome].n++;
     st.byOutcome[outcome].ms += ms;
+    const t = (st.byTier[tier] ??= { n: 0, ms: 0, sat: 0 });
+    t.n++;
+    t.ms += ms;
+    if (outcome === "sat") t.sat++;
     const item = this.#charge.getStore();
     if (item) {
-      const c = this.itemCosts.get(item.id) ?? { ms: 0, calls: 0 };
+      const c = this.itemCosts.get(item.id) ?? { ms: 0, calls: 0, noMs: 0 };
       c.ms += ms;
+      // time that gave no model to run (a proof or a lift never does)
+      if (outcome !== "sat" || tier === "prove" || tier === "lift") c.noMs += ms;
       c.calls++;
       this.itemCosts.set(item.id, c);
     }
@@ -3906,12 +3924,13 @@ export class Session {
       let e = by.get(key);
       if (!e) {
         const s = this.sites.get(it.site);
-        e = { site: it.site, dir: it.dir, source: s?.source, covered: !!s?.covered[it.dir ? 1 : 0], items: 0, ms: 0, calls: 0, statuses: {} };
+        e = { site: it.site, dir: it.dir, source: s?.source, covered: !!s?.covered[it.dir ? 1 : 0], items: 0, ms: 0, calls: 0, noMs: 0, statuses: {} };
         by.set(key, e);
       }
       e.items++;
       e.ms += c.ms;
       e.calls += c.calls;
+      e.noMs += c.noMs;
       e.statuses[it.status] = (e.statuses[it.status] ?? 0) + 1;
     }
     return [...by.values()].sort((a, b) => b.ms - a.ms);
