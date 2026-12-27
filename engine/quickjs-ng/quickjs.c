@@ -17203,18 +17203,45 @@ static bool sym_is_input_array(JSValueConst v)
     return v.sym && sym_kind(v.sym) == SK_NUM;
 }
 
+/* How far the length of such an array, which has `len` elements now, has
+   moved from the length it was made with: what push and pop leave behind.
+   False if the shadow is not the length variable of an input. */
+static bool sym_length_shift(uint32_t shadow, double len, double *shift)
+{
+    int op, kind;
+    uint32_t a, b;
+    double made_with;
+    if (!shadow || sym_kind(shadow) != SK_NUM)
+        return false;
+    sym_node_info(shadow, &op, &kind, &a, &b, &made_with);
+    if (op != S_VAR)
+        return false;
+    *shift = len - made_with;
+    return true;
+}
+
+/* The shadow of `.length` of such an array, which has `len` elements now: the
+   input's length, moved by the same amount. 0 if there is none. */
+static uint32_t sym_length_shadow(uint32_t shadow, double len)
+{
+    double shift;
+    if (!sym_length_shift(shadow, len, &shift))
+        return 0;
+    if (shift == 0)
+        return shadow;
+    return sym_node(shift > 0 ? S_ADD : S_SUB, SK_NUM, shadow,
+                    sym_num(shift > 0 ? shift : -shift));
+}
+
 /* The condition `idx >= length` on such an array, which has `len` elements
    now, or 0 if it holds for no input length. An array that has since grown or
    shrunk by k is past idx when the input's length is at most idx - k. */
 static uint32_t sym_length_done(JSValueConst v, uint32_t idx, uint32_t len)
 {
-    int op, kind;
-    uint32_t a, b;
-    double made_with, at;
-    if (!sym_is_input_array(v))
+    double shift, at;
+    if (!sym_is_input_array(v) || !sym_length_shift(v.sym, len, &shift))
         return 0;
-    sym_node_info(v.sym, &op, &kind, &a, &b, &made_with);
-    at = idx - (len - made_with);
+    at = idx - shift;
     return at >= 0 ? sym_node(S_GE, SK_BOOL, sym_num(at), v.sym) : 0;
 }
 
@@ -17382,6 +17409,10 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
                                       int argc, JSValueConst *argv,
                                       int *pdone, int magic);
 
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv,
+                                    int *pdone, int magic);
+
 static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val,
                                         int argc, JSValueConst *argv, int magic);
 
@@ -17474,9 +17505,13 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
         }
     } else {
     general_case:;
-        /* CONCOLIC: the array iterator says when `done` depends on a length */
+        /* CONCOLIC: the iterator of an array, Set or Map says when `done`
+           depends on a length or size */
+        JSCFunctionType ft3 = { .iterator_next = js_map_iterator_next };
         bool lengths = unlikely(sym_active) &&
-            JS_IsCFunction(ctx, method, ft2.generic, 0);
+            (JS_IsCFunction(ctx, method, ft2.generic, 0) ||
+             JS_IsCFunction(ctx, method, ft3.generic, 0) ||
+             JS_IsCFunction(ctx, method, ft3.generic, 1 /* MAGIC_SET */));
         for (;;) {
             int done;
             sym_iter_done = 0;
@@ -21843,8 +21878,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (sym_is_num_or_bool(val)) {
                     if (sym_tag_is_string(tag))
                         sp[-1].sym = sym_node(S_STRLEN, SK_NUM, sa, 0);
-                    else if (tag == JS_TAG_OBJECT && sym_kind(sa) == SK_NUM)
-                        sp[-1].sym = sa; /* array handle: shadow is the length */
+                    else if (tag == JS_TAG_OBJECT && sym_kind(sa) == SK_NUM) {
+                        /* array handle: its shadow is the length it was made
+                           with, so a grown or shrunk array is that, moved */
+                        sp[-1].sym = JS_VALUE_GET_TAG(val) == JS_TAG_INT ?
+                            sym_length_shadow(sa, JS_VALUE_GET_INT(val)) : 0;
+                    }
                 }
             }
             BREAK;

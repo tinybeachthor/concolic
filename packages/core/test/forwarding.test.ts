@@ -78,6 +78,27 @@ describe("results through apply, call and bind", () => {
     });
   }
 
+  // no guard on a length or size: the conditions on them are all that leads here
+  for (const [name, messages] of [
+    ["lengthAfterPush", ["three long"]],
+    ["lengthAfterPop", ["two left"]],
+    ["lengthAfterMany", ["three after many"]],
+    ["spreadSet", ["two members"]],
+    ["spreadMap", ["two entries", "three keys"]],
+    ["spreadSetIntoCall", ["codes of a set"]],
+  ] as const) {
+    it(`${name}: follows the size of the collection (${messages.join(", ")})`, async () => {
+      const s = await Session.create({ file, exportName: name, resume: false, mutate: false });
+      try {
+        const rep = await s.explore({ maxRuns: 400, timeMs: 60_000, stopWhen: "plateau" });
+        expect(rep.newFindings.map((f) => f.message)).toEqual(expect.arrayContaining([...messages]));
+        expect(checkConditions(s)).toBeGreaterThan(0);
+      } finally {
+        await s.close();
+      }
+    });
+  }
+
   it("pins nothing when values are only handed on", async () => {
     const s = await Session.create({ file, exportName: "handedOn" });
     try {
