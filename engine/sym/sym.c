@@ -419,6 +419,9 @@ static void put_str(FILE *f, const char *s)
     fputc('"', f);
 }
 
+/* A JS string value in the engine's UTF-8, which writes a lone surrogate as
+   three bytes (ED A0..BF xx). Decoders reject those, so they go out as a
+   \u escape, which JSON.parse turns back into the surrogate. */
 static void put_strn(FILE *f, const char *s, size_t len)
 {
     fputc('"', f);
@@ -429,6 +432,9 @@ static void put_strn(FILE *f, const char *s, size_t len)
             fputc(c, f);
         } else if (c < 0x20) {
             fprintf(f, "\\u%04x", c);
+        } else if (c == 0xed && i + 2 < len && (unsigned char)s[i + 1] >= 0xa0) {
+            fprintf(f, "\\u%04x", 0xd000 | (s[i + 1] & 0x3f) << 6 | (s[i + 2] & 0x3f));
+            i += 2;
         } else {
             fputc(c, f);
         }

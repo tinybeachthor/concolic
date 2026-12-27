@@ -312,6 +312,34 @@ static JSValue js_cc_decline(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+/* For models (host/models.js). Each returns without a shadow, and the call
+   itself pins nothing:
+   __cc.plain(v)   v, for a native that only looks at its structure
+   __cc.pinned(v)  v, whose value the model goes on to depend on
+   __cc.finite(v)  whether the number v is finite */
+static JSValue js_cc_plain(JSContext *ctx, JSValueConst this_val,
+                           int argc, JSValueConst *argv, int pin)
+{
+    JSValue v = argc > 0 ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED;
+    if (pin)
+        JS_SymPinValue(ctx, v);
+    v.sym = 0;
+    sym_keep_ret = true;
+    return v;
+}
+
+static JSValue js_cc_finite(JSContext *ctx, JSValueConst this_val,
+                            int argc, JSValueConst *argv)
+{
+    double d;
+    if (argc < 1 || JS_ToFloat64(ctx, &d, argv[0]))
+        return JS_ThrowTypeError(ctx, "finite(number)");
+    if (!JS_SymIsFiniteInput(argv[0]))
+        JS_SymPinValue(ctx, argv[0]);
+    sym_keep_ret = true;
+    return JS_NewBool(ctx, isfinite(d));
+}
+
 static void install_natives(JSContext *ctx)
 {
     JSValue global = JS_GetGlobalObject(ctx);
@@ -325,6 +353,9 @@ static void install_natives(JSContext *ctx)
     JS_SetPropertyStr(ctx, cc, "symCover", JS_NewCFunction(ctx, js_cc_sym_cover, "symCover", 1));
     JS_SetPropertyStr(ctx, cc, "model", JS_NewCFunction(ctx, js_cc_model, "model", 3));
     JS_SetPropertyStr(ctx, cc, "decline", JS_NewCFunction(ctx, js_cc_decline, "decline", 1));
+    JS_SetPropertyStr(ctx, cc, "plain", JS_NewCFunctionMagic(ctx, js_cc_plain, "plain", 1, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, cc, "pinned", JS_NewCFunctionMagic(ctx, js_cc_plain, "pinned", 1, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, cc, "finite", JS_NewCFunction(ctx, js_cc_finite, "finite", 1));
     JS_SetPropertyStr(ctx, cc, "symReuse", JS_NewCFunction(ctx, js_cc_sym_reuse, "symReuse", 1));
     JS_SetPropertyStr(ctx, cc, "symRest", JS_NewCFunction(ctx, js_cc_sym_rest, "symRest", 2));
     JS_SetPropertyStr(ctx, cc, "symMap", JS_NewCFunction(ctx, js_cc_sym_map, "symMap", 3));

@@ -1527,6 +1527,10 @@ JS_EXTERN void JS_SymSetSize(JSValueConst collection, uint32_t sym);
 JS_EXTERN void JS_SymSetModelsFilename(JSContext *ctx, const char *name);
 JS_EXTERN bool JS_SymAddModel(JSContext *ctx, JSValueConst native, JSValueConst fn, int flags);
 JS_EXTERN void JS_SymSetDecline(JSContext *ctx, JSValueConst v);
+/* v's value is relied on from here on: a resumed run must keep it */
+JS_EXTERN void JS_SymPinValue(JSContext *ctx, JSValueConst v);
+/* a number or boolean input, or one truncated: finite for every input */
+JS_EXTERN bool JS_SymIsFiniteInput(JSValueConst v);
 
 #ifdef __cplusplus
 } /* extern "C" { */

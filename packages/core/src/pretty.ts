@@ -101,6 +101,8 @@ export function prettyExpr(trace: SymTrace, id: number, schema: TargetSchema, en
         return `${p(a)}.endsWith(${p(b, true)})`;
       case SymOp.TOSTR:
         return `String(${p(a, true)})`;
+      case SymOp.FROMCHARCODE:
+        return `String.fromCharCode(${p(a, true)})`;
       case SymOp.STRTOINT:
         return `Number(${p(a, true)})`;
       case SymOp.PARSEINT:

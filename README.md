@@ -30,11 +30,11 @@ the inputs of passing tests and from validation schemas (zod and similar); see
 | `engine/sym/` | Expression store, branch trace and events (`sym.c`) |
 | `host/ccrun.c` | Host: loads a bundle once (zygote), forks per run, `__cc.sym*` input natives |
 | `host/prelude.js` | JS prelude embedded in the host (console, `__cc` harness API) |
-| `host/models.js` | JS models of natives the engine cannot follow: `RegExp` `exec`/`test`/`replace`/`match`/`search`/`split` and the `String` methods that use them |
+| `host/models.js` | JS models of natives the engine cannot follow: `RegExp` `exec`/`test`/`replace`/`match`/`search`/`split`, the `String` methods that use them, and `JSON.stringify` |
 | `packages/frontend` | Reads parameter types (TS compiler API), bundles target + harness |
 | `packages/core` | ccrun client, SMT translation, solver drivers, bit-blaster, input paths/models, assumptions, seeds from tests (`capture/`) and schemas, `Session` |
 | `packages/mcp` | MCP server over `Session` (stdio); `.mcp.json` registers it for Claude Code |
-| `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, and comparison with the base revision, for CI |
+| `packages/cli` | `concolic ci`: corpus replay plus exploration of changed code, and comparison with the base revision, for CI; `concolic lint` |
 | `examples/` | Targets with planted bugs, used by tests and benchmarks; `examples/real/cookie` is jshttp/cookie 2.0.2 (MIT) with oracles, `examples/real/jsonc-parser` microsoft/node-jsonc-parser (MIT) likewise |
 
 ## How it works
@@ -50,15 +50,24 @@ optional (the shadow is its "present" variable).
 Modeled builtins: `charAt`, `charCodeAt`, `at`, `indexOf`, `lastIndexOf`,
 `includes`, `startsWith`, `endsWith`, `slice`, `substring`, `toLowerCase`,
 `toUpperCase` (ASCII), `String()`, `Number()` and `parseInt` on digit strings,
+`String.fromCharCode`, `isNaN`
+(of a string, or of the number `Number()` or `parseInt` read from one, as a
+regex on the string),
 `Math.floor/ceil/trunc/abs/min/max`, `RegExp.prototype.test` without the `g`/`y`
 flags (compiled to an SMT regex in `packages/core/src/regex.ts`: classes,
 groups, alternation, quantifiers, anchors at the ends; backreferences,
 lookaround and `\b` stay unsupported), `for...of` over arrays (the loop
-exit is a condition on the length), and `Date`, `Map` and `Set` (see
-"Parameter types"). Other native
+exit is a condition on the length), the same for an input array that is spread
+or applied and for an input `Set` or `Map` that is spread (the size), the
+`.length` of an input array that has since grown or shrunk (the input's length,
+moved by as much; `arr.length = n` and `splice` are not followed that closely),
+and `Date`, `Map` and `Set` (see "Parameter types"). Other native
 calls with symbolic arguments return concrete results and are reported as
 `unmodeled-call` events; symbolic object keys and array indexes are reported as
-`symbolic-key` / `symbolic-index` events.
+`symbolic-key` / `symbolic-index` events. A call through `apply`, `call`,
+`Reflect.apply` or a bound function is the call itself: the callee's result
+keeps its shadow, and only the `length` of an array-like that is applied is
+pinned.
 
 **Models.** A native that is not modeled in C can have a model in JS
 (`host/models.js`, registered with `__cc.model(native, fn, flags)`). When the
@@ -70,8 +79,14 @@ path the match positions are concrete, a character class is one condition (the
 engine's `RegExp.prototype.test` on one character), and flipping a condition
 asks for an input that goes the other way. A model may decline (the `u`/`v`/`d`
 flags, named groups, lookbehind, subjects over 2048 characters): the native then
-runs as it would without one. With the check flag the native also runs on the
-plain values, and where the two differ the native's answer is kept and a
+runs as it would without one. The `JSON.stringify` model writes the text out of
+the value's own strings, numbers and booleans, so it also runs when only
+something inside an object or array is symbolic; a string is one condition per
+character (does it need an escape). It leaves to the native a replacer,
+`toJSON`, getters, boxed values and BigInts, more than 8 levels or 500 values,
+and strings over 2048 characters. A number that is not an integer can be written
+but not solved for, as with `String()`. With the check flag the native also runs
+on the plain values, and where the two differ the native's answer is kept and a
 `model-divergent` event is recorded. `host/models.js` also loads in Node, where
 `packages/core/test/native-models.test.ts` compares every model with its native.
 Branches in models are recorded at the call site of the native, in a range of
@@ -398,11 +413,11 @@ Checkpoints are refused inside native callbacks (e.g. `Array.prototype.map`).
 
 Native code can lose a shadow on values it was never handed directly, so
 those are pinned too: what a native reads from inside arrays, objects, Maps,
-Sets and iterators (`join`, `JSON.stringify`, `includes`, sorting without a
-comparator), what callbacks, getters and conversions return to it (`filter`,
-a comparator, a `replace` function), stored values it hands back (`pop`,
-`reduce`, `call`), and what an object converts to under `+` or `==`. Natives
-that only move values or look at structure (`push`, `map`, `slice`,
+Sets and iterators (`join`, `includes`, sorting without a comparator, a
+`JSON.stringify` its model declines), what callbacks, getters and conversions
+return to it (`filter`, a comparator, a `replace` function), stored values it
+hands back (`pop`, `reduce`), and what an object converts to under `+`
+or `==`. Natives that only move values or look at structure (`push`, `map`, `slice`,
 `Object.keys`, `Object.assign`) pin nothing for the arrays and objects they
 are given; they are listed in `sym_native_moves` (`quickjs.c`). A native
 missing from that list only costs resumes, one wrongly in it makes them
@@ -546,7 +561,8 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
      gets 100 ms.
   2. *core lifting* (below).
   3. the *string theory* with no bound on any string, in the full-budget pass:
-     it finds the strings longer than the tiers hold.
+     it can find strings longer than the tiers hold, but on the cookie and
+     config parsers it mostly gives up ([measured](#where-give-ups-end)).
 
   A query none of these settles is `unknown`.
 - **Core lifting**: a bit-vector unsat core includes the size bounds of its
@@ -732,6 +748,31 @@ conditions a run's own input satisfies, so known sat):
   time is slow bit-vector unsat queries.
 Revisit it only for a target whose queries stay unknown after the search.
 
+[Bitwuzla](https://bitwuzla.github.io) 0.9.1 and Lean 4's `bv_decide` (through
+[Leanwuzla](https://github.com/hargoniX/Leanwuzla), Lean 4.36.0) are not in the
+portfolio either. `bv_decide` is the part of Lean that fits here: it hands
+bit-vector goals to a SAT solver, and Lean has no solver theory of strings.
+Measured by replaying the 2,007 bit-vector queries of the 25 targets (main
+`c52482c`, resume off) one solver at a time and simulating the race; the bar was
+10% of solver time on two targets:
+- No wrong answer: no sat/unsat disagreement, and 4,013 sat models checked in
+  Z3 (85 more timed out unchecked).
+- Bitwuzla settles 1,563 within a query's budget (Yices 1,937, STP 1,845, Z3
+  1,354). Added to the race it would save 0.4% on `roundTripSetCookie` and
+  nothing elsewhere. It settles none of the 56 that Yices, Z3 and STP all miss.
+- `bv_decide` takes 0.3 s just to start, more than a query's budget in the
+  first pass, and returns no model or unsat core. With its limits lifted it took
+  1.3 to 26 s on eight unsat queries that Yices settles in under 0.1 s. Even
+  without the start-up it would save nothing.
+
+Writing the program as a lambda term and reducing it with interaction nets (HVM,
+with superposed inputs) was not built: the engine records one path as a graph of
+operators, not a term for the whole program, and enumerating inputs cannot prove
+a string branch unreachable. The part that carries over (evaluate a path
+condition on partly known inputs, and refine only what it reads) was sized
+first: the runs ended with 10 uncovered branch sides that still had deferred
+items, at most 9 on any two targets, and the bar was 10.
+
 `SessionOptions` switches each off (`slice`, `unsatCores`, `cache`,
 `concretize`, `bv`, `optimistic`, `refine`, `refineHints`, `shapeGuidance`,
 `quickTimeoutMs: 0`, `mediumTimeoutMs: 0`) for comparison;
@@ -746,6 +787,44 @@ and `--seed N` picks its sequence, `--no-resume` turns off resuming), and
 any disagreement (a bit-vector model that fails the original query, or
 bit-vector unsat where the string theory finds a model);
 `packages/core/test/fixtures/queries/corpus.smt2` is such a log.
+
+### Where give-ups end
+
+The full-budget pass does not reach `deferred` items: on all 25 targets, run to
+the plateau, no query ran at the full budget. With
+`CONCOLIC_HARD_PATIENCE=off` on `loadPort`, `parseSetCookieTarget` and
+`roundTripSetCookie` still none did, coverage was the same, and solver time went
+from 3 to 55 s on `loadPort` and 135 to 216 s on `roundTripSetCookie`. Asking
+again at the full budget, after the run, for all 298 items left deferred on those
+three proved 68 infeasible, left 229 unknown and 1 diverged, and reached no new
+side, in 680 s (the runs themselves used about 180 s of solver time).
+
+In those retries the string theory, with no length limit, gave up on 191
+distinct queries. Given 10 s instead of 1, Z3 5.1.0 and cvc5 1.4.0 settle 31.
+The reasons differ by target:
+- `parseSetCookieTarget` (29): there is nothing to prove. Every query has an
+  input of 28 to 160 units (checked in Z3; each takes the side it was solved
+  for when run), longer than the large tier allowed it (24 to 109: what the
+  path demands plus 16). 15 need at most 8 units more, 23 at most 32 more. One
+  input covers a side the run had not: `priority === "medium"`.
+- `loadPort` (108): no input up to 160 units. A median query has 543 assertions,
+  of which 1 to 4 conflict; on the 64 where that conflict could be cut out, the
+  two solvers settle 24 of the whole queries and 57 of the conflicts alone.
+  Given 2 s instead of 100 ms, the open tail proves 58 of the 108: 2 with its 4
+  exact units, 56 only with 16 to 128 (median 167 ms).
+- `roundTripSetCookie` (54): no input found. The conflict sits after a string of
+  any length (in one, the path says the character before the first `;` is a
+  space, and it is always the last of the encoded value), so no number of exact
+  units proves it (none up to 128). cvc5 proves 36 of the 54 conflicts alone
+  and 1 of the whole queries, Z3 1 of the conflicts. Placing the `;` is the
+  hard part: with each `indexOf` in the smallest query written out as its
+  position, cvc5 answers in 27 ms instead of not at all.
+
+Not tried: a larger `bvStrSpare`, the large tier's 16 units beyond what a path
+demands. Three of the queries for `priority === "medium"` have an input within 8
+units more; bit-vector answers at 40 to 64 units took 0.1 to 1 s here, against
+a middle budget of 300 ms. The earlier test of longer strings raised the
+starting length, not this allowance, so what a larger one costs is unmeasured.
 
 ## Mutation
 
@@ -903,6 +982,69 @@ concretized inputs of open sessions. `metricsFile` (or
 serves them with `--metrics-port`; `concolic ci` pushes them to a
 Pushgateway when `CONCOLIC_PUSHGATEWAY` is set.
 
+## What makes code hard to explore
+
+Some code cannot be followed, or only in part, and a codebase can say which of
+it a change may not add. Each rule below is found either in the sources and
+types (`static`) or in what runs report about data that was an input at that
+line (`run`); code input never reaches is not flagged by a run rule.
+
+| Rule | Found by | What happens | Instead |
+| --- | --- | --- | --- |
+| `unmodeled-call` | run | a native outside the modeled ones (`trim`, `decodeURIComponent`, `concat`, `padStart`, ...) returns a plain value | a modeled operation, or code the engine can trace |
+| `symbolic-key` | run | `obj[input]`, `arr[input]`: not followed | `map.get(input)` (up to 32 keys) |
+| `unsupported-operand` | run | an object coerced by `+` or `==` | `String()`, `Number()`, `===` |
+| `bitwise-mix` | run | `\| 0`, `>>> 0`, `&` on input puts the query in bit-vectors, which have no string length, division or fractions: those conditions are left out | `Math.trunc`, `%`, `/` |
+| `untranslatable` | run | a condition with no SMT form (`2 ** n`, a backreference in `test`) is left out | an operation the solver has |
+| `checkpoint-refused` | run | a branch inside a native callback cannot be resumed from | `for...of` on hot paths |
+| `unmodeled-type` | static | no input is generated for `any`, `unknown`, `object`, classes, `bigint` | a type that says what it holds |
+| `eval` | static | `eval`, `Function(...)` | code |
+| `regex-unsupported` | static | lookbehind, named groups, `u`/`v`/`d` flags; in `test()` also backreferences, lookaround, `\b` | string methods |
+| `node-builtin` | static | a module without a shim (`crypto`, `http`): using it throws | a dependency that can be mocked |
+
+```bash
+node packages/cli/src/main.ts lint --base origin/main
+```
+
+`lint` runs the static rules on each target in `concolic.config.json` without
+exploring. `ci` adds the run rules. Both report every hit on lines changed since
+the merge base and count the others by rule. Nothing fails unless the config
+lists it:
+
+```json
+{ "features": { "fail": ["symbolic-key", "unmodeled-call:decodeURIComponent"], "ignore": ["checkpoint-refused"] } }
+```
+
+Only hits on changed lines fail, so turning a rule on does not fail on code
+already there. A comment on the line, or the one above, allows one and puts the
+reason in the report:
+
+```ts
+// concolic-allow symbolic-key: two entries, both tested
+```
+
+Limits: an `unmodeled-type` sits at the target's parameter list, so a change to
+an imported type alone does not count as new; a run rule only sees what a run
+executed; natives that only store or hand on values (`push`, `isArray`,
+`Object.assign`) are not listed.
+
+Not rules, because they are followed and only slow: per-character scanners over
+one long string and strings built one character at a time, where most solver
+time ends in "unknown". `ci` names the line that took most of it when that is
+over a second.
+
+**Measured** on the 25 benchmark targets (the 16 of `bench-explore` and
+jsonc-parser; Z3 only, no resume, to the plateau, one run): 13 had a hit, 65
+`unmodeled-call` (`String.fromCharCode` 40, `JSON.stringify` 8, `isNaN` 6) and 3
+`symbolic-key`, no static one. Almost no solver time went to the lines hit
+(0.06 of 56 s): where data is lost there is nothing left to ask the solver, so
+these features show as code not explored. Those three natives have been followed
+since. On the pairs in `examples/features.ts`, the `trim`,
+object key, coercion and `any` versions have no branch on the input at all
+(mutation still finds the `trim` bug), and their twins cover every side. The
+bit-vector pair covers the same sides both ways: the condition left out did not
+matter there.
+
 ## CI
 
 ```bash
@@ -928,6 +1070,10 @@ assert do not fail the job. A test run that fails is logged and the job goes on.
 
 `"mutate": false`, or `--no-mutate` on the command line, leaves out
 [mutation](#mutation): targets stop sooner and keep smaller corpora.
+
+`"features"` sets which of the
+[features that limit exploration](#what-makes-code-hard-to-explore) fail the
+job when a change adds them.
 
 For targets with changed code the job also [compares](#comparing-versions)
 their results with the base revision's. `"compare": false` or `--no-compare`

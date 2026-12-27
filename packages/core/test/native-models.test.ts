@@ -174,3 +174,64 @@ describe("models agree with the natives", () => {
     expect(declined).toBeLessThan(6);
   });
 });
+
+describe("the JSON.stringify model agrees with the native", () => {
+  const same = (value: unknown, space?: unknown) => {
+    const native = JSON.stringify(value, null, space as number);
+    expect(models.stringify(value, undefined, space), `${String(native)} with space ${String(space)}`).toBe(native);
+  };
+
+  test("strings and their escapes", () => {
+    for (let c = 0; c < 0x80; c++) same(`a${String.fromCharCode(c)}b`);
+    // pairs are written as they are, lone surrogates as escapes
+    for (const s of ["", "é  ", "😀", "\ud800", "\udc00", "\ud800a", "\udc00\ud800", "x\ud83d", "\"\\\"", "a\n\tb\\"]) {
+      same(s);
+      same({ [s]: s });
+    }
+  });
+
+  test("values of every kind, indented or not", () => {
+    const sym = Symbol("s");
+    // eslint-disable-next-line no-sparse-arrays
+    const values: unknown[] = [
+      0, -0, 1.5, 1e21, 1e-7, NaN, Infinity, -Infinity, true, false, null, undefined, sym, () => 1,
+      [], {}, [undefined, sym, () => 1, , NaN], { a: undefined, b: sym, c: () => 1 }, { a: 1, b: { c: [] , d: {} } },
+      [[1, [2, [3]]], { "": "" }], { 2: "two", 1: "one", z: [null] }, new Map([[1, 2]]), Object.create(null),
+      Object.defineProperty({ a: 1 }, "hidden", { value: 2 }), { [sym]: 1, a: 2 },
+    ];
+    // a replacer that is no function or array is ignored
+    expect(models.stringify([1], 0)).toBe("[1]");
+    expect(["a", 2].map(models.stringify)).toEqual(["a", 2].map((v) => JSON.stringify(v)));
+    for (const v of values) {
+      for (const space of [undefined, null, 0, 1, 2, 4, 20, -1, 1.9, NaN, "", "\t", "abcdefghijklm", true]) same(v, space);
+    }
+  });
+
+  test("random values", () => {
+    const rand = rng(7);
+    const pick = <T>(xs: readonly T[]) => xs[Math.floor(rand() * xs.length)]!;
+    const text = () => Array.from({ length: Math.floor(rand() * 5) }, () => pick([..."ab\"\\\n\u0001é ", "\ud800", "\udc00"])).join("");
+    const value = (d: number): unknown => {
+      const leaf = [() => text(), () => Math.floor(rand() * 200) - 100, () => rand(), () => rand() < 0.5, () => null, () => undefined];
+      const nested = [
+        () => Array.from({ length: Math.floor(rand() * 4) }, () => value(d - 1)),
+        () => Object.fromEntries(Array.from({ length: Math.floor(rand() * 4) }, () => [text(), value(d - 1)])),
+      ];
+      return pick(d > 0 ? [...leaf, ...nested, ...nested] : leaf)();
+    };
+    for (let i = 0; i < 500; i++) same(value(4), pick([undefined, 2, "--"]));
+  });
+
+  test("what is left to the native", () => {
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    let deep: unknown = 1;
+    for (let i = 0; i < 9; i++) deep = [deep];
+    for (const [value, replacer] of [
+      [1, () => 1], [{ a: 1 }, ["a"]], [{ toJSON: () => 1 }], [new Date(0)], [{ get a() { return 1; } }],
+      [new Number(1)], [Object("s")], [10n], [cycle], [deep], [Array(600).fill(1)], ["a".repeat(5000)],
+    ] as [unknown, unknown?][]) {
+      expect(models.stringify(value, replacer)).toBe(DECLINE);
+    }
+  });
+});

@@ -16,7 +16,7 @@ export const SymOp = {
   TOSTR: 40, STRTOINT: 41,
   FLOOR: 42, CEIL: 43, TRUNC: 44, ABS: 45, MIN: 46, MAX: 47,
   STRIDX: 48, ISDIGITS: 49, PARSEINT: 50,
-  LASTINDEXOF: 51, LOWER: 52, UPPER: 53, RETEST: 54,
+  LASTINDEXOF: 51, LOWER: 52, UPPER: 53, RETEST: 54, FROMCHARCODE: 55,
 } as const;
 export type SymOp = (typeof SymOp)[keyof typeof SymOp];
 
@@ -446,13 +446,19 @@ export class SmtTranslator {
     return `(and (<= (- ${lit}) ${v}) (<= ${v} ${lit}))`;
   }
 
+  /** why the last `branch` returned null */
+  lastUnsupported?: string;
+
   /** SMT boolean for "branch condition `node` evaluated to `taken`", or null */
   branch(node: number, taken: boolean): string | null {
     try {
       const b = this.toBool(this.term(node));
       return taken ? b : `(not ${b})`;
     } catch (e) {
-      if (e instanceof Unsupported) return null;
+      if (e instanceof Unsupported) {
+        this.lastUnsupported = e.message;
+        return null;
+      }
       throw e;
     }
   }
@@ -523,6 +529,14 @@ export class SmtTranslator {
   #str(t: Term): string {
     if (t.sort !== "String") throw new Unsupported(`expected a string, got ${t.sort}`);
     return t.s;
+  }
+
+  /** JS ToUint16 of a number: truncated toward zero, modulo 2^16 */
+  #uint16(t: Term): string {
+    const n = this.toNum(t);
+    if (n.sort === "BV") return `(bv2int ((_ extract 15 0) ${n.s}))`;
+    const i = n.sort === "Int" ? n.s : `(ite (>= ${n.s} 0.0) (to_int ${n.s}) (- (to_int (- ${n.s}))))`;
+    return `(mod ${i} 65536)`;
   }
 
   /** JS ToString for numbers and booleans */
@@ -817,6 +831,14 @@ export class SmtTranslator {
       }
       case SymOp.TOSTR:
         return { s: this.toStr(this.term(a)), sort: "String" };
+      case SymOp.FROMCHARCODE: {
+        const read = this.trace.nodes[a];
+        // of the code read at a position of a string: that character
+        if (read && read[0] === SymOp.CHARCODE) {
+          return { s: `(str.at ${this.#str(this.term(read[2]))} ${this.#int(this.term(read[3]))})`, sort: "String" };
+        }
+        return { s: `(str.from_code ${this.#uint16(this.term(a))})`, sort: "String" };
+      }
       case SymOp.STRTOINT:
       case SymOp.PARSEINT:
         if (this.numberSort === "BV") throw new Unsupported("string to number in bit-vector mode");

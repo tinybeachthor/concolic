@@ -64,6 +64,7 @@ typedef enum SymOp {
     S_LOWER,    /* a.toLowerCase() */
     S_UPPER,    /* a.toUpperCase() */
     S_RETEST,   /* PAIR(STR pattern, NUM flags).test(a), no g/y flags */
+    S_FROMCHARCODE, /* String.fromCharCode(a), one code */
     S_OP_COUNT
 } SymOp;
 

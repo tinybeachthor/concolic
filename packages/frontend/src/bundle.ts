@@ -407,7 +407,7 @@ function userMocks(schema?: TargetSchema): MockSchema[] {
 
 // ---- Node built-ins ---------------------------------------------------------
 
-const SHIMS_DIR = fileURLToPath(new URL("../shims/", import.meta.url));
+export const SHIMS_DIR = fileURLToPath(new URL("../shims/", import.meta.url));
 
 /** built-ins with a shim in the engine; the rest load as "not available" stubs */
 const ENGINE_SHIMS: Record<string, string> = {
@@ -426,6 +426,9 @@ const ENGINE_SHIMS: Record<string, string> = {
   "timers/promises": "timers-promises.cjs",
   url: "url.cjs",
 };
+
+/** the built-ins an engine bundle can use */
+export const ENGINE_SHIM_NAMES: readonly string[] = Object.keys(ENGINE_SHIMS);
 
 /** in V8 replay only the symbolic sources are shimmed */
 const REPLAY_SHIMS: Record<string, string> = {
