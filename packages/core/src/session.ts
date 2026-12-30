@@ -114,6 +114,7 @@ import {
   type SymVar,
 } from "./sym.ts";
 import { ZygotePool, type RunResult, type RunStatus, type Zygote } from "./zygote.ts";
+import { Frontier, type SideItems } from "./frontier.ts";
 
 export type Strategy = "coverage" | "directed" | "dfs" | "bfs";
 
@@ -494,6 +495,44 @@ export interface FrontierItem {
   node: TreeNode;
   /** assumptions that were active when the item was found infeasible/unknown */
   blockedBy?: number[];
+}
+
+/**
+ * A frontier item. Its status is kept in the frontier's index (see
+ * frontier.ts), so it is an accessor: changing it moves the item there.
+ */
+class Item implements FrontierItem {
+  readonly id: number;
+  readonly site: string;
+  readonly dir: boolean;
+  readonly depth: number;
+  readonly fromRun: number;
+  readonly node: TreeNode;
+  readonly side: SideItems<Item>;
+  rung?: 2;
+  blockedBy?: number[];
+  #status: SideStatus = "open";
+
+  constructor(id: number, side: SideItems<Item>, depth: number, fromRun: number, node: TreeNode) {
+    this.id = id;
+    this.site = side.site;
+    this.dir = side.dir;
+    this.depth = depth;
+    this.fromRun = fromRun;
+    this.node = node;
+    this.side = side;
+    side.move(this, undefined, "open");
+  }
+
+  get status(): SideStatus {
+    return this.#status;
+  }
+
+  set status(to: SideStatus) {
+    if (to === this.#status) return;
+    this.side.move(this, this.#status, to);
+    this.#status = to;
+  }
 }
 
 export interface RunRecord {
@@ -891,6 +930,8 @@ export class Session {
   readonly opts: Opts;
   readonly runs: RunRecord[] = [];
   readonly items: FrontierItem[] = [];
+  /** the items by branch side and status (see frontier.ts) */
+  readonly #frontier = new Frontier<Item>();
   /**
    * Solver time spent for each frontier item (by id): every check made while
    * planning it, lifts and proofs included. Checks outside a plan (the seed
@@ -973,6 +1014,10 @@ export class Session {
   #rng: Rng | undefined;
   /** mutants made of each seed run */
   #mutantsOf = new Map<number, number>();
+  /** per run: the sides its path leaves untaken, and what they are worth at one coverage count (see #untakenGain) */
+  #untaken = new Map<number, { sides: { site: string; dir: boolean; key: string }[]; version: number; gain: number }>();
+  /** which sites are in dependencies or shims (see #isLibrarySite) */
+  #librarySites = new Map<string, boolean>();
   /** the first run that may be a seed: earlier ones predate an assumption */
   #seedsFrom = 0;
   #constantsByFile = new Map<string, Constant[]>();
@@ -2011,7 +2056,7 @@ export class Session {
       if (createItems && (node.status[o] === undefined || retry) && depth < this.opts.maxDepth) {
         if (retry) node.retries[o]++;
         node.status[o] = "open";
-        const item: FrontierItem = { id: this.items.length, site, dir: !taken, depth, status: "open", fromRun: rec.id, node };
+        const item = new Item(this.items.length, this.#frontier.side(site, !taken), depth, rec.id, node);
         this.items.push(item);
         node.items ??= [undefined, undefined];
         node.items[o] = item;
@@ -3203,8 +3248,13 @@ export class Session {
 
   /** branches in dependencies and shims rank below the target's own code */
   #isLibrarySite(site: string): boolean {
-    const file = this.sites.get(site)?.source?.file ?? "";
-    return file.includes("/node_modules/") || file.startsWith(SHIMS_DIR);
+    const known = this.#librarySites.get(site);
+    if (known !== undefined) return known;
+    const info = this.sites.get(site);
+    const lib = !!info?.source && (info.source.file.includes("/node_modules/") || info.source.file.startsWith(SHIMS_DIR));
+    // a site is registered once, with its source
+    if (info) this.#librarySites.set(site, lib);
+    return lib;
   }
 
   /** the static branch a site belongs to (same file and line, nearest column) */
@@ -3232,12 +3282,11 @@ export class Session {
    * Static branches not yet covered on both sides inside the code that only
    * `dir` of `site` leads into: what flipping that side can open up.
    */
-  #gain(site: string, dir: boolean): number {
+  #gain(site: string, dir: boolean, key = `${site}|${dir}`): number {
     if (this.#gainVersion !== this.#coveredSides) {
       this.#gainMemo.clear();
       this.#gainVersion = this.#coveredSides;
     }
-    const key = `${site}|${dir}`;
     const hit = this.#gainMemo.get(key);
     if (hit !== undefined) return hit;
     let gain = 0;
@@ -3268,21 +3317,25 @@ export class Session {
     rung?: Rung,
     stalled = false,
   ): FrontierItem | undefined {
-    const uncovered = (it: FrontierItem) => !this.sites.get(it.site)?.covered[it.dir ? 1 : 0];
-    const lib = (it: FrontierItem) => (this.#isLibrarySite(it.site) ? 1 : 0);
-    const capped = (it: FrontierItem) => ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) >= SIDE_ATTEMPTS ? 1 : 0);
+    const sidesWith = this.#frontier.sidesWith(status);
+    if (!sidesWith.size) return undefined;
+    type Side = SideItems<Item>;
+    const uncovered = (s: { site: string; dir: boolean }) => !this.sites.get(s.site)?.covered[s.dir ? 1 : 0];
+    const lib = (s: Side) => (this.#isLibrarySite(s.site) ? 1 : 0);
+    const capped = (s: Side) => ((this.sideAttempts.get(s.key) ?? 0) >= SIDE_ATTEMPTS ? 1 : 0);
     // A model's branch is a way to a new path of the target, but one of many: a
     // regex scanning a string has several per character. Past the sides that
     // are uncovered, its items come after the target's.
-    const model = (it: FrontierItem) => (isModelSite(it.site) ? 1 : 0);
+    const model = (s: Side) => (isModelSite(s.site) ? 1 : 0);
     // uncovered sides first, then the ones guarding more uncovered code
-    const value = (it: FrontierItem) =>
-      uncovered(it) ? [0, 0, capped(it), -this.#gain(it.site, it.dir)] : [1, model(it), capped(it), 0];
+    const value = (s: Side) =>
+      uncovered(s) ? [0, 0, capped(s), -this.#gain(s.site, s.dir, s.key)] : [1, model(s), capped(s), 0];
     // An item ranks by its branch side first, then on its own. A parser has
-    // tens of thousands of items on a few hundred sides, so a side is ranked
-    // once per pick.
-    let rankSide: (it: FrontierItem) => number[] = () => [];
-    let compare: (a: FrontierItem, b: FrontierItem) => number = (a, b) => a.depth - b.depth;
+    // tens of thousands of items on a few hundred sides, so only the sides
+    // with an item of this status are ranked, and only the items of the
+    // best-ranked sides are compared.
+    let rankSide: (s: Side) => number[] = () => [];
+    let compare: (a: Item, b: Item) => number = (a, b) => a.depth - b.depth;
     if (strategy === "dfs") compare = (a, b) => b.depth - a.depth || b.id - a.id;
     else if (strategy === "bfs") compare = (a, b) => a.depth - b.depth || a.id - b.id;
     else if (strategy === "directed" && this.focus) {
@@ -3290,8 +3343,8 @@ export class Session {
       // cheap stand-in for control-flow distance
       const f = this.focus;
       const targets = this.#focusTargets();
-      rankSide = (it) => {
-        const src = this.sites.get(it.site)?.source;
+      rankSide = (s) => {
+        const src = this.sites.get(s.site)?.source;
         // calls away from the focus first, then lines away within the file
         let calls = 1e3;
         let lines = 1e6;
@@ -3302,37 +3355,47 @@ export class Session {
             if (src.file === f.file) lines = Math.min(...targets.map((t) => Math.abs(t - src.line)));
           }
         }
-        return [calls, lines, lib(it), ...value(it)];
+        return [calls, lines, lib(s), ...value(s)];
       };
     } else {
-      rankSide = (it) => [lib(it), ...value(it)];
+      rankSide = (s) => [lib(s), ...value(s)];
       if (this.opts.shapeGuidance && stalled) {
         // Coverage has stopped growing, and breadth first alone would now
         // enumerate a parser's inputs: among sides that are covered already,
         // extend first the inputs that recently took the target somewhere new
         // (an uncovered side is a goal of its own)
-        const distance = (it: FrontierItem) => (uncovered(it) ? 0 : this.runs[it.fromRun]!.shapeDistance);
+        const distance = (it: Item) => (uncovered(it.side) ? 0 : this.runs[it.fromRun]!.shapeDistance);
         compare = (a, b) => distance(a) - distance(b) || a.depth - b.depth;
       }
     }
 
-    // indexed by direction, then site
-    const sides = [new Map<string, number[]>(), new Map<string, number[]>()];
-    let best: FrontierItem | undefined;
-    let bestSide: number[] = [];
-    for (const it of this.items) {
-      if (it.status !== status || exclude?.has(it) || (rung !== undefined && (it.rung ?? 1) !== rung)) continue;
-      if (skipCovered && !uncovered(it)) continue;
-      const known = sides[it.dir ? 1 : 0]!;
-      let side = known.get(it.site);
-      if (!side) known.set(it.site, (side = rankSide(it)));
-      const order = !best ? -1 : side === bestSide ? 0 : lexCompare(side, bestSide);
-      if (order < 0 || (order === 0 && compare(it, best!) < 0)) {
-        best = it;
-        bestSide = side;
-      }
+    let ranked: { side: Side; rank: number[] }[] = [];
+    for (const side of sidesWith) {
+      if (skipCovered && !uncovered(side)) continue;
+      ranked.push({ side, rank: rankSide(side) });
     }
-    return best;
+    // The best rank first; sides of that rank share their items' comparison,
+    // the earliest item winning a tie. If all of their items are left out
+    // (one already in the batch, or of another rung), the next rank is tried.
+    while (ranked.length) {
+      let top = ranked[0]!.rank;
+      for (const r of ranked) if (lexCompare(r.rank, top) < 0) top = r.rank;
+      let best: Item | undefined;
+      for (const r of ranked) {
+        if (lexCompare(r.rank, top) !== 0) continue;
+        for (const it of r.side.items(status)!) {
+          if (exclude?.has(it) || (rung !== undefined && (it.rung ?? 1) !== rung)) continue;
+          if (best) {
+            const order = compare(it, best);
+            if (order > 0 || (order === 0 && it.id > best.id)) continue;
+          }
+          best = it;
+        }
+      }
+      if (best) return best;
+      ranked = ranked.filter((r) => lexCompare(r.rank, top) !== 0);
+    }
+    return undefined;
   }
 
   /** no progress for a while, and nothing promising left */
@@ -3341,12 +3404,16 @@ export class Session {
     if (triedSince >= plateauRuns * 10) return true;
     if (runsSince < plateauRuns) return false;
     if (runsSince >= plateauRuns * 4) return true;
-    for (const it of this.items) {
-      if (!(it.status === "open" || (hardPass && it.status === "deferred"))) continue;
-      if (this.sites.get(it.site)?.covered[it.dir ? 1 : 0]) continue;
-      if ((this.sideAttempts.get(`${it.site}|${it.dir}`) ?? 0) < SIDE_ATTEMPTS) return false;
-    }
-    return true;
+    // an item of an uncovered side that is open (or deferred, in the hard
+    // pass) and whose side has attempts left
+    const promising = (status: SideStatus) => {
+      for (const side of this.#frontier.sidesWith(status)) {
+        if (this.sites.get(side.site)?.covered[side.dir ? 1 : 0]) continue;
+        if ((this.sideAttempts.get(side.key) ?? 0) < SIDE_ATTEMPTS) return true;
+      }
+      return false;
+    };
+    return !(promising("open") || (hardPass && promising("deferred")));
   }
 
   // ---- mutation ----------------------------------------------------------
@@ -3372,20 +3439,45 @@ export class Session {
     for (let i = this.#seedsFrom; i < this.runs.length; i++) {
       const r = this.runs[i]!;
       if (!this.#isSeed(r)) continue;
-      const untaken = new Set<string>();
-      let gain = 0;
-      for (const [site, taken] of r.decisions) {
-        if (this.sites.get(site)?.covered[taken ? 0 : 1] || untaken.has(`${site}|${!taken}`)) continue;
-        untaken.add(`${site}|${!taken}`);
-        gain += 1 + this.#gain(site, !taken);
-      }
-      const weight = (1 + gain) / (1 + (this.#mutantsOf.get(r.id) ?? 0) / SEED_HALF_LIFE);
+      const weight = (1 + this.#untakenGain(r)) / (1 + (this.#mutantsOf.get(r.id) ?? 0) / SEED_HALF_LIFE);
       if (weight >= bestWeight) {
         best = r;
         bestWeight = weight;
       }
     }
     return best;
+  }
+
+  /**
+   * What the sides a run's path passes without taking are worth: each one
+   * still uncovered counts 1, and what it guards. A path has thousands of
+   * decisions on a few hundred sides, so the sides are listed once per run,
+   * and the sum is kept until coverage grows.
+   */
+  #untakenGain(r: RunRecord): number {
+    let c = this.#untaken.get(r.id);
+    if (!c) {
+      const seen = new Set<string>();
+      const sides: { site: string; dir: boolean; key: string }[] = [];
+      for (const [site, taken] of r.decisions) {
+        const key = `${site}|${!taken}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        sides.push({ site, dir: !taken, key });
+      }
+      c = { sides, version: -1, gain: 0 };
+      this.#untaken.set(r.id, c);
+    }
+    if (c.version !== this.#coveredSides) {
+      let gain = 0;
+      for (const { site, dir, key } of c.sides) {
+        if (this.sites.get(site)?.covered[dir ? 1 : 0]) continue;
+        gain += 1 + this.#gain(site, dir, key);
+      }
+      c.gain = gain;
+      c.version = this.#coveredSides;
+    }
+    return c.gain;
   }
 
   #constants(file: string): Constant[] {
