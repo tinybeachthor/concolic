@@ -677,7 +677,11 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
      precise constraints entail is dropped. Each remaining one is also read
      backwards into necessary facts about its variables (a character at a
      position, a length range, a residue), which with the ranges `relate`
-     derives can expose further contradictions.
+     derives can expose further contradictions. What conditions say about
+     single characters is also kept per string, strings the target built
+     included, and an anchored regex on a slice of one is followed through
+     those positions: digits a scanner checked one by one are proven to be a
+     number without the solver.
   4. *guess*: a witness near the run's values, a value that also meets the
      facts learned backwards, or a recent solver model is checked against the
      "?" constraints by evaluating them (`evaluate.ts`, with SMT-LIB

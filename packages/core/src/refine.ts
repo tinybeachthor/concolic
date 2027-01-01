@@ -661,16 +661,31 @@ function propagate(
     for (const c of bounds!.sources) sourcesOf(name).add(c);
   }
   const narrow = new Narrow(q.tr.trace, values);
+  // per variable, what facts about characters of terms over it rest on: what
+  // narrows the variable later may follow from those
+  const noting = new Map<string, Set<string>>();
   const started = performance.now();
   for (let round = 0; round < NARROW_ROUNDS; round++) {
     let changed = false;
     for (const a of atoms) {
       if (!narrow.assume(a.node, a.taken)) return false;
+      if (narrow.noted) {
+        // of one variable only the condition is kept, as the rest of what is
+        // known about it is listed wherever it is used (copying it here for
+        // every character a path reads takes quadratic time)
+        const reasons = [a.c];
+        if (a.vars.size > 1) for (const v of a.vars) reasons.push(...facts(v), ...(sources.get(v) ?? []), ...(noting.get(v) ?? []));
+        for (const v of a.vars) {
+          let s = noting.get(v);
+          if (!s) noting.set(v, (s = new Set()));
+          for (const c of reasons) s.add(c);
+        }
+      }
       if (!narrow.touched.size) continue;
       changed = true;
       // the atom, and whatever was known about the variables it relates
       const from = [a.c];
-      for (const v of a.vars) from.push(...facts(v), ...(sources.get(v) ?? []));
+      for (const v of a.vars) from.push(...facts(v), ...(sources.get(v) ?? []), ...(noting.get(v) ?? []));
       for (const name of narrow.touched) {
         const s = sourcesOf(name);
         for (const c of from) s.add(c);

@@ -313,6 +313,41 @@ describe("solving loop", () => {
     expect(pinned.out).toMatchObject({ stage: "relate", proof: false });
   });
 
+  it("proves that digits a scanner read one by one are a number", async () => {
+    // past the positions tracked in the variable itself
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "1".repeat(50));
+    const branches: [number, boolean][] = [];
+    for (let i = 40; i < 42; i++) {
+      const c = tb.op(SymOp.CHARCODE, NUM, s, tb.num(i));
+      branches.push([tb.op(SymOp.GE, BOOL, c, tb.num(48)), true], [tb.op(SymOp.LE, BOOL, c, tb.num(57)), true]);
+    }
+    const piece = tb.op3(SymOp.SUBSTRING, STR, s, tb.num(40), tb.num(42));
+    branches.push([tb.op3(SymOp.RETEST, BOOL, piece, tb.str("^\\d+(?:\\.\\d*)?$"), tb.num(0)), false]);
+    const { out, asked } = await run(queryOf(tb, "Int", branches), []);
+    expect(asked).toHaveLength(0);
+    expect(out).toMatchObject({ stage: "abstract", proof: true, result: { fresh: "unsat" } });
+  });
+
+  it("lists the conditions on a character among the reasons for what follows from it", async () => {
+    const tb = new TraceBuilder();
+    const s = tb.var("s", STR, "");
+    const [x, y] = [tb.var("x", NUM, 0), tb.var("y", NUM, 0)];
+    const c = tb.op(SymOp.CHARCODE, NUM, s, tb.num(40));
+    const q = queryOf(tb, "Int", [
+      [tb.op(SymOp.GE, BOOL, c, tb.num(1)), true],
+      // narrows no variable: position 40 is not tracked in s itself
+      [tb.op(SymOp.GE, BOOL, c, tb.num(200)), true],
+      [tb.op(SymOp.LE, BOOL, y, tb.num(0)), true],
+      // three terms, which only the abstract layer follows
+      [tb.op(SymOp.LT, BOOL, c, tb.op(SymOp.ADD, NUM, x, y)), true],
+    ]);
+    const { asked } = await run(q, ["unknown"], { opts: { hints: true } });
+    const hint = asked[0]!.narrowed!.find((h) => h.name === "x")!;
+    expect(hint.lo).toBe(201);
+    expect(hint.from).toEqual(expect.arrayContaining(q.atoms.map((a) => a.c)));
+  });
+
   it("only minimizes resume queries", async () => {
     const { out, asked } = await run(numbers(100), [model({ x: 6 })], { minimizeOnly: true });
     expect(asked[0]!.constraints).toHaveLength(3); // x > 5, x != 7, x < 100

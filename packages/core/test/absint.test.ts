@@ -9,6 +9,7 @@ import {
   literalStr,
   member,
   Narrow,
+  regexMatchesAll,
   regexShape,
   single,
   SymKind,
@@ -255,6 +256,29 @@ describe("abstract evaluation", () => {
     expect(narrow.assume(is(SymOp.SEQ, tb.op3(SymOp.INDEXOF, NUM, s, tb.str(";"), tb.num(0)), tb.num(-1)), true)).toBe(false);
   });
 
+  it("remembers what conditions say about the characters of a built string", () => {
+    const { tb, s, n, is, narrow } = terms();
+    // what an editor builds: some input, a number written out, more input
+    const head = tb.op3(SymOp.SUBSTRING, STR, s, tb.num(0), tb.num(2));
+    const built = tb.op(SymOp.ADD, STR, tb.op(SymOp.ADD, STR, head, tb.op(SymOp.TOSTR, STR, n)), s);
+    const at = (i: number) => tb.op(SymOp.CHARCODE, NUM, built, tb.num(i));
+    // a range is two conditions, assumed in one pass
+    for (const i of [70, 71]) {
+      expect(narrow.assume(is(SymOp.GE, at(i), tb.num(48)), true)).toBe(true);
+      expect(narrow.assume(is(SymOp.LE, at(i), tb.num(57)), true)).toBe(true);
+    }
+    const minus = tb.op(SymOp.FROMCHARCODE, STR, at(69));
+    expect(narrow.assume(is(SymOp.SEQ, at(69), tb.num(45)), true)).toBe(true);
+    const piece = tb.op3(SymOp.SUBSTRING, STR, built, tb.num(70), tb.num(72));
+    const text = tb.op(SymOp.ADD, STR, tb.op(SymOp.ADD, STR, tb.str(""), minus), piece);
+    const number = tb.op3(SymOp.RETEST, BOOL, text, tb.str("^-?\\d+(?:\\.\\d*)?$"), tb.num(0));
+    expect(narrow.fresh().truth(number)).toBe(true);
+    // a position no condition read may hold anything
+    const longer = tb.op3(SymOp.SUBSTRING, STR, built, tb.num(70), tb.num(73));
+    expect(narrow.fresh().truth(tb.op3(SymOp.RETEST, BOOL, longer, tb.str("^\\d+(?:x)?$"), tb.num(0)))).toBeUndefined();
+    expect(narrow.assume(number, false)).toBe(false);
+  });
+
   it("sees a product that cannot be the constant", () => {
     const { tb, n, is, narrow } = terms();
     expect(narrow.assume(is(SymOp.SEQ, tb.op(SymOp.MUL, NUM, n, tb.num(10)), tb.num(1335)), true)).toBe(false);
@@ -268,6 +292,31 @@ describe("abstract evaluation", () => {
     const values = new Map<string, Abs>([["s", { k: "str", s: literalStr("q") }]]);
     const narrow = new Narrow(tb.trace, values);
     expect(narrow.assume(tb.op(SymOp.GT, BOOL, tb.op(SymOp.STRLEN, NUM, cat), tb.num(40_000)), true)).toBe(true);
+  });
+});
+
+describe("anchored patterns over sets of characters", () => {
+  it("matches them all exactly when the regex matches every string", () => {
+    const r = random(11);
+    const ranges = (set: string[]): Ranges => unite(...set.map((c) => single(c.charCodeAt(0))), []);
+    let all = 0;
+    for (const source of [...PATTERNS, "^(?:a|b*)1{2,4}$", "^\\s*[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)\\s*$"]) {
+      for (const flags of [0, 2]) {
+        const re = new RegExp(source, flags ? "i" : "");
+        for (let i = 0; i < 400; i++) {
+          const sets = Array.from({ length: r.int(0, 4) }, () => [...new Set(Array.from({ length: r.int(1, 3) }, () => r.pick([...ALPHABET, "a", "1", "1", ".", "+"])))]);
+          let strings = [""];
+          for (const set of sets) strings = strings.flatMap((p) => set.map((c) => p + c));
+          const got = regexMatchesAll(source, flags, sets.map(ranges));
+          // only a pattern anchored at both ends is decided
+          if (got === undefined) continue;
+          expect(got, `${re} on every ${show(sets)}`).toBe(strings.every((s) => re.test(s)));
+          if (got) all++;
+        }
+      }
+    }
+    expect(all).toBeGreaterThan(200);
+    expect(regexMatchesAll("a", 0, [])).toBeUndefined();
   });
 });
 
