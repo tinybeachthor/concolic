@@ -67,6 +67,7 @@ import {
   satisfies,
   type Hint,
   opName,
+  PHASES,
   refineSolve,
   refineStatsDelta,
   RoundBudget,
@@ -3061,6 +3062,8 @@ export class Session {
     const outcome = fresh instanceof Map ? "sat" : fresh;
     st.queries++;
     st.ms += o.ms;
+    st.stageMs[o.stage] += o.ms;
+    for (const k of PHASES) st.phaseMs[k] += o.phaseMs[k];
     metrics.refineSeconds.observe(t, o.ms / 1000);
     st.byStage[o.stage]++;
     metrics.refineResolved.inc({ ...t, stage: o.stage, outcome });

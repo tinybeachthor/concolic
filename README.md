@@ -704,6 +704,67 @@ made easier before it reaches a solver (`Session.#plan` / `#query`):
   model checked against all of them. Bit-vector (bitwise) queries skip the
   pass, and resume queries only drop entailed constraints.
 
+**Does the pass pay?** (measured, kept) Yes, on the nine jsonc-parser targets,
+where it takes longest, and no stage of it costs more than it saves. Main
+`61bfb4d`, Z3 only, `--no-resume`, `--until plateau`, three runs with the pass
+and two without (`--no-refine`), back to back. With Z3 only the exploration is
+deterministic: sides, edges, runs and findings repeated exactly (solver calls
+differed by up to 4 under load); only the seconds move with the machine.
+
+| | sides | findings | to plateau | elapsed | solver (calls) | in the pass |
+|---|---|---|---|---|---|---|
+| pass on | 1,677 | 3 | 19-20 s | 69-73 s | 12 s (1,025) | 7.0-7.3 s |
+| `--no-refine` | 1,715 | 3 | 108-154 s | 169-250 s | 99-141 s (about 11,300) | - |
+
+The pass answers 7,105 of 7,766 queries without a solver. "In the pass" is the
+pass's own time with the solver calls left out; it does include the in-process
+branch-distance search, and not the building of the query (slicing,
+translation), which the elapsed times cover. `bench-explore` now prints it by
+what ran (`pass by phase`) and by the stage the query ended in. A figure of
+tens of seconds on one target means the machine slept inside the pass, not a
+slow pass: a profiling run during which the Mac slept showed 37 s in the pass
+on `modifyItemTarget` (the 74 s on these targets seen on 2026-12-12 was most
+likely the same; it did not reproduce).
+
+Where the 7.1 s goes: the abstract stage 5.3 s (it decides 2,619 queries, all
+unsat, at 1.9 ms each), relate 1.1 s, refine 0.5 s, guess 0.1 s. The cost
+grows with the path: queries of 300 to 1,000 atoms are 11% of them and 55% of
+the time (4.4 ms each on average), and the 78 longer ones 6%; none takes more
+than 25 ms. Switching a stage off (one
+run each; a solver call it would have spared costs 14.5 ms on average):
+
+| stage off | elapsed | solver (calls) | in the pass | sides |
+|---|---|---|---|---|
+| none | 69 s | 12 s (1,025) | 7.1 s | 1,677 |
+| relate | 73 s | 14 s (1,145) | 8.4 s | 1,678 |
+| guess | 118 s | 40 s (4,110) | 20 s | 1,700 |
+| abstract | 174 s | 109 s (7,710) | 5.7 s | 1,692 |
+| relate and abstract | 164 s | 104 s (9,011) | 2.6 s | 1,704 |
+
+Relate pays little (it saves about 4 s of 70, and abstract finds most of what
+it finds, at more cost). Skipping the abstract stage for paths over 300 atoms,
+the obvious limit, saved 2.2 s in the pass and cost 42 s of solver time
+(106 s elapsed, 2,086 calls); no limit was built.
+
+Against `--no-refine` the pass ends 38 sides short of 1,715 (it loses 59:
+`locationTarget` 22, `modifyPropertyTarget` 30, `modifyItemTarget` 6,
+`treeTarget` 1, and gains 21 on `differentialTarget`, `formatTarget`,
+`scanTarget` and `commentValueTarget`), with the same findings. They are not wrong proofs: the guess stage answers
+with a value near the run's (`"/"`), where Z3 happens to return `"/ "`, and
+only the longer text reaches the scanner's `text.charCodeAt(pos + 1)` after a
+`/`, a branch no run discovers while that index is out of range. Switching
+guess off gets them (`locationTarget` 195 of 198 sides instead of 170 of 172)
+at 118 s instead of 69.
+
+A CPU profile (jsonc-parser, pass on) puts the pass at 5.5 s of 23 s of busy
+time. Not done: in `propagate`, recording which constraints narrowed each
+variable is 17% of the pass and is only needed by the fallback stage's hints;
+and `#pick` and `#pickSeed` in `session.ts` take about 5 s, as much as the whole
+pass. Not measured: the cookie targets (the 12 other default targets spend
+under 0.2 s in the pass). The pass itself is unchanged, so there was nothing to
+re-check on the 25 targets; the switches used here (a stage off, a cap on
+atoms) were local patches and are not in the code.
+
 Stochastic local search (a probabilistic solver) does not help here: the
 search finds models but cannot prove unsat, and unsat and unknown queries
 are most of the solver time. Measured on logged queries (Z3 5.1.0),

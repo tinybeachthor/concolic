@@ -23,7 +23,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { captureTests, Session, type CaptureReport, type SideCost, type SolverStats } from "../packages/core/src/index.ts";
+import { captureTests, PHASES, Session, type CaptureReport, type SideCost, type SolverStats, type Stage } from "../packages/core/src/index.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -292,7 +292,16 @@ function refinement(r: TargetResult): string {
     `assertions ${r.solver.assertsFull}/${r.solver.assertsSliced}/${r.solver.assertsRefined}`,
     `refine ${fmtMs(Math.round(f.ms))}`,
     `lazy rounds [${f.lazyRounds.slice(1).join(" ")}]`,
-  ].join("  ");
+  ].join("  ") + (f.phaseMs ? `\n${" ".repeat(4)}pass by phase: ${passBy(f.phaseMs)}; by ending stage: ${passBy(f.stageMs)}` : "");
+}
+
+/** time by phase or stage, largest first, zeros left out */
+function passBy(ms: Record<string, number>): string {
+  return Object.entries(ms)
+    .filter(([, v]) => v >= 0.5)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${k} ${fmtMs(Math.round(v))}`)
+    .join(", ");
 }
 
 /** branch-distance searches after the solver gave up (absent in older results) */
@@ -401,7 +410,13 @@ function totals(results: TargetResult[]): string {
     const stage = (k: (typeof stages)[number]) => `${k} ${sum((r) => r.solver.refine.byStage[k] ?? 0)}`;
     lines.push(
       `refinement: ${queries} queries (${stages.map(stage).join(", ")}), ` +
-        `${fmtMs(Math.round(sum((r) => r.solver.refine.ms)))} in the pass`,
+        `${fmtMs(Math.round(sum((r) => r.solver.refine.ms)))} in the pass (solver calls excluded; ${fmtMs(Math.round(sum((r) => r.solver.ms)))} in them, ${fmtMs(sum((r) => r.elapsedMs))} elapsed)`,
+      ...(results.every((r) => r.solver.refine?.phaseMs)
+        ? [
+            `pass by phase: ${passBy(Object.fromEntries(PHASES.map((k) => [k, sum((r) => r.solver.refine.phaseMs[k])])))}`,
+            `pass by the stage a query ended in: ${passBy(Object.fromEntries(Object.keys(results[0]!.solver.refine.stageMs).map((k) => [k, sum((r) => r.solver.refine.stageMs[k as Stage])])))}`,
+          ]
+        : []),
       `"?" atoms entailed: ${sum((r) => r.solver.refine?.atomsEntailed ?? 0)}, ` +
         `guesses ${(["witness", "implied", "cached"] as const).map((k) => `${k} ${sum((r) => r.solver.refine?.candidateHits[k] ?? 0)}`).join(", ")}`,
       `"?" atoms by op: ${[...ops].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(", ")}`,

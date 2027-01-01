@@ -836,6 +836,15 @@ export type QueryResult = {
 
 export type Stage = "refine" | "relate" | "abstract" | "guess" | "lazy" | "repair" | "fallback" | "search";
 
+/**
+ * Where the pass spends its own time (a query's stage says where it ended, a
+ * phase what ran): refine is the atoms' domains and what the solver is sent,
+ * fallback the full query's hints and selection.
+ */
+export type Phase = "refine" | "relate" | "abstract" | "guess" | "lazy" | "fallback" | "search";
+
+export const PHASES: readonly Phase[] = ["refine", "relate", "abstract", "guess", "lazy", "fallback", "search"];
+
 export interface RefineOutcome {
   result: QueryResult;
   /** the unsat holds without the pins: no attempt without them can differ */
@@ -843,6 +852,8 @@ export interface RefineOutcome {
   stage: Stage;
   /** time spent here, solver calls excluded */
   ms: number;
+  /** the same by phase (they add up to ms) */
+  phaseMs: Record<Phase, number>;
   /** solver calls of the lazy stage */
   rounds: number;
   /** which kind of candidate the guess stage found */
@@ -907,13 +918,22 @@ export async function refineSolve(
   solve: (s: Selection) => Promise<QueryResult>,
   opts: RefineOptions,
 ): Promise<RefineOutcome> {
-  let started = performance.now();
   const out: RefineOutcome = {
-    result: { fresh: "unsat" }, proof: false, stage: "refine", ms: 0, rounds: 0, precise: 0,
+    result: { fresh: "unsat" }, proof: false, stage: "refine", ms: 0, phaseMs: { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, fallback: 0, search: 0 }, rounds: 0, precise: 0,
     unknownOps: [], dropped: 0, staticVars: 0, witnessFailed: 0, withheld: 0, inconclusive: [], sent: 0, entailed: 0,
   };
+  let phase: Phase = "refine";
+  let mark = performance.now();
+  /** charges the time since the last lap to the current phase, then moves on to `next` */
+  const lap = (next: Phase = phase) => {
+    const now = performance.now();
+    out.phaseMs[phase] += now - mark;
+    out.ms += now - mark;
+    mark = now;
+    phase = next;
+  };
   const done = (stage: Stage, result: QueryResult, proof = false) => {
-    out.ms += performance.now() - started;
+    lap();
     out.stage = stage;
     out.result = result;
     out.proof = proof;
@@ -965,6 +985,7 @@ export async function refineSolve(
   }
 
   // contradictions between the terms of "?" atoms (see relate.ts)
+  lap("relate");
   let relations: ReturnType<typeof relate> | undefined;
   if (unknown.length) {
     const ranges = [...q.vars.values()].flatMap((v) => (v.domain ? [{ name: v.name, lo: v.domain.lo, hi: v.domain.hi }] : []));
@@ -976,6 +997,7 @@ export async function refineSolve(
   }
 
   // what the "?" atoms' terms can be (see absint.ts)
+  lap("abstract");
   let open: PathAtom[] = unknown;
   let implied: Implied | undefined;
   /** the same without the pins: what the path alone implies */
@@ -1010,6 +1032,7 @@ export async function refineSolve(
   }
 
   // variables the solver has to see
+  lap("refine");
   const residual = new Set<string>(q.opaque);
   for (const a of open) for (const v of a.vars) residual.add(v);
   if (q.minimizeOnly) for (const v of precise.keys()) residual.add(v);
@@ -1064,11 +1087,11 @@ export async function refineSolve(
   };
   const ask = async (s: Selection) => {
     out.sent = Math.max(out.sent, s.constraints.filter((c) => !pinned.has(c)).length);
-    out.ms += performance.now() - started;
+    lap();
     try {
       return await solve(s);
     } finally {
-      started = performance.now();
+      mark = performance.now();
     }
   };
   const merged = (r: QueryResult): QueryResult =>
@@ -1108,6 +1131,7 @@ export async function refineSolve(
   const guided = !q.minimizeOnly && open.length > 0;
 
   // ---- 1. guess (assumptions cannot be checked here)
+  lap("guess");
   if (guided && !q.opaque.size && ![...residual].some((n) => unchecked.has(n))) {
     const names = [...residual];
     const attempt = (from: (name: string) => ModelValue | undefined): Map<string, ModelValue> | undefined => {
@@ -1153,6 +1177,7 @@ export async function refineSolve(
   }
 
   // ---- 2. lazy: withhold string facts, which cost the solver most
+  lap("lazy");
   const withholdable = [...kept].filter(([name, list]) => q.vars.get(name)!.kind === SymKind.STR && list.some((p) => !p.pin));
   if (guided && opts.rounds > 0 && withholdable.length) {
     const withheld = new Set(withholdable.map(([name]) => name));
@@ -1198,6 +1223,7 @@ export async function refineSolve(
   }
 
   // ---- 3. fallback
+  lap("fallback");
   const sel = select();
   // (not for the lazy rounds: their constraints need not imply the hints)
   if (unpinned && opts.hints) sel.narrowed = hintsFor(q, unpinned, sel.vars);
@@ -1222,6 +1248,7 @@ export async function refineSolve(
       maxMs: opts.search.maxMs,
       maxEvals: opts.search.maxEvals,
     };
+    lap("search");
     const found = search(problem);
     if (process.env.CONCOLIC_SEARCH_CORPUS) dumpProblem(process.env.CONCOLIC_SEARCH_CORPUS, q, open, problem, sel, fixed);
     out.search = found;
@@ -1306,6 +1333,10 @@ export interface RefineStats {
   queries: number;
   /** time spent in the pass itself, solver calls excluded */
   ms: number;
+  /** the same by what ran (see Phase) */
+  phaseMs: Record<Phase, number>;
+  /** the same by the stage the query ended in: what each stage's queries cost the pass in all */
+  stageMs: Record<Stage, number>;
   /** queries answered with no solver call */
   decided: { unsat: number; sat: number };
   /** where each query was resolved */
@@ -1345,6 +1376,8 @@ export interface RefineStats {
 export function emptyRefineStats(): RefineStats {
   return {
     queries: 0, ms: 0, decided: { unsat: 0, sat: 0 },
+    phaseMs: { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, fallback: 0, search: 0 },
+    stageMs: { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0, search: 0 },
     byStage: { refine: 0, relate: 0, abstract: 0, guess: 0, lazy: 0, repair: 0, fallback: 0, search: 0 },
     lazyRounds: [], lazyUnsat: 0, candidateHits: { witness: 0, implied: 0, cached: 0, seed: 0 }, atomsEntailed: 0, evalInconclusive: 0, withheld: 0, roundsK: 0,
     solverMsAvoided: 0, staticVars: 0, witnessFailed: 0, atoms: { precise: 0, unknown: 0 }, atomsDropped: 0, unknownByOp: {},
@@ -1359,6 +1392,8 @@ export function refineStatsDelta(a: RefineStats, b: RefineStats): RefineStats {
   return {
     queries: a.queries - b.queries,
     ms: a.ms - b.ms,
+    phaseMs: minus(a.phaseMs, b.phaseMs),
+    stageMs: minus(a.stageMs, b.stageMs),
     decided: minus(a.decided, b.decided),
     byStage: minus(a.byStage, b.byStage),
     lazyRounds: Array.from(a.lazyRounds, (n, i) => (n ?? 0) - (b.lazyRounds[i] ?? 0)),

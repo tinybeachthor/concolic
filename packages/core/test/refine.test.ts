@@ -5,6 +5,7 @@ import {
   createRef,
   meet,
   minimize,
+  PHASES,
   refineSolve,
   RoundBudget,
   satisfies,
@@ -177,6 +178,15 @@ describe("solving loop", () => {
     expect(asked).toHaveLength(0);
     expect(out.stage).toBe("refine");
     expect(values(out.result)).toEqual({ x: 6 });
+  });
+
+  it("adds up the time of its phases, solver calls excluded", async () => {
+    const q = indexed();
+    const { out } = await run(q, ["unsat"], { opts: { rounds: 0 } });
+    expect(out.stage).toBe("fallback");
+    const sum = Object.values(out.phaseMs).reduce((a, b) => a + b, 0);
+    expect(sum).toBeCloseTo(out.ms, 6);
+    expect(Object.keys(out.phaseMs).sort()).toEqual([...PHASES].sort());
   });
 
   it("does not call a conflict with a pin a proof", async () => {
