@@ -68,6 +68,8 @@ export interface TargetResult {
   target: string;
   runs: number;
   elapsedMs: number;
+  /** CPU time of this process (user + system, not the solvers') while the target ran (absent in older results) */
+  cpuMs?: number;
   stopped?: string;
   sidesCovered: number;
   sidesTotal: number;
@@ -190,6 +192,7 @@ function phase0(s: Session): Phase0 {
 }
 
 async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau", capture?: CaptureReport): Promise<TargetResult> {
+  const cpu0 = process.cpuUsage();
   const s = await Session.create({
     file: path.join(root, t.file),
     exportName: t.exportName,
@@ -231,6 +234,7 @@ async function benchTarget(t: Target, timeMs: number, until: "budget" | "plateau
       target: `${t.file}#${t.exportName}`,
       runs: s.runs.length,
       elapsedMs: Math.round(rep.elapsedMs),
+      cpuMs: Math.round(((u) => u.user + u.system)(process.cpuUsage(cpu0)) / 1000),
       stopped: rep.stopped,
       sidesCovered: rep.coverage.sidesCovered,
       sidesTotal: rep.coverage.sidesTotal,
@@ -387,7 +391,7 @@ function totals(results: TargetResult[]): string {
   const lines = [
     `total: ${sum((r) => r.sidesCovered)} sides, solver calls ${sum((r) => r.solver.calls)}, solver ${fmtMs(Math.round(sum((r) => r.solver.ms)))}, ` +
       `unsat share ${Math.round((100 * o("unsat")) / Math.max(1, o("sat") + o("unsat") + o("unknown")))}%, ` +
-      `time to plateau ${fmtMs(sum((r) => r.plateauMs))}`,
+      `time to plateau ${fmtMs(sum((r) => r.plateauMs))}, node CPU ${fmtMs(sum((r) => r.cpuMs ?? 0))}`,
   ];
   const queries = sum((r) => r.solver.refine?.queries ?? 0);
   if (queries) {

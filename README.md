@@ -826,6 +826,77 @@ units more; bit-vector answers at 40 to 64 units took 0.1 to 1 s here, against
 a middle budget of 300 ms. The earlier test of longer strings raised the
 starting length, not this allowance, so what a larger one costs is unmeasured.
 
+### Choosing the next item
+
+A CPU profile of `treeTarget` and `differentialTarget` (jsonc-parser, Z3 only,
+`--until plateau --no-resume`; 14.4 s of busy CPU in a run of 27 s) put
+`#pick` at 2.8 s and `#pickSeed` at 2.3 s of self time: 5.8 s with their
+helpers (`compare`, `capped`, `uncovered`, `#gain`, `#isLibrarySite`,
+`#plateaued`), 40% of the busy CPU and about as much as the refinement pass
+(5.5 s). Both scanned everything on every call:
+
+- `#pick` walked every item for each pick. On `treeTarget` that is 2,205 picks
+  over 42,000 items on average (93 million visits), and 1,019 of the picks
+  found nothing: once the search has stalled, the larger-budget stage asks for
+  deferred items first, whether or not any exist. The ones that found an item
+  had the winner among a few hundred, on the sides ranked best (650 on
+  average).
+- `#pickSeed` walked every decision of every seed run for each of the seeds a
+  mutation round takes: 68 million decisions in 268 calls, 1,700 per run, for
+  paths that have a few hundred distinct sides, with coverage unchanged between
+  the picks of a round.
+
+What changed, without changing which item or seed is picked:
+
+- The items are indexed by branch side, then status (`frontier.ts`); an item's
+  `status` is an accessor that moves it in the index, so no assignment can
+  leave it behind. A pick ranks only the sides with an item of the status asked
+  for, then compares the items of the best-ranked sides. Items that tie take the
+  lowest id, as the scan in id order did. `#plateaued` asks the index too.
+- `#pickSeed` lists the distinct untaken sides of a run once, and keeps their
+  summed worth until the count of covered sides changes (the only thing that
+  changes a covered flag, and what `#gain` is memoized on).
+- Whether a site is in a dependency or a shim is memoized.
+
+Checked by running the old scans next to the new code and comparing at every
+call (an environment switch that is not in the code): 13,203 picks, 364 plateau
+tests and 2,868 seed picks on the nine jsonc-parser targets, 5,422, 86 and 732
+on the 16 default ones, 12,028, 429 and 2,768 with four workers (a batch
+excludes the items already in it), 2,596 with a focus (the directed strategy),
+8,083 on `dfs`, `bfs` and `skipCovered` runs of three targets; the tests fail
+the same five as on main (two in `resume.test.ts`, three in `speed.test.ts`).
+No difference. Runs, sides, edges, mutants, finding keys and stop reasons are
+the same on all 25 targets in every run. The number of solver calls is not part
+of that: it varied from run to run on the same code (993 to 1,039 on the nine
+jsonc-parser targets on main).
+
+Measured in CPU of the process (`cpuMs` in `bench-explore`, user plus system,
+not the solvers' or the engine's), not wall time:
+
+| nine jsonc-parser targets | main (3 runs) | now (2 runs) |
+| --- | --- | --- |
+| node CPU, all nine | 38.2 s (35.6 to 39.6) | 24.7 s (24.7, 24.7) |
+| `treeTarget` | 10.4 s | 6.2 s |
+| `differentialTarget` | 5.9 s | 3.9 s |
+| `stripCommentsTarget` | 5.1 s | 2.5 s |
+| `formatTarget` | 3.9 s | 2.6 s |
+| `scanTarget` | 3.6 s | 2.8 s |
+
+(medians of the runs per target.) The profile of the two targets: pick
+and its helpers 5.8 s to 0.6 s, busy CPU 14.4 s to 8.7 s. The 16 default
+targets spend their time in the solvers, not in picking: node CPU is unchanged
+within noise (14 to 15 s against 13 to 14 s for the 14 quicker ones, 17 s
+against 17 s for `parseSetCookieTarget` and `roundTripSetCookie`).
+
+What is left of picking is 1.3 s of 19.8 s of busy CPU over the nine targets,
+0.6 s of it in `#untakenGain` summing the sides of every seed after coverage
+grows. A side's worth only falls as coverage grows, so the old sum is an upper
+bound and seeds that cannot beat the best could be skipped; not built.
+
+Runs that overlapped a sleep of the Mac were thrown away (solver time of
+thousands of seconds, fewer sides): CPU time is not touched by sleep, wall time
+and the solvers' budgets are.
+
 ## Mutation
 
 The frontier only holds branches on symbolic data. Where that is lost (an
